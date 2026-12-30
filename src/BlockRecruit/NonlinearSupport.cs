@@ -180,14 +180,18 @@ internal static partial class RankGpu
 
             // Test relaxed bilinear quotient feasibility and upgrade incompatible supports
             // using original-coordinate separator contractions (Theorem 1(3)).
-            bool fullProj = !allowPartialCover || initClean || errCount <= 48;
+            bool fullProj = !allowPartialCover || initClean || errCount <= 160;
+            int widthCap = allowPartialCover && !initClean && errCount > 48 ? 8 : 16;
             var eval = projState.Evaluate(reachOnly: !fullProj);
             bool initCompat = eval.Compatible;
             int reselections = 0;
             if (!eval.Compatible && eval.Separator.Length > 0)
             {
-                int maxCompatibleWidth = Math.Clamp(n - 10, chosen.Count, fullProj ? 16 : 8);
-                int maxSteps = fullProj ? Math.Max(16, maxCompatibleWidth - chosen.Count + 4) : 4;
+                int maxCompatibleWidth = Math.Clamp(n - 10, chosen.Count, widthCap);
+                if (!allowPartialCover && maxCompatibleWidth == chosen.Count && chosen.Count == reqCoverSlots && chosen.Count < Math.Min(n - 8, 16))
+                    maxCompatibleWidth = Math.Min(Math.Min(n - 8, 16), chosen.Count + 2);
+                int minReplaceSlot = allowPartialCover ? 0 : reqCoverSlots;
+                int maxSteps = fullProj ? Math.Max(16, maxCompatibleWidth - chosen.Count + 6) : 8;
                 var activeProj = projState;
                 IncrementalProjectionState? rebuiltProj = null;
                 try
@@ -230,15 +234,15 @@ internal static partial class RankGpu
                             reselections++;
                             eval = activeProj.Evaluate(reachOnly: !fullProj);
                         }
-                        else if (chosen.Count > reqCoverSlots)
+                        else if (chosen.Count > minReplaceSlot)
                         {
-                            int weakIdx = reqCoverSlots, weakSc = int.MaxValue;
-                            for (int sl = reqCoverSlots; sl < chosen.Count; sl++)
+                            int weakIdx = minReplaceSlot, weakSc = int.MaxValue;
+                            for (int sl = minReplaceSlot; sl < chosen.Count; sl++)
                             {
-                                var (wt, wf, _) = chosen[sl];
+                                var (wt, wf, wMask) = chosen[sl];
                                 int wa1 = (wf + 1) % 3, wa2 = (wf + 2) % 3;
                                 int wPen = legNnzAll[3 * wt + wf] * (1 + Math.Min(legNnzAll[3 * wt + wa1], legNnzAll[3 * wt + wa2]));
-                                int wSc = 16 * slotWitnessHits[3 * wt + wf] - wPen;
+                                int wSc = 16 * slotWitnessHits[3 * wt + wf] + 8 * (int)UInt128.PopCount(wMask) - wPen;
                                 if (wSc < weakSc)
                                 {
                                     weakSc = wSc;
@@ -246,7 +250,10 @@ internal static partial class RankGpu
                                 }
                             }
                             usedProds &= ~(1UL << chosen[weakIdx].Prod);
-                            chosen[weakIdx] = new(bestT, bestFixed, UInt128.Zero);
+                            UInt128 repMask = weakIdx < reqCoverSlots && initCover.SlotSupportMasks != null
+                                ? initCover.SlotSupportMasks[3 * bestT + bestFixed]
+                                : UInt128.Zero;
+                            chosen[weakIdx] = new(bestT, bestFixed, repMask);
                             usedProds |= 1UL << bestT;
                             rebuiltProj?.Dispose();
                             rebuiltProj = new IncrementalProjectionState(baseX, p, res);

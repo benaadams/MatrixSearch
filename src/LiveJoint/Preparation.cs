@@ -32,6 +32,7 @@ internal static partial class RankGpu
             internal bool WitnessEscaped;
             internal bool MultiNonlinearTried;
             internal bool MultiNonlinearApplied;
+            internal ulong StrictNonlinearMask;
             internal bool MultiNonlinearStrictCovered;
             internal bool MultiNonlinearStillObstructed;
             internal LiveState.NonlinearCoverageMetrics MultiCoverage;
@@ -51,6 +52,7 @@ internal static partial class RankGpu
             internal bool PairedClearedMulti;
             internal bool All216Cleared;
             internal int BeforeCudaErrors;
+            internal bool PrecomputedBeforeCudaErrors;
         }
 
         private struct JointWindow(PlannedJointJob job, int[] x, int[] starts, int[] axes, int[]?[][]? blocks,
@@ -83,8 +85,20 @@ internal static partial class RankGpu
         {
             var progress = new JointProgress[jobs.Length];
             var windows = new JointWindow[jobs.Length];
-            void PrepareJob(int k) =>
-                progress[k].Alive = TryPrepareJointJob(jobs[k], k, ref progress[k], out windows[k]);
+            void PrepareJob(int k)
+            {
+                bool alive = TryPrepareJointJob(jobs[k], k, ref progress[k], out windows[k]);
+                progress[k].Alive = alive;
+                if (alive)
+                {
+                    ref readonly var st = ref windows[k];
+                    ref var state = ref progress[k];
+                    bool changed = state.BlockRecruitMode || state.WitnessEscaped || state.ExactSeededFirstPassViable ||
+                        !SameParentFactors(st.X, st.Parent.Factors);
+                    state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P) : st.Parent.Errors;
+                    state.PrecomputedBeforeCudaErrors = true;
+                }
+            }
 
             if (jobs.Length == 1)
                 PrepareJob(0);
@@ -151,29 +165,33 @@ internal static partial class RankGpu
             bool perturbed = false;
 
             // If Kruskal-pencil / shrunk-subspace exact flat screening already proves this <= 16-product
-            // ExactMode window cannot close even with all three legs free, redraw or widen before CUDA.
+            // ExactMode window cannot close even with all three legs free, redraw or escalate width (12 -> 16 -> 20 -> 24).
             if (primeLane != null && state.ExactMode && starts.Length <= 16 &&
                 LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead)
             {
                 var prof = LiveState.GetQuotientProfile(null, null, p, parent, primeLane.BasisInv);
-                int[] altIds = LiveState.SelectQuotientWindowCore(prof, p, ids.Length, rng, out _, diversify: true);
-                ulong altMask = ToMask(altIds);
                 bool replaced = false;
-                if (!primeLane.SeenRecentWindow(altMask) && !Screen(parent, p, altMask, out _))
+                for (int r = 0; r < 2 && !replaced; r++)
                 {
-                    int[] altStarts = Array.ConvertAll(altIds, static t => t * Width);
-                    if (LiveState.CheckJointWindow(x, p, altStarts) != LiveState.FlatVerdict.Dead)
+                    int[] altIds = LiveState.SelectQuotientWindowCore(prof, p, ids.Length, rng, out _, diversify: true);
+                    ulong altMask = ToMask(altIds);
+                    if (!primeLane.SeenRecentWindow(altMask) && !Screen(parent, p, altMask, out _))
                     {
-                        ids = altIds;
-                        starts = altStarts;
-                        axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
-                        primeLane.RememberWindow(altMask);
-                        replaced = true;
+                        int[] altStarts = Array.ConvertAll(altIds, static t => t * Width);
+                        if (LiveState.CheckJointWindow(x, p, altStarts) != LiveState.FlatVerdict.Dead)
+                        {
+                            ids = altIds;
+                            starts = altStarts;
+                            axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                            primeLane.RememberWindow(altMask);
+                            replaced = true;
+                        }
                     }
                 }
-                if (!replaced && ids.Length < Math.Min(job.ParentRank, 20))
+                int maxW = Math.Min(job.ParentRank, 24);
+                for (int stepW = ((ids.Length / 4) + 1) * 4; !replaced && ids.Length < maxW; stepW += 4)
                 {
-                    int wider = Math.Min(job.ParentRank, ids.Length + 4);
+                    int wider = Math.Min(maxW, stepW);
                     int[] wideIds = LiveState.SelectQuotientWindowCore(prof, p, wider, rng, out _, diversify: true);
                     ulong wideMask = ToMask(wideIds);
                     if (!Screen(parent, p, wideMask, out _))
@@ -185,8 +203,11 @@ internal static partial class RankGpu
                             starts = wideStarts;
                             axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
                             primeLane.RememberWindow(wideMask);
+                            replaced = true;
                         }
                     }
+                    if (wider == maxW)
+                        break;
                 }
             }
 
@@ -268,6 +289,35 @@ internal static partial class RankGpu
                     perturbed |= TryEscapeWindow(primeLane, p, ids, rng, false, false, ref state, ref x, ref starts, ref axes);
                 }
 
+                if (state.ExactMode && starts.Length <= 16 && starts.Length < Math.Min(job.ParentRank, 20) &&
+                    LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead)
+                {
+                    int padTarget = Math.Min(job.ParentRank, 20);
+                    int[] curIds = Array.ConvertAll(starts, static s => s / Width);
+                    int[] padQuot = LiveState.SelectQuotientWindow(x, FieldResidual(x, p), p, padTarget, rng, out _);
+                    var merged = new List<int>(padTarget);
+                    merged.AddRange(curIds);
+                    foreach (int t in padQuot)
+                    {
+                        if (merged.Count >= padTarget)
+                            break;
+                        if ((state.StrictNonlinearMask & (1UL << t)) == 0 && !merged.Contains(t))
+                            merged.Add(t);
+                    }
+                    for (int t = 0; t < job.ParentRank && merged.Count < padTarget; t++)
+                        if ((state.StrictNonlinearMask & (1UL << t)) == 0 && !merged.Contains(t))
+                            merged.Add(t);
+                    if (merged.Count > starts.Length)
+                    {
+                        int[] mergedIds = [.. merged];
+                        starts = Array.ConvertAll(mergedIds, static t => t * Width);
+                        int[] expandedAxes = LiveState.SelectBlockAwareJointAxes(x, p, mergedIds, null, rng);
+                        if (state.StrictNonlinearMask != 0)
+                            axes.CopyTo(expandedAxes, 0);
+                        axes = expandedAxes;
+                    }
+                }
+
                 state.ExactDispatchedFirstPassViable = state.ExactMode && state.ExactViable &&
                     LiveState.CanCloseAll216InOnePass(x, p, starts, axes, null, out _);
             }
@@ -275,6 +325,16 @@ internal static partial class RankGpu
             state.FlatDead = LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead;
             var accept = primeLane != null ? BuildWindowGuard(x, p, primeLane) : null;
             window = new(job, x, starts, axes, null, accept, rng, perturbed);
+            return true;
+        }
+
+        internal static bool SameParentFactors(int[] x, byte[] parent)
+        {
+            if (x.Length != parent.Length)
+                return false;
+            for (int i = 0; i < x.Length; i++)
+                if (x[i] != parent[i])
+                    return false;
             return true;
         }
 
@@ -287,7 +347,7 @@ internal static partial class RankGpu
             {
                 state.MultiNonlinearTried = true;
                 if (LiveState.TryMultiProductNonlinearRepair(x, p, lane.BasisInv, [], rng,
-                    out int[] multiNlX, out _, out int[] helperIds, out int[] helperAxes,
+                    out int[] multiNlX, out ulong nonlinearMask, out int[] helperIds, out int[] helperAxes,
                     out int beforeHelperCleared, out int witCleared, out bool stillObs,
                     out var baseWits, out var nlOutcome, out var nlCov,
                     strictSingleLegHelpers: strict, allowPartialCover: true))
@@ -295,6 +355,7 @@ internal static partial class RankGpu
                     x = multiNlX;
                     state.WitnessEscaped = true;
                     state.MultiNonlinearApplied = true;
+                    state.StrictNonlinearMask = strict ? nonlinearMask : 0;
                     state.MultiNonlinearStrictCovered = nlOutcome == LiveState.NonlinearRepairOutcome.StrictFullCover;
                     state.MultiNonlinearStillObstructed = stillObs;
                     state.MultiCoverage = nlCov;

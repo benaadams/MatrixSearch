@@ -129,12 +129,14 @@ internal static partial class RankGpu
             public int CleanBestInvisibleErrors { get; set; } = 4097;
             public int CleanBestNonlinearCover { get; set; } = 99;
             public int CleanBestNormalWeight { get; set; } = 4097;
+            public int CleanBestMaxResidualRank { get; set; } = 17;
             public int CleanBestShearFailures { get; set; } = 9;
             public int CleanFirstFailingShear { get; set; } = -1;
             public int[] CleanStructBest { get; set; } = [];
             public int CleanStructErrors { get; set; } = 4097;
             public int CleanStructTargetHoles { get; set; } = 64;
             public int CleanStructExactBlocks { get; set; }
+            public int CleanStructMaxResidualRank { get; set; } = 17;
             public int CleanStructShearFailures { get; set; } = 9;
             public int[] CleanAlt { get; set; } = [];
             public int CleanAltErrors { get; set; } = 4097;
@@ -170,7 +172,7 @@ internal static partial class RankGpu
             public int[] WidthTested { get; set => field = value is { Length: 4 } ? value : new int[4]; } = new int[4];
             public int[] WidthExcluded { get; set => field = value is { Length: 4 } ? value : new int[4]; } = new int[4];
 
-            private readonly object windowGate = new();
+            internal readonly object windowGate = new();
             private readonly bool[] widthHasViable = new bool[4];
             private readonly ulong[] recentMasks = new ulong[16];
             private int recentCursor;
@@ -179,6 +181,14 @@ internal static partial class RankGpu
             internal bool HasActiveProtectedClean =>
                 CleanBest.Length == Rank * Width && CleanBestErrors > 0 &&
                 (CleanBestErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
+
+            internal bool HasActiveCleanStruct =>
+                CleanStructBest.Length == Rank * Width && CleanStructErrors > 0 &&
+                (CleanBestErrors <= BlockErrorCeiling(Rank) || CleanStructErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
+
+            internal bool HasActiveCleanAlt =>
+                CleanAlt.Length == Rank * Width && CleanAltErrors > 0 &&
+                (CleanBestErrors <= BlockErrorCeiling(Rank) || CleanAltErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
 
             internal bool NeedsBlockOrSpanRecruit =>
                 FeasibleDeficientBlocks > 0 || FeasibleSpanDeficient > 0 ||
@@ -248,9 +258,9 @@ internal static partial class RankGpu
                     if (HasActiveProtectedClean && (cleanAboveBlockCeil ? (turn / 6) % 3 != 0 : (turn / 6) % 3 != 2))
                     {
                         long cPick = (turn / 12) & 3;
-                        if (cPick == 2 && CleanStructBest.Length == width && CleanExploreBudget > 0)
+                        if (cPick == 2 && HasActiveCleanStruct)
                             return (13, CleanStructBest, CleanStructErrors);
-                        bool useAlt = CleanAlt.Length == width && CleanExploreBudget > 0 && cPick == 3;
+                        bool useAlt = HasActiveCleanAlt && cPick == 3;
                         return useAlt ? (15, CleanAlt, CleanAltErrors) : (14, CleanBest, CleanBestErrors);
                     }
                     bool hasDistinctExact = ExactBlockBest.Length == width && !ExactBlockBest.AsSpan().SequenceEqual(FeasibleBest);
@@ -288,10 +298,9 @@ internal static partial class RankGpu
                 if (HasActiveProtectedClean)
                 {
                     TryAddOption(14, CleanBest, CleanBestErrors);
-                    if (CleanStructBest.Length == width && (CleanStructErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0))
+                    if (HasActiveCleanStruct)
                         TryAddOption(13, CleanStructBest, CleanStructErrors);
-                    if (CleanAlt.Length == width && (CleanAltErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0) &&
-                        ((recruitTurn & 1) == 1))
+                    if (HasActiveCleanAlt && ((recruitTurn & 1) == 1))
                         TryAddOption(15, CleanAlt, CleanAltErrors);
                 }
                 TryAddOption(5, ExactBlockBest, ExactBlockBestErrors);
@@ -350,28 +359,31 @@ internal static partial class RankGpu
                 }
                 if (!IsParetoEligible(this, in sub, errors))
                     return maxUseful;
-                if (ParetoFrontier.Count < 8)
-                    return 48;
-                int neededForPareto = 48;
-                bool dominatedOnOthers = false;
-                for (int i = 0; i < ParetoFrontier.Count; i++)
+                lock (windowGate)
                 {
-                    var pt = ParetoFrontier[i];
-                    if (pt.Errors <= errors &&
-                        pt.MinCrossRank >= cfMin &&
-                        pt.DeficientBlocks <= sub.DeficientBlocks &&
-                        pt.BlockDeficit <= sub.TotalDeficit &&
-                        pt.SpanDeficientBlocks <= sub.SpanDeficientBlocks &&
-                        pt.PairedDeficientBlocks <= sub.PairedDeficientBlocks &&
-                        pt.LocalRankSumDeficientBlocks <= sub.LocalRankSumDeficientBlocks &&
-                        pt.ExactBlocks >= sub.ExactBlocks &&
-                        pt.TargetHoles <= targetHoles)
+                    if (ParetoFrontier.Count < 8)
+                        return 48;
+                    int neededForPareto = 48;
+                    bool dominatedOnOthers = false;
+                    for (int i = 0; i < ParetoFrontier.Count; i++)
                     {
-                        dominatedOnOthers = true;
-                        neededForPareto = Math.Min(neededForPareto, pt.RepairBound - 1);
+                        var pt = ParetoFrontier[i];
+                        if (pt.Errors <= errors &&
+                            pt.MinCrossRank >= cfMin &&
+                            pt.DeficientBlocks <= sub.DeficientBlocks &&
+                            pt.BlockDeficit <= sub.TotalDeficit &&
+                            pt.SpanDeficientBlocks <= sub.SpanDeficientBlocks &&
+                            pt.PairedDeficientBlocks <= sub.PairedDeficientBlocks &&
+                            pt.LocalRankSumDeficientBlocks <= sub.LocalRankSumDeficientBlocks &&
+                            pt.ExactBlocks >= sub.ExactBlocks &&
+                            pt.TargetHoles <= targetHoles)
+                        {
+                            dominatedOnOthers = true;
+                            neededForPareto = Math.Min(neededForPareto, pt.RepairBound - 1);
+                        }
                     }
+                    return dominatedOnOthers ? Math.Max(maxUseful, neededForPareto) : 48;
                 }
-                return dominatedOnOthers ? Math.Max(maxUseful, neededForPareto) : 48;
             }
 
             internal bool SeenRecentWindow(ulong mask)

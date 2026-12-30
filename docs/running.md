@@ -124,7 +124,7 @@ The default `rank-gpu` portfolio targets 47 down to 40 products. It uses seed `2
 | Option | Behavior |
 |---|---|
 | `--live` | Runs the [live scheduler](rank-search.md#scheduling-and-recovery) with its own batch sizes (automatically lowering worker and `LiveSat` process priority to `BelowNormal` while keeping the CUDA dispatch thread one step above the worker pool unless `MATRIX_NORMAL_PRIORITY=1` is set). Requires the exploratory portfolio. Use a separate directory for `--core` or dedicated symmetry trials. |
-| `--skip-47` | Restricts a live campaign to ranks 40–46 and saves the restriction. To retain an unrestricted branch, copy a stopped campaign first. See [scheduling and recovery](rank-search.md#scheduling-and-recovery) for GPU time targets and worker checkpoint handling. |
+| `--skip-47` | Restricts a live campaign to ranks 40–46 and saves the restriction. Copy a stopped campaign first to retain an unrestricted branch. On resume, `Prime` uses the saved GPU time estimates and limits catch-up per batch. See [scheduling and recovery](rank-search.md#scheduling-and-recovery) for rank targets and worker checkpoint handling. |
 | `--core` | Adds the [15-product residual search](rank-search.md#fifteen-product-core-search) and related full-formula experiments to the exploratory portfolio. One route fixes 32 products and tries to replace the remaining 16 with 15. |
 | `--rank 47` or `--rank 45-47` | Selects specific targets instead of the portfolio. Omit `--core`. The solver also accepts 48 as a control. |
 | `--explore off` | Disables the exploratory strategies for a comparison run. Omit `--core` because it requires exploration. |

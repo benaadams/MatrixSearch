@@ -78,9 +78,12 @@ internal static partial class RankGpu
             {
                 ref var st = ref batch.ActiveStates[k];
                 ref var state = ref batch.Progress[k];
-                bool changed = state.BlockRecruitMode || state.WitnessEscaped || state.ExactSeededFirstPassViable ||
-                    !SameParent(st.X, st.Parent.Factors);
-                state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P) : st.Parent.Errors;
+                if (!state.PrecomputedBeforeCudaErrors)
+                {
+                    bool changed = state.BlockRecruitMode || state.WitnessEscaped || state.ExactSeededFirstPassViable ||
+                        !SameParentFactors(st.X, st.Parent.Factors);
+                    state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P) : st.Parent.Errors;
+                }
                 if (st.PrimeLane != null && state.BeforeCudaErrors > LiveState.BlockErrorCeiling(st.ParentRank))
                     JointAboveCeilingBeforeCuda++;
             }
@@ -99,20 +102,10 @@ internal static partial class RankGpu
                     if (st.X.AsSpan().SequenceEqual(LiveState.UnapplyBasisFrame(parent, st.PrimeLane.BasisInv, st.P)))
                         continue;
                 }
-                else if (SameParent(st.X, st.Parent.Factors))
+                else if (SameParentFactors(st.X, st.Parent.Factors))
                     continue;
                 if (st.Accept == null || st.Accept(st.X))
                     OfferJointCandidate(ref st, ref state, st.X, state.BeforeCudaErrors, fromGpuPass: false);
-            }
-
-            static bool SameParent(int[] x, byte[] parent)
-            {
-                if (x.Length != parent.Length)
-                    return false;
-                for (int i = 0; i < x.Length; i++)
-                    if (x[i] != parent[i])
-                        return false;
-                return true;
             }
         }
 

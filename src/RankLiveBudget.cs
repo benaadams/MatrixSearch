@@ -31,8 +31,10 @@ internal static partial class RankGpu
             return weights;
         }
 
-        internal int Choose(long turn, int available, ReadOnlySpan<int> planned)
+        internal int Choose(long turn, int available, ReadOnlySpan<int> planned, ReadOnlySpan<int> wave = default)
         {
+            if (wave.IsEmpty)
+                wave = planned;
             // Reserve a turn for each rank every 100 slots even if fixed work
             // alone exceeds its target. Unavailable ranks cannot take a slot.
             int position = (int)(turn % 100);
@@ -50,7 +52,7 @@ internal static partial class RankGpu
                 for (int i = 0; i < 7; i++)
                     totalWeight += Weights[i];
                 // Prevent non-Prime engines (FixedMs, SymmetryMs, JointMs) from starving any rank
-                // below 45% of its target share inside Prime itself (e.g. >= 12.6% for rank 46),
+                // below 60% of its target share inside Prime itself (e.g. >= 16.8% for rank 46),
                 // while capping per-wave catch-up to that rank's target wave share so historical
                 // deficits on resumed checkpoints never monopolize an entire 16-slot wave.
                 double underfedBest = double.PositiveInfinity;
@@ -59,10 +61,10 @@ internal static partial class RankGpu
                 {
                     if ((available & (1 << i)) == 0)
                         continue;
-                    if (planned[i] * totalWeight >= Weights[i] * 16)
+                    if (wave[i] * totalWeight >= Weights[i] * 16)
                         continue;
                     double primeSpent = PrimeMs[i] + perSlot * planned[i];
-                    if (primeSpent * totalWeight >= 0.45 * Weights[i] * totalPrime)
+                    if (primeSpent * totalWeight >= 0.60 * Weights[i] * totalPrime)
                         continue;
                     double ratio = primeSpent / Weights[i];
                     if (ratio < underfedBest)

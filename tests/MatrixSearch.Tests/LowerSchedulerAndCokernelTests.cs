@@ -13,7 +13,7 @@ public sealed class LowerSchedulerAndCokernelTests
     /// <summary>
     /// Replays the cf240ee0 / bc5e21c7 production regime where non-Prime rank-46 engines (FixedMs +
     /// SymmetryMs[6] + JointMs[6]) exceed 28% of total GPU time, verifying that rank-46 Prime is
-    /// protected by its 45%-of-target Prime-share floor (>= 12.6% instead of collapsing to 1.0%).
+    /// protected by its 60%-of-target Prime-share floor (16.8%).
     /// </summary>
     [Fact]
     public void LowerRankBudgetUnstarvesRank46PrimeUnderHeavyFixedOverhead()
@@ -52,7 +52,7 @@ public sealed class LowerSchedulerAndCokernelTests
         Assert.InRange(recoveryWindowShare, 0.25, 0.35);
         Assert.True(maxR46InSingleWave <= 6, $"Expected per-wave catch-up cap <= 6/16 slots, got {maxR46InSingleWave}");
 
-        // Continue for 800 additional waves to verify convergence onto the >= 12.6% cumulative Prime floor.
+        // Continue for 800 additional waves to verify convergence onto the >= 16.8% cumulative Prime floor.
         for (int w = 0; w < 800; w++)
         {
             planned.Clear();
@@ -66,14 +66,74 @@ public sealed class LowerSchedulerAndCokernelTests
             budget.PrimeSlots += 16;
         }
         double r46PrimeShare = budget.PrimeMs[6] / budget.PrimeMs.Sum();
-        Assert.True(r46PrimeShare >= 0.45 * 0.28 - 1e-6, $"Expected rank-46 Prime share >= 12.6%, got {100 * r46PrimeShare:F2}%");
+        Assert.True(r46PrimeShare >= 0.60 * 0.28 - 1e-6, $"Expected rank-46 Prime share >= 16.8%, got {100 * r46PrimeShare:F2}%");
 
         var alloc = new LiveAllocation();
         alloc.Exclude47();
         Assert.Equal(100.0, alloc.Targets.Sum(), 6);
         Assert.Equal(0.0, alloc.Targets[0]);
-        Assert.True(alloc.Targets[7] >= 55.0, $"Expected lower-rank Prime baseline >= 55%, got {alloc.Targets[7]}%");
-        Assert.True(alloc.Targets[9] >= 19.0, $"Expected lower-rank Joint baseline >= 19%, got {alloc.Targets[9]}%");
+        Assert.True(alloc.Targets[7] >= 60.0, $"Expected lower-rank Prime baseline >= 60%, got {alloc.Targets[7]}%");
+        Assert.True(alloc.Targets[8] <= 10.5, $"Expected lower-rank Signed baseline <= 10.5%, got {alloc.Targets[8]}%");
+        Assert.True(alloc.Targets[9] >= 23.5, $"Expected lower-rank Joint baseline >= 23.5%, got {alloc.Targets[9]}%");
+    }
+
+    /// <summary>
+    /// Outstanding slots contribute to estimated rank shares. Only slots selected in the
+    /// current wave count against its catch-up limit.
+    /// </summary>
+    [Fact]
+    public void OutstandingPrimeCostsCountTowardTheFloorButLeaveTheNewWaveCapFree()
+    {
+        const int ranks45And46 = (1 << 5) | (1 << 6);
+        var budget = new LowerRankBudget { FixedMs = 10_000, PrimeSlots = 1_000, PrimeMs = [0, 0, 0, 0, 0, 833, 167] };
+        int[] wave = new int[7];
+        int[] planned = new int[7];
+        Assert.Equal(46, budget.Choose(1, ranks45And46, planned, wave));
+        planned[6] = 5; // Five outstanding slots take rank 46 above its 16.8% floor.
+        Assert.Equal(45, budget.Choose(1, ranks45And46, planned, wave));
+
+        budget.PrimeMs = [0, 0, 0, 0, 0, 900, 100];
+        Assert.Equal(46, budget.Choose(1, ranks45And46, planned, wave));
+        wave[6] = 5;
+        planned[6] += wave[6];
+        Assert.Equal(45, budget.Choose(1, ranks45And46, planned, wave));
+    }
+
+    /// <summary>
+    /// Switching to a distinct structural or alternate snapshot advances the lane's
+    /// four-turn idle polish sequence.
+    /// </summary>
+    [Fact]
+    public async Task IdlePolishVisitsBestTwiceThenStructureAndAlternateAndStops()
+    {
+        const int rank = 46;
+        var lane = new LiveState.PrimeLane
+        {
+            P = 7,
+            Rank = rank,
+            CleanBestErrors = 64,
+            CleanStructErrors = 64,
+            CleanAltErrors = 64,
+            CleanBest = new int[rank * Width],
+            CleanStructBest = new int[rank * Width],
+            CleanAlt = new int[rank * Width]
+        };
+        // Distinguish the snapshots without giving the worker a polishable tensor.
+        lane.CleanStructBest[0] = 1;
+        lane.CleanAlt[0] = 2;
+        using var state = new LiveState { directory = ".", PrimeLanes = [lane] };
+        for (int turn = 1; turn <= 4; turn++)
+        {
+            state.TryScheduleNeglectedCleanPolish();
+            await (state.cleanPolishWorker ?? Task.CompletedTask);
+            Assert.Equal(turn, lane.CleanPolishWaves);
+            int[] expected = turn switch { 3 => lane.CleanStructBest, 4 => lane.CleanAlt, _ => lane.CleanBest };
+            // Re-offering the same record must be a no-op.
+            state.EnqueueCleanCpuPolish(lane, expected, 64);
+            Assert.Equal((long)turn, state.CleanCpuPolishQueued);
+        }
+        state.TryScheduleNeglectedCleanPolish();
+        Assert.Equal(4L, state.CleanCpuPolishQueued);
     }
 
     /// <summary>
@@ -446,5 +506,104 @@ public sealed class LowerSchedulerAndCokernelTests
         Assert.True(improved, $"Expected coupled two-product clean descent to escape {trappedErr}-error trap");
         Assert.True(polishedErr < trappedErr);
         Assert.Equal(CountFieldErrors(polished, p), polishedErr);
+    }
+
+    /// <summary>
+    /// CleanStructBest and CleanAlt remain eligible for Prime, Joint, and recruitment parent rotation
+    /// even after CleanExploreBudget decays to zero whenever CleanBest sits within BlockErrorCeiling(R).
+    /// </summary>
+    [Fact]
+    public void CleanStructAndCleanAltStayEligibleWhenExploreBudgetReachesZero()
+    {
+        const int rank = 46;
+        const int p = 11;
+        int w = rank * Width;
+        var cleanBest = Enumerable.Range(0, w).Select(i => (i % 5) + 1).ToArray();
+        var cleanStruct = Enumerable.Range(0, w).Select(i => ((i + 1) % 5) + 1).ToArray();
+        var cleanAlt = Enumerable.Range(0, w).Select(i => ((i + 2) % 5) + 1).ToArray();
+
+        var lane = new LiveState.PrimeLane
+        {
+            Rank = rank,
+            P = p,
+            FeasibleBest = Enumerable.Range(0, w).Select(i => (i % 3) + 1).ToArray(),
+            FeasibleErrors = 12,
+            BlockBestDeficient = 0,
+            CleanBest = cleanBest,
+            CleanBestErrors = 37,
+            CleanStructBest = cleanStruct,
+            CleanStructErrors = 66,
+            CleanAlt = cleanAlt,
+            CleanAltErrors = 44,
+            CleanExploreBudget = 0,
+        };
+
+        Assert.True(lane.HasActiveProtectedClean);
+        Assert.True(lane.HasActiveCleanStruct);
+        Assert.True(lane.HasActiveCleanAlt);
+
+        bool sawCleanBest = false, sawCleanStruct = false, sawCleanAlt = false;
+        for (long turn = 0; turn < 144; turn++)
+        {
+            var (factors, _) = lane.SelectFeasibleParent(turn);
+            if (ReferenceEquals(factors, cleanBest))
+                sawCleanBest = true;
+            else if (ReferenceEquals(factors, cleanStruct))
+                sawCleanStruct = true;
+            else if (ReferenceEquals(factors, cleanAlt))
+                sawCleanAlt = true;
+        }
+
+        Assert.True(sawCleanBest, "Expected CleanBest selection at CleanExploreBudget == 0");
+        Assert.True(sawCleanStruct, "Expected CleanStructBest selection at CleanExploreBudget == 0");
+        Assert.True(sawCleanAlt, "Expected CleanAlt selection at CleanExploreBudget == 0");
+    }
+
+    /// <summary>
+    /// Residual mode-flattening ranks r_a(E) = rk_{16x256}((T_4 - P)_{(a)}) are strictly invariant
+    /// across all eight ShearPanel8 basis changes even when raw coordinate error counts fluctuate,
+    /// and ShearPanel8-guided clean block recruitment preserves working-frame four-law validity.
+    /// </summary>
+    [Fact]
+    public void ResidualModeRanksAreBasisInvariantAndShearGuidedRecruitPreservesWorkingClean()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/clean_lower40_45.json")));
+        var laneJson = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 44 && l.GetProperty("P").GetInt32() == 7);
+        int[] baseClean = laneJson.GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        const int p = 7;
+
+        int[] baseRes = FieldResidual(baseClean, p);
+        int baseErr = baseRes.Count(v => v != 0);
+        int baseMaxRk = LiveState.ComputeResidualMaxModeRank(baseRes, p, out int baseSumRk);
+        Assert.InRange(baseMaxRk, 1, 16);
+
+        bool sawDifferentRawErrors = false;
+        int[] sheared = new int[baseClean.Length];
+        foreach (var (ax, i, j, sign) in LiveState.ShearPanel8)
+        {
+            LiveState.ApplyElementaryShear(baseClean, sheared, p, ax, i, j, sign);
+            int[] shRes = FieldResidual(sheared, p);
+            int shErr = shRes.Count(v => v != 0);
+            if (shErr != baseErr)
+                sawDifferentRawErrors = true;
+            int shMaxRk = LiveState.ComputeResidualMaxModeRank(shRes, p, out int shSumRk);
+            Assert.Equal(baseMaxRk, shMaxRk);
+            Assert.Equal(baseSumRk, shSumRk);
+        }
+        Assert.True(sawDifferentRawErrors, "Expected ShearPanel8 basis change to alter raw coordinate error count");
+
+        bool recruited = LiveState.TryCreateBlockRecruitProposal(
+            baseClean, p, basisInv48: null, seed: 3, strassenMode: false,
+            out int[] workX, out _, out bool unapplied, out _, out int[] windowIds);
+        Assert.True(recruited);
+        Assert.False(unapplied);
+        Assert.NotEmpty(windowIds);
+        Assert.True(LiveState.FullFeasible(workX, p));
+        var sub = LiveState.Evaluate216(workX, p);
+        Assert.Equal(0, sub.DeficientBlocks);
+        Assert.Equal(0, sub.SpanDeficientBlocks);
+        Assert.Equal(0, sub.PairedDeficientBlocks);
+        Assert.Equal(0, sub.LocalRankSumDeficientBlocks);
     }
 }

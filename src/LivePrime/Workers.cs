@@ -44,9 +44,11 @@ internal static partial class RankGpu
             {
                 if (cleanPolishPending.Count >= 64)
                     return;
-                if (lane.LastCleanPolishedHash == h && (!allowRevisit || lane.CleanPolishWaves >= 2))
+                if (lane.LastCleanPolishedHash == h && (!allowRevisit || lane.CleanPolishWaves >= 4))
                     return;
-                if (lane.LastCleanPolishedHash != h)
+                // Only a new archive record starts a new sequence. Visiting a distinct parent
+                // during an idle replay advances the same lane's four scheduled turns.
+                if (!allowRevisit)
                     lane.CleanPolishWaves = 1;
                 else
                     lane.CleanPolishWaves++;
@@ -58,7 +60,8 @@ internal static partial class RankGpu
             }
         }
 
-        // Schedule a second multi-seed polish pass on neglected four-law clean records when the background polisher is idle.
+        // Schedule multi-seed polish passes on neglected four-law clean records when the background polisher is idle,
+        // and periodically re-ignite CleanExploreBudget on above-ceiling clean basins so they re-enter GPU/SAT repair.
         internal void TryScheduleNeglectedCleanPolish()
         {
             if (directory.Length == 0)
@@ -70,12 +73,25 @@ internal static partial class RankGpu
             }
             var candidate = PrimeLanes
                 .Where(l => (!Skip47 || l.Rank <= 46) && l.Rank >= 40 &&
-                    l.CleanBest.Length == l.Rank * Width && l.CleanBestErrors > 0 && l.CleanPolishWaves < 2)
+                    l.CleanBest.Length == l.Rank * Width && l.CleanBestErrors > 0 && l.CleanPolishWaves < 4)
                 .OrderBy(l => l.CleanPolishWaves)
                 .ThenBy(l => l.CleanBestErrors)
                 .FirstOrDefault();
             if (candidate != null)
-                EnqueueCleanCpuPolish(candidate, candidate.CleanBest, candidate.CleanBestErrors, allowRevisit: true);
+            {
+                if (candidate.CleanBestErrors <= CleanErrorCeiling(candidate.Rank) && candidate.CleanExploreBudget <= 0)
+                    candidate.CleanExploreBudget = 4;
+                int w = candidate.Rank * Width;
+                bool pickStruct = (candidate.CleanPolishWaves & 3) == 2 &&
+                    candidate.CleanStructBest.Length == w &&
+                    !candidate.CleanStructBest.AsSpan().SequenceEqual(candidate.CleanBest);
+                bool pickAlt = (candidate.CleanPolishWaves & 3) == 3 &&
+                    candidate.CleanAlt.Length == w &&
+                    !candidate.CleanAlt.AsSpan().SequenceEqual(candidate.CleanBest);
+                int[] snap = pickStruct ? candidate.CleanStructBest : pickAlt ? candidate.CleanAlt : candidate.CleanBest;
+                int err = pickStruct ? candidate.CleanStructErrors : pickAlt ? candidate.CleanAltErrors : candidate.CleanBestErrors;
+                EnqueueCleanCpuPolish(candidate, snap, err, allowRevisit: true);
+            }
         }
 
         private void RunCleanCpuPolishLoop()
