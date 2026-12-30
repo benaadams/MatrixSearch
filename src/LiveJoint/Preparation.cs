@@ -223,6 +223,18 @@ internal static partial class RankGpu
                     axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
                     primeLane.RememberWindow(ToMask(ids));
                 }
+                if (replaced)
+                {
+                    state.ExactViable = true;
+                    state.ExactFallback = false;
+                    int acceptedWidthIdx = Math.Clamp((ids.Length - 12) / 4, 0, 3);
+                    if (state.RetryScreen is { } retry && retry.Width == acceptedWidthIdx)
+                        state.RetryScreen = retry with { Viable = true };
+                    else if (state.InitialScreen is { } init && init.Width == acceptedWidthIdx)
+                        state.InitialScreen = init with { Viable = true };
+                    else
+                        state.RetryScreen = new(acceptedWidthIdx, Excluded: false, Viable: true);
+                }
             }
 
             // Measure raw single-pass viability before any changes to the parent.
@@ -340,6 +352,34 @@ internal static partial class RankGpu
             var accept = primeLane != null ? BuildWindowGuard(x, p, primeLane) : null;
             window = new(job, x, starts, axes, null, accept, rng, perturbed);
             return true;
+        }
+
+        internal static (bool Alive, bool ExactMode, bool ExactViable, bool ExactFallback, bool ScreenViable, bool FlatDead, int Width)
+            ProbePrimeJointWindow(LiveState.PrimeLane lane, int seed, long cutTurn)
+        {
+            var (_, _, parent) = lane.SelectFeasibleParentEntry(cutTurn);
+            int widthIdx = (int)(((cutTurn / 6) + cutTurn) & 3);
+            bool perturb = (((cutTurn / 12) + cutTurn) & 1) == 1;
+            var job = new PlannedJointJob(
+                SourceKind: 1,
+                Target: -1,
+                P: lane.P,
+                ParentRank: lane.Rank,
+                WidthIdx: widthIdx,
+                Perturb: perturb,
+                UseQuotient: true,
+                Exploratory: false,
+                BlockRecruit: false,
+                MultiBlockRecruit: false,
+                CutTurn: cutTurn,
+                Parent: parent,
+                PrimeLane: lane,
+                Seed: seed);
+            JointProgress state = default;
+            bool alive = TryPrepareJointJob(job, 0, ref state, out var win);
+            bool screenViable = (state.RetryScreen?.Viable ?? false) || (state.InitialScreen?.Viable ?? false);
+            return (alive, state.ExactMode, state.ExactViable, state.ExactFallback, screenViable, state.FlatDead,
+                alive ? win.Starts.Length : 0);
         }
 
         internal static bool SameParentFactors(int[] x, byte[] parent)

@@ -179,12 +179,12 @@ internal static partial class RankGpu
                     for (int j = 0; j < db; j++)
                         v0[j] = CoreAt(core, d1, d2, a, i0, j, pivL);
                     for (int l = 0; l < dc; l++)
-                        w0[l] = CoreAt(core, d1, d2, a, i0, pivJ, l) * invPiv % p;
+                        w0[l] = (int)((long)CoreAt(core, d1, d2, a, i0, pivJ, l) * invPiv % p);
 
                     bool rankOne = true;
                     for (int j = 0; j < db && rankOne; j++)
                         for (int l = 0; l < dc; l++)
-                            if (v0[j] * w0[l] % p != CoreAt(core, d1, d2, a, i0, j, l))
+                            if ((int)((long)v0[j] * w0[l] % p) != CoreAt(core, d1, d2, a, i0, j, l))
                             {
                                 rankOne = false;
                                 break;
@@ -214,7 +214,7 @@ internal static partial class RankGpu
             int invPiv = Reciprocal(vec[pivCoord], p);
             Span<int> lambda = stackalloc int[16];
             for (int c = 0; c < dq; c++)
-                lambda[c] = vec[c] * invPiv % p;
+                lambda[c] = (int)((long)vec[c] * invPiv % p);
 
             int[] qDims = [d0, d1, d2];
             qDims[qMode] = dq - 1;
@@ -241,7 +241,8 @@ internal static partial class RankGpu
                             _ => core[(i0 * d1 + i1) * d2 + pivCoord],
                         };
                         int coord = qMode == 0 ? i0 : (qMode == 1 ? i1 : i2);
-                        quot[(o0 * n1 + o1) * n2 + o2] = Mod(baseVal - lambda[coord] * pivVal, p);
+                        int diff = (int)(((long)baseVal - (long)lambda[coord] * pivVal) % p);
+                        quot[(o0 * n1 + o1) * n2 + o2] = diff < 0 ? diff + p : diff;
                         o2++;
                     }
                     o1++;
@@ -249,8 +250,7 @@ internal static partial class RankGpu
                 o0++;
             }
 
-            // Re-compress quot to its concise Tucker core before recursing
-            FlatField prime = FlatField.Prime(p);
+            // Re-compress quot to its concise Tucker core before recursing (direct F_p RREF without O(p^2) field tables)
             int[][] pivCols = new int[3][];
             int[] cDims = new int[3];
             Span<int> pivots = stackalloc int[16];
@@ -264,7 +264,7 @@ internal static partial class RankGpu
                     for (int lc = 0; lc < dc; lc++)
                         for (int ia = 0; ia < da; ia++)
                             span[(jb * dc + lc) * da + ia] = CoreAt(quot, n1, n2, a, ia, jb, lc);
-                cDims[a] = FlatRref(prime, span, rows, da, pivots);
+                cDims[a] = FlatPrimeRref(span, rows, da, p, pivots);
                 if (cDims[a] > kNext)
                     return true;
                 if (cDims[a] == 0)
@@ -290,7 +290,7 @@ internal static partial class RankGpu
                 return false;
             int rankLimit = k * (k - 1) / 2;
             int[] dims = [d0, d1, d2];
-            int[] inv = BuildSmallInverseTable(p);
+            int[]? inv = p <= 257 ? BuildSmallInverseTable(p) : null;
 
             for (int a = 0; a < 3; a++)
             {
@@ -304,7 +304,7 @@ internal static partial class RankGpu
                 if (cols <= rankLimit)
                     continue;
 
-                uint[] mat = ArrayPool<uint>.Shared.Rent(symRows * cols);
+                ulong[] mat = ArrayPool<ulong>.Shared.Rent(symRows * cols);
                 try
                 {
                     var span = mat.AsSpan(0, symRows * cols);
@@ -323,28 +323,30 @@ internal static partial class RankGpu
                                     int colC = 0;
                                     for (int l1 = 0; l1 < dc; l1++)
                                     {
-                                        int a11 = CoreAt(core, d1, d2, a, i, j1, l1);
-                                        int a21 = CoreAt(core, d1, d2, a, i, j2, l1);
+                                        long a11 = CoreAt(core, d1, d2, a, i, j1, l1);
+                                        long a21 = CoreAt(core, d1, d2, a, i, j2, l1);
                                         if (i == ip)
                                         {
                                             for (int l2 = l1 + 1; l2 < dc; l2++)
                                             {
-                                                int a12 = CoreAt(core, d1, d2, a, i, j1, l2);
-                                                int a22 = CoreAt(core, d1, d2, a, i, j2, l2);
-                                                span[colBase + colC++] = (uint)Mod(a11 * a22 - a12 * a21, p);
+                                                long a12 = CoreAt(core, d1, d2, a, i, j1, l2);
+                                                long a22 = CoreAt(core, d1, d2, a, i, j2, l2);
+                                                long det = (a11 * a22 - a12 * a21) % p;
+                                                span[colBase + colC++] = (ulong)(det < 0 ? det + p : det);
                                             }
                                         }
                                         else
                                         {
-                                            int b11 = CoreAt(core, d1, d2, a, ip, j1, l1);
-                                            int b21 = CoreAt(core, d1, d2, a, ip, j2, l1);
+                                            long b11 = CoreAt(core, d1, d2, a, ip, j1, l1);
+                                            long b21 = CoreAt(core, d1, d2, a, ip, j2, l1);
                                             for (int l2 = l1 + 1; l2 < dc; l2++)
                                             {
-                                                int a12 = CoreAt(core, d1, d2, a, i, j1, l2);
-                                                int a22 = CoreAt(core, d1, d2, a, i, j2, l2);
-                                                int b12 = CoreAt(core, d1, d2, a, ip, j1, l2);
-                                                int b22 = CoreAt(core, d1, d2, a, ip, j2, l2);
-                                                span[colBase + colC++] = (uint)Mod(a11 * b22 - a12 * b21 + b11 * a22 - b12 * a21, p);
+                                                long a12 = CoreAt(core, d1, d2, a, i, j1, l2);
+                                                long a22 = CoreAt(core, d1, d2, a, i, j2, l2);
+                                                long b12 = CoreAt(core, d1, d2, a, ip, j1, l2);
+                                                long b22 = CoreAt(core, d1, d2, a, ip, j2, l2);
+                                                long det = (a11 * b22 - a12 * b21 + b11 * a22 - b12 * a21) % p;
+                                                span[colBase + colC++] = (ulong)(det < 0 ? det + p : det);
                                             }
                                         }
                                     }
@@ -354,12 +356,12 @@ internal static partial class RankGpu
                             row++;
                         }
                     }
-                    if (ExceedsUintMatrixRank(span, symRows, cols, p, rankLimit, inv))
+                    if (ExceedsUlongMatrixRank(span, symRows, cols, p, rankLimit, inv))
                         return true;
                 }
                 finally
                 {
-                    ArrayPool<uint>.Shared.Return(mat);
+                    ArrayPool<ulong>.Shared.Return(mat);
                 }
             }
             return false;
@@ -389,13 +391,13 @@ internal static partial class RankGpu
             if (!anyEligible)
                 return false;
 
-            int[] inv = BuildSmallInverseTable(p);
+            int[]? inv = p <= 257 ? BuildSmallInverseTable(p) : null;
             int maxDim = nBlocks * 16;
-            uint[] buf = ArrayPool<uint>.Shared.Rent(maxDim * maxDim);
+            ulong[] buf = ArrayPool<ulong>.Shared.Rent(maxDim * maxDim);
             int[] perm = new int[16];
             int[] proj = new int[m * 16];
-            int[] slices = new int[m * 256];
-            uint[] signed = new uint[2 * m * 256];
+            long[] slices = new long[m * 256];
+            ulong[] signed = new ulong[2 * m * 256];
             try
             {
                 for (int mi = 0; mi < 3; mi++)
@@ -453,7 +455,7 @@ internal static partial class RankGpu
                                     {
                                         int w = proj[s * da + ca];
                                         if (w != 0)
-                                            slices[s * slArea + bc] += w * val;
+                                            slices[s * slArea + bc] += (long)w * val;
                                     }
                                 }
                             }
@@ -461,11 +463,11 @@ internal static partial class RankGpu
 
                         for (int h = 0; h < slLen; h++)
                         {
-                            int v = slices[h] % p;
+                            int v = (int)(slices[h] % p);
                             if (v < 0)
                                 v += p;
-                            signed[h] = (uint)v;
-                            signed[slLen + h] = (uint)(v == 0 ? 0 : p - v);
+                            signed[h] = (ulong)v;
+                            signed[slLen + h] = (ulong)(v == 0 ? 0 : p - v);
                         }
 
                         var mat = buf.AsSpan(0, rows * cols);
@@ -479,7 +481,7 @@ internal static partial class RankGpu
                                 signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * cols + cBase, dc));
                         }
 
-                        if (ExceedsUintMatrixRank(mat, rows, cols, p, rankLimit, inv))
+                        if (ExceedsUlongMatrixRank(mat, rows, cols, p, rankLimit, inv))
                             return true;
                     }
                 }
@@ -487,8 +489,44 @@ internal static partial class RankGpu
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(buf);
+                ArrayPool<ulong>.Shared.Return(buf);
             }
+        }
+
+        private static int FlatPrimeRref(int[] m, int rows, int cols, int p, Span<int> pivots)
+        {
+            int rank = 0;
+            for (int col = 0; col < cols && rank < rows; col++)
+            {
+                int piv = rank;
+                while (piv < rows && m[piv * cols + col] == 0)
+                    piv++;
+                if (piv == rows)
+                    continue;
+                if (piv != rank)
+                {
+                    for (int j = col; j < cols; j++)
+                        (m[rank * cols + j], m[piv * cols + j]) = (m[piv * cols + j], m[rank * cols + j]);
+                }
+                long inv = Reciprocal(m[rank * cols + col], p);
+                for (int j = col; j < cols; j++)
+                    m[rank * cols + j] = (int)(m[rank * cols + j] * inv % p);
+                for (int i = 0; i < rows; i++)
+                {
+                    if (i == rank)
+                        continue;
+                    long factor = m[i * cols + col];
+                    if (factor == 0)
+                        continue;
+                    for (int j = col; j < cols; j++)
+                    {
+                        int v = (int)((m[i * cols + j] - factor * m[rank * cols + j]) % p);
+                        m[i * cols + j] = v < 0 ? v + p : v;
+                    }
+                }
+                pivots[rank++] = col;
+            }
+            return rank;
         }
 
         private static int[] BuildSmallInverseTable(int p)
@@ -499,15 +537,15 @@ internal static partial class RankGpu
             return inv;
         }
 
-        // Lazy-modulo uint row reduction over F_p (overflow-safe for every p <= 65521 up to 560 rows,
-        // auto-vectorizable inner axpy loop with early rank-bound exit).
-        private static bool ExceedsUintMatrixRank(Span<uint> mat, int rows, int cols, int p, int limit, ReadOnlySpan<int> inv)
+        // Lazy-modulo ulong row reduction over F_p (64-bit accumulators hold >= 4.29e9 row operations
+        // at p = 65521 without overflow, with early rank-bound exit).
+        private static bool ExceedsUlongMatrixRank(Span<ulong> mat, int rows, int cols, int p, int limit, int[]? inv)
         {
             if (Math.Min(rows, cols) <= limit)
                 return false;
             int rank = 0;
-            uint up = (uint)p;
-            int flushMask = p <= 101 ? 511 : 7;
+            ulong up = (ulong)p;
+            const int flushMask = 255;
             for (int col = 0; col < cols; col++)
             {
                 if (rank + (cols - col) <= limit)
@@ -524,7 +562,7 @@ internal static partial class RankGpu
                 int piv = -1;
                 for (int r = rank; r < rows; r++)
                 {
-                    uint v = mat[r * cols + col] % up;
+                    ulong v = mat[r * cols + col] % up;
                     mat[r * cols + col] = v;
                     if (v != 0 && piv < 0)
                         piv = r;
@@ -540,7 +578,8 @@ internal static partial class RankGpu
                     for (int k = col; k < cols; k++)
                         (srcRow[k], pivRow[k]) = (pivRow[k], srcRow[k]);
                 }
-                uint invPiv = (uint)inv[(int)pivRow[col]];
+                int pivResidue = (int)pivRow[col];
+                ulong invPiv = inv != null ? (ulong)inv[pivResidue] : (ulong)Reciprocal(pivResidue, p);
                 for (int k = col + 1; k < cols; k++)
                     pivRow[k] = (pivRow[k] % up) * invPiv % up;
                 pivRow[col] = 1;
@@ -549,10 +588,10 @@ internal static partial class RankGpu
                 for (int r = rank + 1; r < rows; r++)
                 {
                     int rOff = r * cols;
-                    uint rc = mat[rOff + col];
+                    ulong rc = mat[rOff + col];
                     if (rc == 0)
                         continue;
-                    uint scale = up - rc;
+                    ulong scale = up - rc;
                     var rowTail = mat.Slice(rOff + col + 1, cols - col - 1);
                     for (int k = 0; k < rowTail.Length; k++)
                         rowTail[k] += scale * pivTail[k];

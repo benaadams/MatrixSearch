@@ -9,7 +9,32 @@ internal static partial class RankGpu
         public long CrossPrimeCrtGains { get; set; }
         public long MultiPrimeCrtLifts { get; set; }
 
-        private readonly Dictionary<(int Rank, int P), int[]> recentModularEndpoints = [];
+        public sealed record SavedModularEndpoint(int Rank, int P, string Key, int[] Factors);
+        public List<SavedModularEndpoint> RecentModularEndpoints { get; set; } = [];
+        private readonly object crtEndpointsGate = new();
+        private const int MaxSavedEndpointsPerRankPrime = 4;
+
+        internal static string ComputeModularEndpointKey(ReadOnlySpan<int> x, int p)
+        {
+            int[] keySource = x.ToArray();
+            if (p > 2 && p != 4 && keySource.Length % Width == 0)
+                CanonicalizeProductGaugeHeight(keySource, p);
+            return $"{p}-{string.Concat(keySource.Chunk(Width).Select(t => Convert.ToHexString(t.Select(v => (byte)v).ToArray())).Order(StringComparer.Ordinal))}";
+        }
+
+        internal bool HasStoredModularEndpoint(int rank, int p, string key)
+        {
+            lock (crtEndpointsGate)
+            {
+                for (int i = 0; i < RecentModularEndpoints.Count; i++)
+                {
+                    var ep = RecentModularEndpoints[i];
+                    if (ep.Rank == rank && ep.P == p && ep.Key == key)
+                        return true;
+                }
+                return false;
+            }
+        }
 
         private static readonly int[] MultiPrimeSmoothDenominators =
             [1, 2, 4, 8, 16, 32, 64, 3, 6, 12, 24, 48, 9, 18, 36];
@@ -55,19 +80,43 @@ internal static partial class RankGpu
             return res < 0 ? res + m : res;
         }
 
-        // Reconstructs a reduced fraction num / den == gammaModM (mod m) with gcd(den, m) == 1
-        // using both smooth dyadic/triadic denominators and exact 2D Euclidean/Gauss lattice reduction
-        // on L = {(a, b) in Z^2 : a == b * gammaModM (mod m)} (recovering arbitrary |a|, b < sqrt(m / 2)).
+        // Reconstructs a reduced fraction num / den == gammaModM (mod m) with gcd(den, m) == 1.
+        // Gives strict precedence to the mathematically unique 2D Euclidean/Gauss lattice solution inside
+        // the Legendre/Wang-Guy-Davenport uniqueness ball (2 * num^2 < m and 2 * den^2 < m), falling back
+        // to smooth dyadic/triadic denominators only when no valid fraction lies inside the uniqueness ball.
         internal static bool TryReconstructRationalWeightModM(
             int gammaModM, int m, out int bestNum, out int bestDen, bool requireScaleDivisible = false)
         {
             bestNum = 0;
             bestDen = 1;
-            long bestCost = long.MaxValue;
             int g0 = Mod(gammaModM, m);
             if (g0 == 0 || m <= 2)
                 return false;
 
+            int rPrev = m, rCur = g0, tPrev = 0, tCur = 1;
+            while (rCur != 0)
+            {
+                int d = Math.Abs(tCur);
+                int num = tCur < 0 ? -rCur : rCur;
+                if (d > 0 && num != 0 && IntGcd(d, m) == 1 && IntGcd(num, d) == 1 &&
+                    2L * num * num < m && 2L * d * d < m)
+                {
+                    if (!requireScaleDivisible || Scale % d == 0)
+                    {
+                        bestNum = num;
+                        bestDen = d;
+                        return true;
+                    }
+                    // When the unique bounded fraction has a denominator outside Scale, no out-of-ball
+                    // smooth guess should overwrite it when Scale divisibility is required.
+                    return false;
+                }
+                int q = rPrev / rCur;
+                (rPrev, rCur) = (rCur, rPrev - q * rCur);
+                (tPrev, tCur) = (tCur, tPrev - q * tCur);
+            }
+
+            long bestCost = long.MaxValue;
             for (int di = 0; di < MultiPrimeSmoothDenominators.Length; di++)
             {
                 int d = MultiPrimeSmoothDenominators[di];
@@ -90,29 +139,6 @@ internal static partial class RankGpu
                 }
             }
 
-            int rPrev = m, rCur = g0, tPrev = 0, tCur = 1;
-            while (rCur != 0)
-            {
-                int d = Math.Abs(tCur);
-                int num = tCur < 0 ? -rCur : rCur;
-                if (d > 0 && num != 0 && IntGcd(d, m) == 1 && IntGcd(num, d) == 1 &&
-                    (!requireScaleDivisible || Scale % d == 0) &&
-                    2L * num * num < m && 2L * d * d < m)
-                {
-                    bool pow2 = (d & (d - 1)) == 0;
-                    long cost = (pow2 ? 2L * BitOperations.Log2((uint)d) : 8L + 2L * d) + 3L * Math.Abs(num);
-                    if (cost < bestCost)
-                    {
-                        bestCost = cost;
-                        bestNum = num;
-                        bestDen = d;
-                    }
-                }
-                int q = rPrev / rCur;
-                (rPrev, rCur) = (rCur, rPrev - q * rCur);
-                (tPrev, tCur) = (tCur, tPrev - q * tCur);
-            }
-
             return bestCost < long.MaxValue;
         }
 
@@ -125,7 +151,7 @@ internal static partial class RankGpu
             int[][] prodModPrimes, ReadOnlySpan<int> primes,
             Span<int> leg0, Span<int> leg1, Span<int> leg2,
             out int weightNum, out int weightDen, out long score,
-            int forbidDenPrime = 0, bool requireScaleDivisible = false)
+            int forbidDenPrime = 0, bool requireScaleDivisible = false, bool relaxPreMatch = false)
         {
             weightNum = 0;
             weightDen = 1;
@@ -152,14 +178,15 @@ internal static partial class RankGpu
 
             long legScoreSum = 0;
             int maxQ = Math.Min(48, (m - 1) / 2);
+            long boundMult = relaxPreMatch ? 2L : 3L;
 
             for (int a = 0; a < 3; a++)
             {
-                int bestPiv = -1, bestQ = -1;
+                int bestPiv = -1, bestQ = -1, bestMaxA = int.MaxValue;
                 long bestLegSc = long.MaxValue;
                 int triedPivs = 0;
 
-                for (int cPiv = 0; cPiv < 16 && triedPivs < 3; cPiv++)
+                for (int cPiv = 0; cPiv < 16 && triedPivs < 6; cPiv++)
                 {
                     bool allNz = true;
                     for (int pi = 0; pi < k; pi++)
@@ -214,15 +241,16 @@ internal static partial class RankGpu
                             if (av != 0)
                                 gAll = gAll == 0 ? av : IntGcd(gAll, av);
                         }
-                        if (gAll != 1 || maxA >= m / 3)
+                        if (gAll != 1 || boundMult * maxA >= m)
                             continue;
 
-                        long sc = ((long)maxA << 20) + ((long)nonUnit << 12) + l1;
+                        long sc = ((long)l1 << 16) + ((long)nonUnit << 10) + maxA;
                         if (sc < bestLegSc)
                         {
                             bestLegSc = sc;
                             bestPiv = cPiv;
                             bestQ = q;
+                            bestMaxA = maxA;
                             for (int c = 0; c < 16; c++)
                             {
                                 int v = (int)((long)q * ratios[c] % m);
@@ -233,7 +261,7 @@ internal static partial class RankGpu
                         }
                     }
 
-                    if (bestLegSc < (2L << 20))
+                    if (bestMaxA == 1)
                         break;
                 }
 
@@ -257,19 +285,25 @@ internal static partial class RankGpu
             int qProd = (int)((long)qScales[0] * qScales[1] % m * qScales[2] % m);
             int gammaTrue = (int)((long)gammaHat * CoprimeModInverse(qProd, m) % m);
             if (!TryReconstructRationalWeightModM(gammaTrue, m, out weightNum, out weightDen, requireScaleDivisible))
-                return false;
+            {
+                if (!relaxPreMatch)
+                    return false;
+                weightNum = 1;
+                weightDen = 1;
+            }
             if (forbidDenPrime > 1 && weightDen % forbidDenPrime == 0)
                 return false;
 
             int suppMismatch = 0;
             for (int i = 0; i < Width; i++)
             {
-                bool z0 = Mod(prodModPrimes[0][i], primes[0]) == 0;
-                for (int pi = 1; pi < k; pi++)
+                int zeros = 0;
+                for (int pi = 0; pi < k; pi++)
                 {
-                    if ((Mod(prodModPrimes[pi][i], primes[pi]) == 0) != z0)
-                        suppMismatch++;
+                    if (Mod(prodModPrimes[pi][i], primes[pi]) == 0)
+                        zeros++;
                 }
+                suppMismatch += zeros * (k - zeros);
             }
 
             score = ((long)suppMismatch << 32) + legScoreSum + ((long)(Math.Abs(weightNum) + weightDen) << 16);
@@ -492,7 +526,7 @@ internal static partial class RankGpu
                     {
                         continue;
                     }
-                    if ((sc >> 20) > 3 * maxTightEntry)
+                    if (l0.Max(Math.Abs) > maxTightEntry || l1.Max(Math.Abs) > maxTightEntry || l2.Max(Math.Abs) > maxTightEntry)
                         continue;
                     if (bestCand == null || sc < bestCand.Value.Score)
                     {
@@ -546,8 +580,8 @@ internal static partial class RankGpu
         }
 
         // Direct zero-Hensel multi-prime CRT rational reconstruction into Scale-denominated integer factors
-        // across 2 or 3 distinct odd primes (e.g. {7, 11, 13} => M = 1,001), invariant under independent
-        // per-product (F_p^*)^2 2-torus gauge scramblings and S_R product permutations on each prime.
+        // across 2 or 3 distinct odd primes (e.g. {7, 11, 13} => M = 1,001), invariant under arrival order,
+        // independent per-product (F_p^*)^2 2-torus gauge scramblings, and S_R product permutations on each prime.
         internal static int[]? TryReconstructRationalMultiPrimeCrt(int[][] factorsByPrime, ReadOnlySpan<int> primes)
         {
             int k = primes.Length;
@@ -567,160 +601,277 @@ internal static partial class RankGpu
                 }
             }
 
+            // Canonicalize prime order ascending so reconstruction is strictly arrival-order invariant.
+            int[] sortedPrimes = primes[..k].ToArray();
+            int[][] sortedFactors = new int[k][];
+            for (int i = 0; i < k; i++)
+                sortedFactors[i] = factorsByPrime[i];
+            for (int i = 0; i < k - 1; i++)
+            {
+                for (int j = i + 1; j < k; j++)
+                {
+                    if (sortedPrimes[j] < sortedPrimes[i])
+                    {
+                        (sortedPrimes[i], sortedPrimes[j]) = (sortedPrimes[j], sortedPrimes[i]);
+                        (sortedFactors[i], sortedFactors[j]) = (sortedFactors[j], sortedFactors[i]);
+                    }
+                }
+            }
+
             int rank = len / Width;
             const long Inf = 1L << 56;
-            long[,] cost01 = new long[rank, rank];
-            ReadOnlySpan<int> p01 = primes[..2];
-            int[] prod0 = new int[Width], prod1 = new int[Width];
+            int[] prod0 = new int[Width], prod1 = new int[Width], prod2 = new int[Width];
             int[][] pair01 = [prod0, prod1];
+            int[][] triple = [prod0, prod1, prod2];
             int[] l0 = new int[16], l1 = new int[16], l2 = new int[16];
-            var table2 = k == 2 ? new CrtProductCandidate?[rank, rank] : null;
 
-            for (int i = 0; i < rank; i++)
+            int[]? BuildScaledIfExact(CrtProductCandidate[] chosen)
             {
-                factorsByPrime[0].AsSpan(Width * i, Width).CopyTo(prod0);
-                uint m00 = LegSupportMask(prod0, primes[0], 0);
-                uint m01 = LegSupportMask(prod0, primes[0], 1);
-                uint m02 = LegSupportMask(prod0, primes[0], 2);
-                for (int j = 0; j < rank; j++)
+                int[] scaled = new int[len];
+                for (int t = 0; t < rank; t++)
                 {
-                    cost01[i, j] = Inf;
-                    var s1 = factorsByPrime[1].AsSpan(Width * j, Width);
-                    if ((m00 & LegSupportMask(s1, primes[1], 0)) == 0 ||
-                        (m01 & LegSupportMask(s1, primes[1], 1)) == 0 ||
-                        (m02 & LegSupportMask(s1, primes[1], 2)) == 0)
+                    var c = chosen[t];
+                    if (c.Den <= 0 || Scale % c.Den != 0)
+                        return null;
+                    int p0Max = c.L0.Max(Math.Abs), p1Max = c.L1.Max(Math.Abs), p2Max = c.L2.Max(Math.Abs);
+                    int carry = p0Max <= p1Max && p0Max <= p2Max ? 0 : (p1Max <= p2Max ? 1 : 2);
+                    for (int a = 0; a < 3; a++)
                     {
-                        continue;
-                    }
-                    s1.CopyTo(prod1);
-                    if (TryReconstructProductMultiPrimeCrt(pair01, p01, l0, l1, l2,
-                        out int wn, out int wd, out long sc, requireScaleDivisible: k == 2))
-                    {
-                        cost01[i, j] = sc;
-                        if (table2 != null)
-                            table2[i, j] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc);
+                        int[] leg = a == 0 ? c.L0 : (a == 1 ? c.L1 : c.L2);
+                        long factor = a == carry ? (long)c.Num * (Scale / c.Den) : Scale;
+                        for (int j = 0; j < 16; j++)
+                        {
+                            long val = factor * leg[j];
+                            if (Math.Abs(val) > int.MaxValue / 2)
+                                return null;
+                            scaled[Width * t + 16 * a + j] = (int)val;
+                        }
                     }
                 }
+                return HasProducts(scaled) && Exact(scaled) ? scaled : null;
             }
 
-            if (!TrySolveMinCostPerfectMatching(cost01, rank, Inf, out int[] match1))
-                return null;
-
-            CrtProductCandidate[] chosen = new CrtProductCandidate[rank];
             if (k == 2)
             {
+                long[,] cost01 = new long[rank, rank];
+                var table2 = new CrtProductCandidate?[rank, rank];
+                ReadOnlySpan<int> p01 = sortedPrimes;
                 for (int i = 0; i < rank; i++)
                 {
-                    if (table2![i, match1[i]] is not { } c2)
-                        return null;
-                    chosen[i] = c2;
-                }
-            }
-            else
-            {
-                long[,] cost012 = new long[rank, rank];
-                var table3 = new CrtProductCandidate?[rank, rank];
-                int[] prod2 = new int[Width];
-                int[][] triple = [prod0, prod1, prod2];
-
-                for (int i = 0; i < rank; i++)
-                {
-                    factorsByPrime[0].AsSpan(Width * i, Width).CopyTo(prod0);
-                    factorsByPrime[1].AsSpan(Width * match1[i], Width).CopyTo(prod1);
-                    uint m0 = LegSupportMask(prod0, primes[0], 0) & LegSupportMask(prod1, primes[1], 0);
-                    uint m1 = LegSupportMask(prod0, primes[0], 1) & LegSupportMask(prod1, primes[1], 1);
-                    uint m2 = LegSupportMask(prod0, primes[0], 2) & LegSupportMask(prod1, primes[1], 2);
-
-                    for (int u = 0; u < rank; u++)
+                    sortedFactors[0].AsSpan(Width * i, Width).CopyTo(prod0);
+                    uint m00 = LegSupportMask(prod0, sortedPrimes[0], 0);
+                    uint m01 = LegSupportMask(prod0, sortedPrimes[0], 1);
+                    uint m02 = LegSupportMask(prod0, sortedPrimes[0], 2);
+                    for (int j = 0; j < rank; j++)
                     {
-                        cost012[i, u] = Inf;
-                        var s2 = factorsByPrime[2].AsSpan(Width * u, Width);
-                        if ((m0 & LegSupportMask(s2, primes[2], 0)) == 0 ||
-                            (m1 & LegSupportMask(s2, primes[2], 1)) == 0 ||
-                            (m2 & LegSupportMask(s2, primes[2], 2)) == 0)
+                        cost01[i, j] = Inf;
+                        var s1 = sortedFactors[1].AsSpan(Width * j, Width);
+                        if ((m00 & LegSupportMask(s1, sortedPrimes[1], 0)) == 0 ||
+                            (m01 & LegSupportMask(s1, sortedPrimes[1], 1)) == 0 ||
+                            (m02 & LegSupportMask(s1, sortedPrimes[1], 2)) == 0)
                         {
                             continue;
                         }
-                        s2.CopyTo(prod2);
-                        if (TryReconstructProductMultiPrimeCrt(triple, primes, l0, l1, l2,
-                            out int wn, out int wd, out long sc3, requireScaleDivisible: true))
+                        s1.CopyTo(prod1);
+                        if (TryReconstructProductMultiPrimeCrt(pair01, p01, l0, l1, l2,
+                            out int wn, out int wd, out long sc, requireScaleDivisible: true))
                         {
-                            cost012[i, u] = sc3;
-                            table3[i, u] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc3);
+                            cost01[i, j] = sc;
+                            table2[i, j] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc);
                         }
                     }
                 }
 
-                if (!TrySolveMinCostPerfectMatching(cost012, rank, Inf, out int[] match2))
+                if (!TrySolveMinCostPerfectMatching(cost01, rank, Inf, out int[] match1))
                     return null;
+                var chosen2 = new CrtProductCandidate[rank];
                 for (int i = 0; i < rank; i++)
                 {
-                    if (table3[i, match2[i]] is not { } c3)
+                    if (table2[i, match1[i]] is not { } c2)
                         return null;
-                    chosen[i] = c3;
+                    chosen2[i] = c2;
                 }
+                return BuildScaledIfExact(chosen2);
             }
 
-            int[] scaled = new int[len];
-            for (int t = 0; t < rank; t++)
+            // For k == 3, try all three unordered initial prime pairings (preferring larger pair moduli first),
+            // first with strict M_pair / 3 leg pre-matching and then with relaxed M_pair / 2 pre-matching when
+            // sheared leg entries exceed one pair's M_pair / 3 bound while remaining well inside M_triple / 3.
+            ReadOnlySpan<(int A, int B, int C)> pairings = [(1, 2, 0), (2, 0, 1), (0, 1, 2)];
+            long[,] costPair = new long[rank, rank];
+            long[,] costTriple = new long[rank, rank];
+            var table3 = new CrtProductCandidate?[rank, rank];
+            var chosen3 = new CrtProductCandidate[rank];
+
+            for (int relaxPass = 0; relaxPass < 2; relaxPass++)
             {
-                var c = chosen[t];
-                if (c.Den <= 0 || Scale % c.Den != 0)
-                    return null;
-                int p0Max = c.L0.Max(Math.Abs), p1Max = c.L1.Max(Math.Abs), p2Max = c.L2.Max(Math.Abs);
-                int carry = p0Max <= p1Max && p0Max <= p2Max ? 0 : (p1Max <= p2Max ? 1 : 2);
-                for (int a = 0; a < 3; a++)
+                bool relaxPre = relaxPass == 1;
+                for (int po = 0; po < pairings.Length; po++)
                 {
-                    int[] leg = a == 0 ? c.L0 : (a == 1 ? c.L1 : c.L2);
-                    long factor = a == carry ? (long)c.Num * (Scale / c.Den) : Scale;
-                    for (int j = 0; j < 16; j++)
+                    var (ia, ib, ic) = pairings[po];
+                    int pa = sortedPrimes[ia], pb = sortedPrimes[ib], pc = sortedPrimes[ic];
+                    int[] fa = sortedFactors[ia], fb = sortedFactors[ib], fc = sortedFactors[ic];
+                    ReadOnlySpan<int> pairP = [pa, pb];
+                    ReadOnlySpan<int> tripleP = [pa, pb, pc];
+
+                    for (int i = 0; i < rank; i++)
                     {
-                        long val = factor * leg[j];
-                        if (Math.Abs(val) > int.MaxValue / 2)
-                            return null;
-                        scaled[Width * t + 16 * a + j] = (int)val;
+                        fa.AsSpan(Width * i, Width).CopyTo(prod0);
+                        uint m00 = LegSupportMask(prod0, pa, 0);
+                        uint m01 = LegSupportMask(prod0, pa, 1);
+                        uint m02 = LegSupportMask(prod0, pa, 2);
+                        for (int j = 0; j < rank; j++)
+                        {
+                            costPair[i, j] = Inf;
+                            var s1 = fb.AsSpan(Width * j, Width);
+                            if ((m00 & LegSupportMask(s1, pb, 0)) == 0 ||
+                                (m01 & LegSupportMask(s1, pb, 1)) == 0 ||
+                                (m02 & LegSupportMask(s1, pb, 2)) == 0)
+                            {
+                                continue;
+                            }
+                            s1.CopyTo(prod1);
+                            if (TryReconstructProductMultiPrimeCrt(pair01, pairP, l0, l1, l2,
+                                out _, out _, out long sc, requireScaleDivisible: false, relaxPreMatch: relaxPre))
+                            {
+                                costPair[i, j] = sc;
+                            }
+                        }
                     }
+
+                    if (!TrySolveMinCostPerfectMatching(costPair, rank, Inf, out int[] match1))
+                        continue;
+
+                    for (int i = 0; i < rank; i++)
+                    {
+                        for (int u = 0; u < rank; u++)
+                            table3[i, u] = null;
+                        fa.AsSpan(Width * i, Width).CopyTo(prod0);
+                        fb.AsSpan(Width * match1[i], Width).CopyTo(prod1);
+                        uint m0 = LegSupportMask(prod0, pa, 0) & LegSupportMask(prod1, pb, 0);
+                        uint m1 = LegSupportMask(prod0, pa, 1) & LegSupportMask(prod1, pb, 1);
+                        uint m2 = LegSupportMask(prod0, pa, 2) & LegSupportMask(prod1, pb, 2);
+
+                        for (int u = 0; u < rank; u++)
+                        {
+                            costTriple[i, u] = Inf;
+                            var s2 = fc.AsSpan(Width * u, Width);
+                            if ((m0 & LegSupportMask(s2, pc, 0)) == 0 ||
+                                (m1 & LegSupportMask(s2, pc, 1)) == 0 ||
+                                (m2 & LegSupportMask(s2, pc, 2)) == 0)
+                            {
+                                continue;
+                            }
+                            s2.CopyTo(prod2);
+                            if (TryReconstructProductMultiPrimeCrt(triple, tripleP, l0, l1, l2,
+                                out int wn, out int wd, out long sc3, requireScaleDivisible: true))
+                            {
+                                costTriple[i, u] = sc3;
+                                table3[i, u] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc3);
+                            }
+                        }
+                    }
+
+                    if (!TrySolveMinCostPerfectMatching(costTriple, rank, Inf, out int[] match2))
+                        continue;
+
+                    bool allFound = true;
+                    for (int i = 0; i < rank; i++)
+                    {
+                        if (table3[i, match2[i]] is not { } c3)
+                        {
+                            allFound = false;
+                            break;
+                        }
+                        chosen3[i] = c3;
+                    }
+                    if (allFound && BuildScaledIfExact(chosen3) is { } exactScaled)
+                        return exactScaled;
                 }
             }
 
-            return HasProducts(scaled) && Exact(scaled) ? scaled : null;
+            return null;
         }
 
-        internal int[]? RememberAndTryMultiPrimeCrtLift(int[] endpoint, int p)
+        internal int[]? RememberAndTryMultiPrimeCrtLift(int[] endpoint, int p, string? precomputedKey = null)
         {
             if (p <= 2 || p == 4 || endpoint.Length == 0 || endpoint.Length % Width != 0)
                 return null;
             int rank = endpoint.Length / Width;
-            int[][] peers;
-            int[] peerPrimes;
-            lock (recentModularEndpoints)
+            string epKey = precomputedKey ?? ComputeModularEndpointKey(endpoint, p);
+            SavedModularEndpoint[] peers;
+            lock (crtEndpointsGate)
             {
-                recentModularEndpoints[(rank, p)] = endpoint.ToArray();
-                var listF = new List<int[]>(3) { endpoint };
-                var listP = new List<int>(3) { p };
-                foreach (var ((r, q), fx) in recentModularEndpoints)
+                RecentModularEndpoints.RemoveAll(e => e.Rank == rank && e.P == p && e.Key == epKey);
+                int sameBucketCount = 0;
+                for (int i = RecentModularEndpoints.Count - 1; i >= 0; i--)
                 {
-                    if (r == rank && q != p && IntGcd(q, p) == 1 && listP.All(prev => IntGcd(prev, q) == 1))
+                    var e = RecentModularEndpoints[i];
+                    if (e.Rank == rank && e.P == p)
                     {
-                        listF.Add(fx);
-                        listP.Add(q);
-                        if (listP.Count == 3)
-                            break;
+                        sameBucketCount++;
+                        if (sameBucketCount >= MaxSavedEndpointsPerRankPrime)
+                            RecentModularEndpoints.RemoveAt(i);
                     }
                 }
-                peers = [.. listF];
-                peerPrimes = [.. listP];
+                RecentModularEndpoints.Add(new(rank, p, epKey, endpoint.ToArray()));
+                peers = RecentModularEndpoints
+                    .Where(e => e.Rank == rank && e.P != p && IntGcd(e.P, p) == 1)
+                    .Reverse()
+                    .ToArray();
             }
 
-            if (peerPrimes.Length == 3 && TryReconstructRationalMultiPrimeCrt(peers, peerPrimes) is { } hit3)
+            if (peers.Length == 0)
+                return null;
+
+            // Enumerate all pairwise-coprime triples (endpoint, peer_i, peer_j) ordered by descending
+            // modulus product p * q_i * q_j (and recency on ties), so earlier small primes (3, 5) or
+            // incompatible frames never monopolize peer selection over compatible {7, 11, 13} endpoints.
+            var triples = new List<(long ModProd, int I, int J)>();
+            for (int i = 0; i < peers.Length; i++)
             {
-                MultiPrimeCrtLifts++;
-                return hit3;
+                for (int j = i + 1; j < peers.Length; j++)
+                {
+                    if (peers[i].P != peers[j].P && IntGcd(peers[i].P, peers[j].P) == 1)
+                        triples.Add(((long)p * peers[i].P * peers[j].P, i, j));
+                }
             }
-            for (int i = 1; i < peerPrimes.Length; i++)
+            triples.Sort((a, b) =>
             {
-                ReadOnlySpan<int> pairP = [p, peerPrimes[i]];
-                if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i]], pairP) is { } hit2)
+                int cmp = b.ModProd.CompareTo(a.ModProd);
+                if (cmp != 0)
+                    return cmp;
+                cmp = a.I.CompareTo(b.I);
+                return cmp != 0 ? cmp : a.J.CompareTo(b.J);
+            });
+
+            int maxTriples = Math.Min(triples.Count, 16);
+            for (int ti = 0; ti < maxTriples; ti++)
+            {
+                var (_, i, j) = triples[ti];
+                ReadOnlySpan<int> tripleP = [p, peers[i].P, peers[j].P];
+                if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i].Factors, peers[j].Factors], tripleP) is { } hit3)
+                {
+                    MultiPrimeCrtLifts++;
+                    return hit3;
+                }
+            }
+
+            var pairs = new List<(long ModProd, int I)>(peers.Length);
+            for (int i = 0; i < peers.Length; i++)
+                pairs.Add(((long)p * peers[i].P, i));
+            pairs.Sort((a, b) =>
+            {
+                int cmp = b.ModProd.CompareTo(a.ModProd);
+                return cmp != 0 ? cmp : a.I.CompareTo(b.I);
+            });
+
+            int maxPairs = Math.Min(pairs.Count, 16);
+            for (int pi = 0; pi < maxPairs; pi++)
+            {
+                int i = pairs[pi].I;
+                ReadOnlySpan<int> pairP = [p, peers[i].P];
+                if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i].Factors], pairP) is { } hit2)
                 {
                     MultiPrimeCrtLifts++;
                     return hit2;

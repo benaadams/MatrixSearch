@@ -269,10 +269,105 @@ public sealed class ExactFlatTests
                 for (int i = 0; i < d0; i++)
                     for (int j = 0; j < d1; j++)
                         for (int l = 0; l < d2; l++)
-                            c[(i * d1 + j) * d2 + l] = (c[(i * d1 + j) * d2 + l] + u[i] * v[j] * w[l]) % mod;
+                            c[(i * d1 + j) * d2 + l] = (int)((c[(i * d1 + j) * d2 + l] + (long)u[i] * v[j] % mod * w[l]) % mod);
             }
             return c;
         }
+    }
+
+    /// <summary>
+    /// Large primes up to 65,521 (including p = 45,007) must never suffer 32-bit accumulator overflow
+    /// that falsely certifies planted rank-k tensors dead, while still certifying genuinely higher-rank
+    /// tensors dead and updating ExactViable flags on successful width-24 redraws.
+    /// </summary>
+    [Fact]
+    public void LargePrimeCompoundCutsAvoidOverflowAndWidth24RedrawUpdatesExactViable()
+    {
+        var rng = new Random(45007);
+        foreach (int p in new[] { 45007, 65521 })
+        {
+            // Dense planted 5-term tensors across multiple shapes (including rank-one-slice peelable cores):
+            for (int trial = 0; trial < 6; trial++)
+            {
+                int[] planted5 = new int[5 * 5 * 5];
+                for (int r = 0; r < 5; r++)
+                {
+                    int[] u = trial == 0 && r == 0
+                        ? [1, 0, 0, 0, 0]
+                        : Enumerable.Range(0, 5).Select(i => trial == 0 && i == 0 ? 0 : 1 + rng.Next(p - 1)).ToArray();
+                    int[] v = Enumerable.Range(0, 5).Select(_ => 1 + rng.Next(p - 1)).ToArray();
+                    int[] w = Enumerable.Range(0, 5).Select(_ => 1 + rng.Next(p - 1)).ToArray();
+                    for (int i = 0; i < 5; i++)
+                        for (int j = 0; j < 5; j++)
+                            for (int l = 0; l < 5; l++)
+                                planted5[(i * 5 + j) * 5 + l] = (int)((planted5[(i * 5 + j) * 5 + l] + (long)u[i] * v[j] % p * w[l]) % p);
+                }
+                Assert.False(RankGpu.LiveState.FlatCertifyCoreCompoundDead(planted5, 5, 5, 5, p, 5, seed: 100 + trial));
+            }
+
+            // Planted 12-term tensor in 12 x 8 x 8 at p = 45007 / 65521 exercises Koszul m=3,5,7 and Compound-2 with large residues:
+            int[] planted12 = new int[12 * 8 * 8];
+            for (int r = 0; r < 12; r++)
+            {
+                int[] u = Enumerable.Range(0, 12).Select(_ => (p - 500) + rng.Next(499)).ToArray();
+                int[] v = Enumerable.Range(0, 8).Select(_ => (p - 500) + rng.Next(499)).ToArray();
+                int[] w = Enumerable.Range(0, 8).Select(_ => (p - 500) + rng.Next(499)).ToArray();
+                for (int i = 0; i < 12; i++)
+                    for (int j = 0; j < 8; j++)
+                        for (int l = 0; l < 8; l++)
+                            planted12[(i * 8 + j) * 8 + l] = (int)((planted12[(i * 8 + j) * 8 + l] + (long)u[i] * v[j] % p * w[l]) % p);
+            }
+            Assert.False(RankGpu.LiveState.FlatCertifyCoreCompoundDead(planted12, 12, 8, 8, p, 12, seed: 777));
+
+            // Positive control at large prime: 3 x 3 x 3 alternating tensor has rank > 3 over every characteristic:
+            int[] alt3 = new int[27];
+            alt3[(0 * 3 + 1) * 3 + 2] = 1;
+            alt3[(0 * 3 + 2) * 3 + 1] = p - 1;
+            alt3[(1 * 3 + 2) * 3 + 0] = 1;
+            alt3[(1 * 3 + 0) * 3 + 2] = p - 1;
+            alt3[(2 * 3 + 0) * 3 + 1] = 1;
+            alt3[(2 * 3 + 1) * 3 + 0] = p - 1;
+            Assert.True(RankGpu.LiveState.FlatCertifyCoreCompoundDead(alt3, 3, 3, 3, p, 3, seed: 42));
+        }
+
+        // Width-24 redraw on rank-45 F_7 clean fixture (seed = 3, CutTurn = 6) must promote ExactViable and clear ExactFallback:
+        string cleanPath = File.Exists("clean_lower40_45.json")
+            ? "clean_lower40_45.json"
+            : "fixtures/field/clean_lower40_45.json";
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(cleanPath));
+        int[]? r45F7 = null;
+        foreach (var el in doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray())
+        {
+            if (el.GetProperty("Rank").GetInt32() == 45 && el.GetProperty("P").GetInt32() == 7)
+            {
+                r45F7 = el.GetProperty("FeasibleBest").Deserialize<int[]>();
+                break;
+            }
+        }
+        Assert.NotNull(r45F7);
+        int err45 = CountFieldErrors(r45F7!, 7);
+        var sub45 = RankGpu.LiveState.Evaluate216(r45F7!, 7);
+        var lane45 = new RankGpu.LiveState.PrimeLane
+        {
+            Rank = 45,
+            P = 7,
+            Origin = "orbit/SkewS3",
+            FeasibleBest = r45F7!,
+            FeasibleErrors = err45,
+            CleanBest = r45F7!,
+            CleanBestErrors = err45,
+            BlockBest = r45F7!,
+            BlockBestErrors = err45,
+            BlockBestDeficient = sub45.DeficientBlocks,
+            BlockBestSpanDeficient = sub45.SpanDeficientBlocks,
+        };
+        var probe = RankGpu.LiveDefect.ProbePrimeJointWindow(lane45, seed: 3, cutTurn: 6);
+        Assert.True(probe.Alive);
+        Assert.True(probe.ExactMode);
+        Assert.False(probe.FlatDead);
+        Assert.True(probe.ExactViable);
+        Assert.False(probe.ExactFallback);
+        Assert.True(probe.ScreenViable);
     }
 
     /// <summary>

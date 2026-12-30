@@ -317,18 +317,14 @@ internal static partial class RankGpu
                 : origin;
 
             ReadOnlySpan<int> targetPrimes = [7, 11, 13];
+            // Snapshot independent pre-existing clean peers before target-prime transfers mutate sibling lanes,
+            // so a newly single-prime-copied target is not immediately self-CRT'd onto the remaining prime.
+            var preExistingAux = new Dictionary<int, int[]>(2);
             for (int pi = 0; pi < targetPrimes.Length; pi++)
             {
-                int q = targetPrimes[pi];
-                if (q == pSrc)
+                int pAux = targetPrimes[pi];
+                if (pAux == pSrc)
                     continue;
-                CrossPrimeTransfersTried++;
-                if (TransferWeightedSamplesAcrossPrimes(stdFactors, pSrc, q, out int[] xfer))
-                    OfferTransferredCleanCandidate(rank, origin, groupTag, q, xfer, isRefresh, fromMultiPrimeCrt: false);
-
-                // When the third prime pAux in {7, 11, 13} \ {pSrc, q} also holds a standard-basis four-law
-                // record at this rank, run shared-pivot two-prime CRT + 2D lattice synthesis modulo pSrc * pAux.
-                int pAux = 7 + 11 + 13 - pSrc - q;
                 var auxLane = PrimeLanes
                     .Where(l => l.P == pAux && l.Rank == rank && l.CleanBest.Length == w && l.CleanBestErrors > 0)
                     .OrderBy(l => l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2)
@@ -338,10 +334,40 @@ internal static partial class RankGpu
                 {
                     int[] auxStd = auxLane.BasisInv.Length == 48 && !IsIdentityFrame48(auxLane.BasisInv)
                         ? UnapplyBasisFrame(auxLane.CleanBest, auxLane.BasisInv, pAux)
-                        : auxLane.CleanBest;
+                        : auxLane.CleanBest.ToArray();
+                    preExistingAux[pAux] = auxStd;
+                }
+            }
+
+            for (int pi = 0; pi < targetPrimes.Length; pi++)
+            {
+                int q = targetPrimes[pi];
+                if (q == pSrc)
+                    continue;
+                CrossPrimeTransfersTried++;
+                int[]? singleCanon = null;
+                if (TransferWeightedSamplesAcrossPrimes(stdFactors, pSrc, q, out int[] xfer))
+                {
+                    singleCanon = xfer.ToArray();
+                    CanonicalizeProductGaugeHeight(singleCanon, q);
+                    OfferTransferredCleanCandidate(rank, origin, groupTag, q, xfer, isRefresh, fromMultiPrimeCrt: false);
+                }
+
+                // When the third prime pAux in {7, 11, 13} \ {pSrc, q} already held a standard-basis four-law
+                // record at this rank, run shared-pivot two-prime CRT + 2D lattice synthesis modulo pSrc * pAux
+                // and count CRT attempts in CrossPrimeTransfersTried as well as CrossPrimeCrtTried.
+                int pAux = 7 + 11 + 13 - pSrc - q;
+                if (preExistingAux.TryGetValue(pAux, out int[]? auxStd))
+                {
+                    CrossPrimeTransfersTried++;
                     CrossPrimeCrtTried++;
                     if (TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, auxStd, pAux, q, out int[] crtXfer, out _))
-                        OfferTransferredCleanCandidate(rank, origin, groupTag, q, crtXfer, isRefresh, fromMultiPrimeCrt: true);
+                    {
+                        int[] crtCanon = crtXfer.ToArray();
+                        CanonicalizeProductGaugeHeight(crtCanon, q);
+                        if (singleCanon == null || !crtCanon.AsSpan().SequenceEqual(singleCanon))
+                            OfferTransferredCleanCandidate(rank, origin, groupTag, q, crtXfer, isRefresh, fromMultiPrimeCrt: true);
+                    }
                 }
             }
         }
@@ -397,10 +423,17 @@ internal static partial class RankGpu
                 if (!Skip47)
                     return;
                 string cleanOrigin = $"clean/{groupTag}";
-                AddPrime(q, cleanOrigin, xfer, qErr);
-                dstLane = PrimeLanes.Find(l => l.P == q && l.Rank == rank && l.Origin == cleanOrigin);
-                if (dstLane == null)
-                    return;
+                dstLane = new PrimeLane
+                {
+                    P = q,
+                    Rank = rank,
+                    Origin = cleanOrigin,
+                    Current = xfer,
+                    Best = xfer,
+                    Errors = qErr,
+                };
+                PrimeLanes.Add(dstLane);
+                EnsureBaselineSupport(dstLane);
             }
 
             dstLane.OwnerState = this;
@@ -413,7 +446,8 @@ internal static partial class RankGpu
             if (qErr <= BlockErrorCeiling(rank))
             {
                 UpdateFeasibleChampions(dstLane, xfer, qErr, out feasRec,
-                    residual: qRes, precheckedFeasible: true, precomputedSub216: qSub, isRefresh: isRefresh);
+                    residual: qRes, precheckedFeasible: true, precomputedSub216: qSub, isRefresh: isRefresh,
+                    allowCrossPrimeTransfer: false);
             }
 
             if (cleanRec || feasRec)

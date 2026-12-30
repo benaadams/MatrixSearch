@@ -290,7 +290,25 @@ public sealed class GlnInspiredSearchTests
     [Fact]
     public void MultiPrimeCrtTransfersAndLiftsHighHeightShearedPermutedRank48WhereSinglePrimeFails()
     {
-        // Verify 2D Gauss lattice weight recovery on a non-smooth fraction outside MultiPrimeSmoothDenominators:
+        // Verify 2D Gauss lattice weight recovery gives strict precedence to the unique bounded Euclidean solution:
+        // For 53 mod 77, 5 / 3 satisfies 2 * 5^2 = 50 < 77 and 2 * 3^2 = 18 < 77, whereas 1 / 16 lies outside the ball.
+        Assert.True(LiveState.TryReconstructRationalWeightModM(53, 77, out int w53Num, out int w53Den));
+        Assert.Equal(5, w53Num);
+        Assert.Equal(3, w53Den);
+
+        int[] oneProd7 = new int[Width];
+        int[] oneProd11 = new int[Width];
+        oneProd7[0] = Mod(5 * Reciprocal(3, 7), 7); // 5/3 mod 7 = 4
+        oneProd7[16] = 1;
+        oneProd7[32] = 1;
+        oneProd11[0] = Mod(5 * Reciprocal(3, 11), 11); // 5/3 mod 11 = 9
+        oneProd11[16] = 1;
+        oneProd11[32] = 1;
+        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(oneProd7, 7, oneProd11, 11, 13, out int[] oneProd13));
+        int transferredTriple13 = oneProd13[0] * oneProd13[16] % 13 * oneProd13[32] % 13;
+        Assert.Equal(6, transferredTriple13); // 5 * 3^-1 mod 13 = 6 (not 1/16 mod 13 = 9)
+
+        // Verify non-smooth fraction recovery modulo 1,001:
         const int m3 = 7 * 11 * 13;
         int gammaNonSmooth = Mod(-17 * Reciprocal(19 % 7, 7), 7);
         int g11 = Mod(-17 * Reciprocal(19 % 11, 11), 11);
@@ -301,78 +319,168 @@ public sealed class GlnInspiredSearchTests
         Assert.Equal(-17, recNum);
         Assert.Equal(19, recDen);
 
-        // Build an exact rational rank-48 decomposition with SL_4(Z) shears of magnitude 3 (exceeding (7 - 1) / 2)
-        // and non-unit rational product reweightings (5 / 8 and 3 / 16):
-        using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
-        var terms = doc.RootElement.GetProperty("Terms");
-        var ratProducts = new (int Num, int Den, int[] L0, int[] L1, int[] L2)[48];
-        for (int t = 0; t < 48; t++)
+        // Build sheared rank-48 identities via a shared helper:
+        static (int Num, int Den, int[] L0, int[] L1, int[] L2)[] BuildShearedRank48(int shearA, int shearB)
         {
-            var term = terms[t];
-            var (n0, d0, l0) = ParsePrimitiveLeg(term.GetProperty("U"));
-            var (n1, d1, l1) = ParsePrimitiveLeg(term.GetProperty("V"));
-            var (n2, d2, l2) = ParsePrimitiveLeg(term.GetProperty("W"));
-
-            // Apply trace-preserving SL_4(Z)^3 shears:
-            // Mode 0: row 0 += 3 * row 1  <=>  Mode 2: col 1 -= 3 * col 0
-            for (int col = 0; col < 4; col++)
-                l0[col] += 3 * l0[4 + col];
-            for (int row = 0; row < 4; row++)
-                l2[4 * row + 1] -= 3 * l2[4 * row];
-
-            // Mode 1: row 2 -= 2 * row 3  <=>  Mode 0: col 3 += 2 * col 2
-            for (int col = 0; col < 4; col++)
-                l1[8 + col] -= 2 * l1[12 + col];
-            for (int row = 0; row < 4; row++)
-                l0[4 * row + 3] += 2 * l0[4 * row + 2];
-
-            int wNum = n0 * n1 * n2;
-            int wDen = d0 * d1 * d2;
-            if (t % 6 == 0)
+            using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
+            var terms = doc.RootElement.GetProperty("Terms");
+            var products = new (int Num, int Den, int[] L0, int[] L1, int[] L2)[48];
+            for (int t = 0; t < 48; t++)
             {
-                // Multiply leg 0 by 5 and divide weight by 5 (introducing 5-scaled leg + rational weight)
-                for (int c = 0; c < 16; c++)
-                    l0[c] *= 5;
-                wDen *= 5;
-                // Wait: 5 is coprime to 7, 11, 13! Normalize primitive leg back and put 5/8 via reciprocal leg scale:
-                int gLeg = l0.Aggregate(0, (acc, v) => v == 0 ? acc : (acc == 0 ? Math.Abs(v) : Gcd(acc, Math.Abs(v))));
-                for (int c = 0; c < 16; c++)
-                    l0[c] /= gLeg;
-                wNum *= gLeg;
+                var term = terms[t];
+                var (n0, d0, l0) = ParsePrimitiveLeg(term.GetProperty("U"));
+                var (n1, d1, l1) = ParsePrimitiveLeg(term.GetProperty("V"));
+                var (n2, d2, l2) = ParsePrimitiveLeg(term.GetProperty("W"));
+
+                for (int col = 0; col < 4; col++)
+                    l0[col] += shearA * l0[4 + col];
+                for (int row = 0; row < 4; row++)
+                    l2[4 * row + 1] -= shearA * l2[4 * row];
+
+                for (int col = 0; col < 4; col++)
+                    l1[8 + col] -= shearB * l1[12 + col];
+                for (int row = 0; row < 4; row++)
+                    l0[4 * row + 3] += shearB * l0[4 * row + 2];
+
+                int wNum = n0 * n1 * n2;
+                int wDen = d0 * d1 * d2;
+                int gW = Gcd(Math.Abs(wNum), wDen);
+                products[t] = (wNum / gW, wDen / gW, l0, l1, l2);
             }
-            int gW = Gcd(Math.Abs(wNum), wDen);
-            ratProducts[t] = (wNum / gW, wDen / gW, l0, l1, l2);
+            return products;
         }
 
-        // Reduce modulo 7, 11, 13 with independent 2-torus gauge scramblings AND independent S_48 product permutations:
+        // 1. Boundary leg magnitude 25 < 77 / 3 (exact max leg entry = 25 on sheared rank48.json, rejected by
+        // truncating integer division 77 / 3 == 25): two-prime (7, 11) transfer and lift succeed and survive
+        // Freeze() checkpoint round-trips between the F_7 and F_11 endpoints:
         var rng = new Random(20261230);
-        int[] mod7 = ReduceScrambledAndPermuted(ratProducts, 7, rng);
-        int[] mod11 = ReduceScrambledAndPermuted(ratProducts, 11, rng);
-        int[] mod13 = ReduceScrambledAndPermuted(ratProducts, 13, rng);
+        var boundary25Products = BuildShearedRank48(shearA: 1, shearB: 8);
+        Assert.Equal(25, boundary25Products.Max(p => Math.Max(p.L0.Max(Math.Abs), Math.Max(p.L1.Max(Math.Abs), p.L2.Max(Math.Abs)))));
+        int[] b7 = ReduceScrambledAndPermuted(boundary25Products, 7, rng);
+        int[] b11 = ReduceScrambledAndPermuted(boundary25Products, 11, rng);
+        int[] b13 = ReduceScrambledAndPermuted(boundary25Products, 13, rng);
 
-        Assert.All(FieldResidual(mod7, 7), v => Assert.Equal(0, v));
-        Assert.All(FieldResidual(mod11, 11), v => Assert.Equal(0, v));
-        Assert.All(FieldResidual(mod13, 13), v => Assert.Equal(0, v));
+        Assert.False(LiveState.TransferWeightedSamplesAcrossPrimes(b7, 7, 13, out int[] badSingle) &&
+            FieldResidual(badSingle, 13).All(v => v == 0));
 
-        // Single-prime WeightedSamples fails on F_7 -> F_13 because entries exceed (7 - 1) / 2 = 3:
-        bool singleOk = LiveState.TransferWeightedSamplesAcrossPrimes(mod7, 7, 13, out int[] single7To13) &&
-            FieldResidual(single7To13, 13).All(v => v == 0);
-        Assert.False(singleOk);
-
-        // Two-prime shared-pivot CRT + Hungarian matching recovers F_13 from (F_7, F_11) and F_7 from (F_11, F_13) with 0 errors:
-        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(mod7, 7, mod11, 11, 13, out int[] crtTo13));
+        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(b7, 7, b11, 11, 13, out int[] crtTo13));
         Assert.All(FieldResidual(crtTo13, 13), v => Assert.Equal(0, v));
-
-        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(mod11, 11, mod13, 13, 7, out int[] crtTo7));
+        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(b11, 11, b13, 13, 7, out int[] crtTo7));
         Assert.All(FieldResidual(crtTo7, 7), v => Assert.Equal(0, v));
 
-        // Three-prime zero-Hensel CRT rational reconstruction recovers all 4,096 exact Q entries immediately:
-        var state = new LiveState();
-        Assert.Null(state.RememberAndTryMultiPrimeCrtLift(mod7, 7));
-        int[]? liftedQ = state.RememberAndTryMultiPrimeCrtLift(mod11, 11) ?? state.RememberAndTryMultiPrimeCrtLift(mod13, 13);
-        Assert.NotNull(liftedQ);
-        Assert.True(Exact(liftedQ!));
-        Assert.True(state.MultiPrimeCrtLifts >= 1);
+        var preFreeze = new LiveState();
+        Assert.Null(preFreeze.RememberAndTryMultiPrimeCrtLift(b7, 7));
+        preFreeze.Attempted = [LiveState.ComputeModularEndpointKey(b7, 7)];
+        var postFreeze = preFreeze.Freeze();
+        Assert.NotEmpty(postFreeze.RecentModularEndpoints);
+        Assert.Contains(LiveState.ComputeModularEndpointKey(b7, 7), postFreeze.Attempted);
+        postFreeze.PendingWorkerHits.Enqueue(new(11, b11));
+        int[]? liftedAcrossFreeze = postFreeze.TakeWorkerProof(ceiling: 49);
+        Assert.NotNull(liftedAcrossFreeze);
+        Assert.True(Exact(liftedAcrossFreeze!));
+        Assert.Equal(1, postFreeze.MultiPrimeCrtLifts);
+
+        // Legacy checkpoint case: Attempted survived while RecentModularEndpoints was empty;
+        // re-encountering b7 must still record b7 and combine with a newly arrived b11 peer:
+        var legacyResumed = postFreeze.Freeze();
+        legacyResumed.RecentModularEndpoints.Clear();
+        Assert.Null(legacyResumed.RememberAndTryMultiPrimeCrtLift(b11, 11));
+        legacyResumed.PendingWorkerHits.Enqueue(new(7, b7));
+        int[]? liftedFromLegacyAttempted = legacyResumed.TakeWorkerProof(ceiling: 49);
+        Assert.NotNull(liftedFromLegacyAttempted);
+        Assert.True(Exact(liftedFromLegacyAttempted!));
+        Assert.Equal(2, legacyResumed.MultiPrimeCrtLifts);
+
+        // 2. Incompatible earlier primes (mod 3 and mod 5 in opposite-direction lower-triangular frames that do not
+        // lie on the upper-triangular shear subgroup of b/h) must never block compatible {7, 11, 13} endpoints:
+        int[] f3 = ScrambleTwoTorusGauge(LoadExactRank48Mod(3), 3, rng);
+        int[] f3Tmp = new int[f3.Length];
+        LiveState.ApplyElementaryShear(f3, f3Tmp, 3, 0, 1, 0, +1);
+        f3 = f3Tmp;
+        int[] f5 = ScrambleTwoTorusGauge(LoadExactRank48Mod(5), 5, rng);
+        int[] f5Tmp = new int[f5.Length];
+        LiveState.ApplyElementaryShear(f5, f5Tmp, 5, 1, 3, 2, +2);
+        f5 = f5Tmp;
+        var peerState = new LiveState();
+        Assert.Null(peerState.RememberAndTryMultiPrimeCrtLift(f3, 3));
+        Assert.Null(peerState.RememberAndTryMultiPrimeCrtLift(f5, 5));
+        Assert.Null(peerState.RememberAndTryMultiPrimeCrtLift(b7, 7));
+        int[]? liftedDespite3And5 = peerState.RememberAndTryMultiPrimeCrtLift(b11, 11);
+        Assert.NotNull(liftedDespite3And5);
+        Assert.True(Exact(liftedDespite3And5!));
+
+        // 3. Genuine three-prime reconstruction:
+        // (a) Astra's shear (6, 4) reproducer succeeds across all 6 arrival orders (including [11, 13, 7]), and
+        // (b) higher shear (8, 6) has leg entries > 143 / 3 = 47 so EVERY two-prime pair (7, 11), (7, 13), (11, 13)
+        //     provably returns null while three-prime CRT (M = 1,001) recovers exact Q across all 6 arrival orders
+        //     even when incompatible mod-3 and mod-5 reductions arrived earlier and Freeze() intervened:
+        foreach (var (sA, sB, requireAllTwoPrimeNull) in new[] { (6, 4, false), (8, 6, true) })
+        {
+            var highShearProducts = BuildShearedRank48(shearA: sA, shearB: sB);
+            int[] h7 = ReduceScrambledAndPermuted(highShearProducts, 7, rng);
+            int[] h11 = ReduceScrambledAndPermuted(highShearProducts, 11, rng);
+            int[] h13 = ReduceScrambledAndPermuted(highShearProducts, 13, rng);
+
+            Assert.Null(LiveState.TryReconstructRationalMultiPrimeCrt([h7, h11], [7, 11]));
+            Assert.Null(LiveState.TryReconstructRationalMultiPrimeCrt([h7, h13], [7, 13]));
+            if (requireAllTwoPrimeNull)
+                Assert.Null(LiveState.TryReconstructRationalMultiPrimeCrt([h11, h13], [11, 13]));
+
+            (int[] Factors, int P)[][] allSixOrders =
+            [
+                [(h11, 11), (h13, 13), (h7, 7)],
+                [(h13, 13), (h7, 7), (h11, 11)],
+                [(h7, 7), (h11, 11), (h13, 13)],
+                [(h7, 7), (h13, 13), (h11, 11)],
+                [(h11, 11), (h7, 7), (h13, 13)],
+                [(h13, 13), (h11, 11), (h7, 7)],
+            ];
+            foreach (var order in allSixOrders)
+            {
+                int[]? lifted3 = LiveState.TryReconstructRationalMultiPrimeCrt(
+                    [order[0].Factors, order[1].Factors, order[2].Factors],
+                    [order[0].P, order[1].P, order[2].P]);
+                Assert.NotNull(lifted3);
+                Assert.True(Exact(lifted3!));
+            }
+
+            if (requireAllTwoPrimeNull)
+            {
+                var state3 = new LiveState();
+                Assert.Null(state3.RememberAndTryMultiPrimeCrtLift(f3, 3));
+                Assert.Null(state3.RememberAndTryMultiPrimeCrtLift(f5, 5));
+                Assert.Null(state3.RememberAndTryMultiPrimeCrtLift(h11, 11));
+                var frozen3 = state3.Freeze();
+                Assert.Null(frozen3.RememberAndTryMultiPrimeCrtLift(h13, 13));
+                int[]? lifted3Sequential = frozen3.RememberAndTryMultiPrimeCrtLift(h7, 7);
+                Assert.NotNull(lifted3Sequential);
+                Assert.True(Exact(lifted3Sequential!));
+                Assert.Equal(1, frozen3.MultiPrimeCrtLifts);
+            }
+        }
+
+        // 4. Cross-prime transfer telemetry consistency on R40 F_11 clean fixture:
+        int[] clean40F11 = LoadCleanFixtureFactors(40, 11);
+        int err40 = FieldResidual(clean40F11, 11).Count(v => v != 0);
+        var xferState = new LiveState();
+        xferState.Allocation.Skip47 = true;
+        var srcLane40 = new LiveState.PrimeLane
+        {
+            Rank = 40,
+            P = 11,
+            Origin = "clean/imported",
+            FeasibleBest = clean40F11,
+            FeasibleErrors = err40,
+            CleanBest = clean40F11,
+            CleanBestErrors = err40,
+        };
+        xferState.PrimeLanes.Add(srcLane40);
+        xferState.TryTransferCleanRecordAcrossPrimes(srcLane40, clean40F11);
+        Assert.Equal(2, xferState.CrossPrimeTransfersTried);
+        Assert.Equal(2, xferState.CrossPrimeFourLawPreserved);
+        Assert.Equal(0, xferState.CrossPrimeCrtTried);
+        Assert.True(xferState.CrossPrimeFourLawPreserved <= xferState.CrossPrimeTransfersTried);
+        Assert.True(xferState.CrossPrimeCrtPreserved <= xferState.CrossPrimeCrtTried);
 
         static (int Num, int Den, int[] Leg) ParsePrimitiveLeg(JsonElement arr)
         {
