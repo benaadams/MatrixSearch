@@ -52,7 +52,7 @@ public sealed class LowerSchedulerAndCokernelTests
         Assert.InRange(recoveryWindowShare, 0.25, 0.35);
         Assert.True(maxR46InSingleWave <= 6, $"Expected per-wave catch-up cap <= 6/16 slots, got {maxR46InSingleWave}");
 
-        // Continue for 800 additional waves to verify convergence onto the >= 12.6% cumulative Prime floor.
+        // Continue for 800 additional waves to verify convergence onto the >= 16.8% cumulative Prime floor.
         for (int w = 0; w < 800; w++)
         {
             planned.Clear();
@@ -66,14 +66,15 @@ public sealed class LowerSchedulerAndCokernelTests
             budget.PrimeSlots += 16;
         }
         double r46PrimeShare = budget.PrimeMs[6] / budget.PrimeMs.Sum();
-        Assert.True(r46PrimeShare >= 0.45 * 0.28 - 1e-6, $"Expected rank-46 Prime share >= 12.6%, got {100 * r46PrimeShare:F2}%");
+        Assert.True(r46PrimeShare >= 0.60 * 0.28 - 1e-6, $"Expected rank-46 Prime share >= 16.8%, got {100 * r46PrimeShare:F2}%");
 
         var alloc = new LiveAllocation();
         alloc.Exclude47();
         Assert.Equal(100.0, alloc.Targets.Sum(), 6);
         Assert.Equal(0.0, alloc.Targets[0]);
-        Assert.True(alloc.Targets[7] >= 55.0, $"Expected lower-rank Prime baseline >= 55%, got {alloc.Targets[7]}%");
-        Assert.True(alloc.Targets[9] >= 19.0, $"Expected lower-rank Joint baseline >= 19%, got {alloc.Targets[9]}%");
+        Assert.True(alloc.Targets[7] >= 60.0, $"Expected lower-rank Prime baseline >= 60%, got {alloc.Targets[7]}%");
+        Assert.True(alloc.Targets[8] <= 10.5, $"Expected lower-rank Signed baseline <= 10.5%, got {alloc.Targets[8]}%");
+        Assert.True(alloc.Targets[9] >= 23.5, $"Expected lower-rank Joint baseline >= 23.5%, got {alloc.Targets[9]}%");
     }
 
     /// <summary>
@@ -446,5 +447,56 @@ public sealed class LowerSchedulerAndCokernelTests
         Assert.True(improved, $"Expected coupled two-product clean descent to escape {trappedErr}-error trap");
         Assert.True(polishedErr < trappedErr);
         Assert.Equal(CountFieldErrors(polished, p), polishedErr);
+    }
+
+    /// <summary>
+    /// CleanStructBest and CleanAlt remain eligible for Prime, Joint, and recruitment parent rotation
+    /// even after CleanExploreBudget decays to zero whenever CleanBest sits within BlockErrorCeiling(R).
+    /// </summary>
+    [Fact]
+    public void CleanStructAndCleanAltStayEligibleWhenExploreBudgetReachesZero()
+    {
+        const int rank = 46;
+        const int p = 11;
+        int w = rank * Width;
+        var cleanBest = Enumerable.Range(0, w).Select(i => (i % 5) + 1).ToArray();
+        var cleanStruct = Enumerable.Range(0, w).Select(i => ((i + 1) % 5) + 1).ToArray();
+        var cleanAlt = Enumerable.Range(0, w).Select(i => ((i + 2) % 5) + 1).ToArray();
+
+        var lane = new LiveState.PrimeLane
+        {
+            Rank = rank,
+            P = p,
+            FeasibleBest = Enumerable.Range(0, w).Select(i => (i % 3) + 1).ToArray(),
+            FeasibleErrors = 12,
+            BlockBestDeficient = 0,
+            CleanBest = cleanBest,
+            CleanBestErrors = 37,
+            CleanStructBest = cleanStruct,
+            CleanStructErrors = 66,
+            CleanAlt = cleanAlt,
+            CleanAltErrors = 44,
+            CleanExploreBudget = 0,
+        };
+
+        Assert.True(lane.HasActiveProtectedClean);
+        Assert.True(lane.HasActiveCleanStruct);
+        Assert.True(lane.HasActiveCleanAlt);
+
+        bool sawCleanBest = false, sawCleanStruct = false, sawCleanAlt = false;
+        for (long turn = 0; turn < 144; turn++)
+        {
+            var (factors, _) = lane.SelectFeasibleParent(turn);
+            if (ReferenceEquals(factors, cleanBest))
+                sawCleanBest = true;
+            else if (ReferenceEquals(factors, cleanStruct))
+                sawCleanStruct = true;
+            else if (ReferenceEquals(factors, cleanAlt))
+                sawCleanAlt = true;
+        }
+
+        Assert.True(sawCleanBest, "Expected CleanBest selection at CleanExploreBudget == 0");
+        Assert.True(sawCleanStruct, "Expected CleanStructBest selection at CleanExploreBudget == 0");
+        Assert.True(sawCleanAlt, "Expected CleanAlt selection at CleanExploreBudget == 0");
     }
 }

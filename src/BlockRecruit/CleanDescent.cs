@@ -604,6 +604,341 @@ internal static partial class RankGpu
                     if (!roundImproved)
                         break;
                 }
+
+                // Stage 4: Multi-coordinate full-leg refactoring (same-leg 4x4 rank-restoring pairs and coupled
+                // two-product multi-coordinate leg solves) for tight inv == 0 clean minima where 1- and 2-coordinate
+                // edits break AxisMatrixRankSum >= 64 or exact <2, 2, 2> blocks unless multiple slice entries rebalance.
+                if (curErr > 0)
+                {
+                    Span<int> legDeltas = stackalloc int[16 * p];
+                    Span<int> origLeg1 = stackalloc int[16];
+                    Span<int> origLeg2 = stackalloc int[16];
+                    Span<int> nextLeg2 = stackalloc int[16];
+                    var partnerLegs = new List<(int T2, int A2)>(16);
+
+                    bool AllBlocksAndDualClean()
+                    {
+                        if (!FullFeasible(y, p))
+                            return false;
+                        for (int b = 0; b < 216; b++)
+                            if (!IsBlockClean4Law(y, p, b, inv))
+                                return false;
+                        return !hasDual || IsDualFrameClean4Law(y, p, evalBasis);
+                    }
+
+                    // Stage 4A: Same-leg multi-coordinate additive combinations & rank-compensating pairs on (t, a).
+                    for (int t = 0; t < nProd && curErr > 0; t++)
+                    {
+                        for (int a = 0; a < 3 && curErr > 0; a++)
+                        {
+                            int legOff = Width * t + 16 * a;
+                            int negCount = 0, negSum = 0;
+                            int steepestC = -1, steepestV = -1, steepestDe = 0;
+                            for (int c = 0; c < 16; c++)
+                            {
+                                var dSlice = legDeltas.Slice(c * p, p);
+                                ScoreCoordinateValues(y, p, res, legOff + c, inv, dSlice);
+                                int origV = y[legOff + c];
+                                int minDe = 0, minV = origV;
+                                for (int v = 0; v < p; v++)
+                                {
+                                    if (v != origV && dSlice[v] < minDe)
+                                    {
+                                        minDe = dSlice[v];
+                                        minV = v;
+                                    }
+                                }
+                                if (minDe < 0)
+                                {
+                                    negCount++;
+                                    negSum += minDe;
+                                    if (minDe < steepestDe)
+                                    {
+                                        steepestDe = minDe;
+                                        steepestC = c;
+                                        steepestV = minV;
+                                    }
+                                }
+                            }
+
+                            bool legAccepted = false;
+                            if (negCount >= 2)
+                            {
+                                y.AsSpan(legOff, 16).CopyTo(origLeg1);
+                                for (int c = 0; c < 16; c++)
+                                {
+                                    var dSlice = legDeltas.Slice(c * p, p);
+                                    int origV = origLeg1[c], bestV = origV, bestDe = 0;
+                                    for (int v = 0; v < p; v++)
+                                        if (v != origV && dSlice[v] < bestDe)
+                                        {
+                                            bestDe = dSlice[v];
+                                            bestV = v;
+                                        }
+                                    y[legOff + c] = bestV;
+                                }
+                                if (AllBlocksAndDualClean())
+                                {
+                                    for (int c = 0; c < 16; c++)
+                                        if (y[legOff + c] != origLeg1[c])
+                                            ApplySingleCoordResidualDelta(y, p, res, legOff + c, origLeg1[c], y[legOff + c]);
+                                    curErr += negSum;
+                                    legAccepted = true;
+                                    if (curErr < bestErr)
+                                    {
+                                        bestErr = curErr;
+                                        bestSnap = y.ToArray();
+                                    }
+                                    RunStrictSingleCoordDescent(16);
+                                }
+                                else
+                                {
+                                    origLeg1.CopyTo(y.AsSpan(legOff, 16));
+                                }
+                            }
+
+                            if (!legAccepted && steepestDe <= -2)
+                            {
+                                int pos1 = legOff + steepestC;
+                                int orig1 = y[pos1];
+                                y[pos1] = steepestV;
+                                int bestC2 = -1, bestV2 = -1, bestPairDe = 0;
+                                for (int c2 = 0; c2 < 16; c2++)
+                                {
+                                    if (c2 == steepestC)
+                                        continue;
+                                    int pos2 = legOff + c2;
+                                    int orig2 = y[pos2];
+                                    var dSlice2 = legDeltas.Slice(c2 * p, p);
+                                    for (int v2 = 0; v2 < p; v2++)
+                                    {
+                                        if (v2 == orig2)
+                                            continue;
+                                        int pairDe = steepestDe + dSlice2[v2];
+                                        if (pairDe >= bestPairDe)
+                                            continue;
+                                        y[pos2] = v2;
+                                        bool ok12 = true;
+                                        var b1 = CoordToBlocks216[16 * a + steepestC];
+                                        for (int k = 0; k < b1.Length; k++)
+                                            if (!IsBlockClean4Law(y, p, b1[k], inv))
+                                            {
+                                                ok12 = false;
+                                                break;
+                                            }
+                                        if (ok12)
+                                        {
+                                            var b2 = CoordToBlocks216[16 * a + c2];
+                                            for (int k = 0; k < b2.Length; k++)
+                                                if (!IsBlockClean4Law(y, p, b2[k], inv))
+                                                {
+                                                    ok12 = false;
+                                                    break;
+                                                }
+                                        }
+                                        if (ok12 && FullFeasible(y, p) && (!hasDual || IsDualFrameClean4Law(y, p, evalBasis)))
+                                        {
+                                            bestPairDe = pairDe;
+                                            bestC2 = c2;
+                                            bestV2 = v2;
+                                        }
+                                        y[pos2] = orig2;
+                                    }
+                                }
+                                if (bestC2 >= 0)
+                                {
+                                    int pos2 = legOff + bestC2;
+                                    int orig2 = y[pos2];
+                                    y[pos2] = bestV2;
+                                    ApplySingleCoordResidualDelta(y, p, res, pos1, orig1, steepestV);
+                                    ApplySingleCoordResidualDelta(y, p, res, pos2, orig2, bestV2);
+                                    curErr += bestPairDe;
+                                    if (curErr < bestErr)
+                                    {
+                                        bestErr = curErr;
+                                        bestSnap = y.ToArray();
+                                    }
+                                    RunStrictSingleCoordDescent(16);
+                                }
+                                else
+                                {
+                                    y[pos1] = orig1;
+                                }
+                            }
+                        }
+                    }
+
+                    // Stage 4B: Coupled two-product multi-coordinate leg minimum-L0 refactoring on (t1, a1) + (t2, a2).
+                    if (curErr > 0)
+                    {
+                        activeErrCells.Clear();
+                        for (int u = 0; u < 4096; u++)
+                            if (res[u] != 0)
+                                activeErrCells.Add(u);
+                        int legCellCap = Math.Min(activeErrCells.Count, hasDual ? 10 : 18);
+                        int legCellOff = activeErrCells.Count > 0 ? rng.Next(activeErrCells.Count) : 0;
+                        for (int ei = 0; ei < legCellCap && curErr > 0; ei++)
+                        {
+                            int cell = activeErrCells[(legCellOff + ei) % activeErrCells.Count];
+                            int errVal = Mod(res[cell], p);
+                            if (errVal == 0)
+                                continue;
+                            int i0 = cell >> 8, i1 = (cell >> 4) & 15, i2 = cell & 15;
+                            bridges.Clear();
+                            for (int t1 = 0; t1 < nProd; t1++)
+                            {
+                                int base1 = Width * t1;
+                                for (int a1 = 0; a1 < 3; a1++)
+                                {
+                                    int b1 = (a1 + 1) % 3, c1 = (a1 + 2) % 3;
+                                    int ca1 = a1 == 0 ? i0 : a1 == 1 ? i1 : i2;
+                                    int cb1 = b1 == 0 ? i0 : b1 == 1 ? i1 : i2;
+                                    int cc1 = c1 == 0 ? i0 : c1 == 1 ? i1 : i2;
+                                    int bv = y[base1 + 16 * b1 + cb1], cv = y[base1 + 16 * c1 + cc1];
+                                    if (bv == 0 || cv == 0)
+                                        continue;
+                                    int pos1 = base1 + 16 * a1 + ca1;
+                                    int v1 = (y[pos1] + errVal * inv[bv * cv % p]) % p;
+                                    int de1 = SingleCoordErrorDelta(y, p, res, pos1, v1);
+                                    if (de1 <= 4)
+                                        bridges.Add((de1, pos1, v1));
+                                }
+                            }
+                            if (bridges.Count == 0)
+                                continue;
+                            bridges.Sort();
+
+                            bool multiLegImproved = false;
+                            int bLimit = Math.Min(bridges.Count, 4);
+                            for (int bi = 0; bi < bLimit && !multiLegImproved; bi++)
+                            {
+                                var (de1, pos1, v1) = bridges[bi];
+                                int t1 = pos1 / Width, a1 = pos1 % Width / 16, ca1 = pos1 % 16;
+                                int legOff1 = Width * t1 + 16 * a1;
+                                y.AsSpan(legOff1, 16).CopyTo(origLeg1);
+
+                                int deLeg1 = de1, changed1 = 1;
+                                y[pos1] = v1;
+                                ApplySingleCoordResidualDelta(y, p, res, pos1, origLeg1[ca1], v1);
+                                for (int c = 0; c < 16; c++)
+                                {
+                                    if (c == ca1)
+                                        continue;
+                                    ScoreCoordinateValues(y, p, res, legOff1 + c, inv, secondDeltas);
+                                    int origC = origLeg1[c], bestV = origC, bestDe = 0;
+                                    for (int v = 0; v < p; v++)
+                                        if (v != origC && secondDeltas[v] < bestDe)
+                                        {
+                                            bestDe = secondDeltas[v];
+                                            bestV = v;
+                                        }
+                                    if (bestDe < 0)
+                                    {
+                                        y[legOff1 + c] = bestV;
+                                        ApplySingleCoordResidualDelta(y, p, res, legOff1 + c, origC, bestV);
+                                        deLeg1 += bestDe;
+                                        changed1++;
+                                    }
+                                }
+
+                                partnerLegs.Clear();
+                                int offB1 = Width * t1 + 16 * ((a1 + 1) % 3);
+                                int offC1 = Width * t1 + 16 * ((a1 + 2) % 3);
+                                ulong seenPartner = 0;
+                                for (int jb = 0; jb < 16 && partnerLegs.Count < 9; jb++)
+                                {
+                                    if (y[offB1 + jb] == 0)
+                                        continue;
+                                    for (int kc = 0; kc < 16 && partnerLegs.Count < 9; kc++)
+                                    {
+                                        if (y[offC1 + kc] == 0)
+                                            continue;
+                                        int uPrime = Index47(a1, ca1, (jb << 4) | kc);
+                                        if (res[uPrime] == 0)
+                                            continue;
+                                        int j0 = uPrime >> 8, j1 = (uPrime >> 4) & 15, j2 = uPrime & 15;
+                                        for (int t2 = 0; t2 < nProd; t2++)
+                                        {
+                                            if (t2 == t1 || ((seenPartner >> t2) & 1UL) != 0)
+                                                continue;
+                                            int base2 = Width * t2;
+                                            int nzHits = (y[base2 + j0] != 0 ? 1 : 0) +
+                                                (y[base2 + 16 + j1] != 0 ? 1 : 0) +
+                                                (y[base2 + 32 + j2] != 0 ? 1 : 0);
+                                            if (nzHits >= 2)
+                                            {
+                                                seenPartner |= 1UL << t2;
+                                                for (int a2 = 0; a2 < 3; a2++)
+                                                    partnerLegs.Add((t2, a2));
+                                                if (partnerLegs.Count >= 9)
+                                                    break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                for (int pi = 0; pi < partnerLegs.Count && !multiLegImproved; pi++)
+                                {
+                                    var (t2, a2) = partnerLegs[pi];
+                                    int legOff2 = Width * t2 + 16 * a2;
+                                    y.AsSpan(legOff2, 16).CopyTo(origLeg2);
+                                    origLeg2.CopyTo(nextLeg2);
+                                    int deLeg2 = 0, changed2 = 0;
+                                    for (int c2 = 0; c2 < 16; c2++)
+                                    {
+                                        ScoreCoordinateValues(y, p, res, legOff2 + c2, inv, secondDeltas);
+                                        int origC = origLeg2[c2], bestV = origC, bestDe = 0;
+                                        for (int v = 0; v < p; v++)
+                                            if (v != origC && secondDeltas[v] < bestDe)
+                                            {
+                                                bestDe = secondDeltas[v];
+                                                bestV = v;
+                                            }
+                                        if (bestDe < 0)
+                                        {
+                                            nextLeg2[c2] = bestV;
+                                            deLeg2 += bestDe;
+                                            changed2++;
+                                        }
+                                    }
+
+                                    if (changed2 == 0 || changed1 + changed2 < 3 || deLeg1 + deLeg2 >= 0)
+                                        continue;
+
+                                    nextLeg2.CopyTo(y.AsSpan(legOff2, 16));
+                                    if (AllBlocksAndDualClean())
+                                    {
+                                        for (int c2 = 0; c2 < 16; c2++)
+                                            if (nextLeg2[c2] != origLeg2[c2])
+                                                ApplySingleCoordResidualDelta(y, p, res, legOff2 + c2, origLeg2[c2], nextLeg2[c2]);
+                                        curErr += deLeg1 + deLeg2;
+                                        multiLegImproved = true;
+                                        if (curErr < bestErr)
+                                        {
+                                            bestErr = curErr;
+                                            bestSnap = y.ToArray();
+                                        }
+                                        RunStrictSingleCoordDescent(16);
+                                    }
+                                    else
+                                    {
+                                        origLeg2.CopyTo(y.AsSpan(legOff2, 16));
+                                    }
+                                }
+
+                                if (!multiLegImproved)
+                                {
+                                    for (int c = 0; c < 16; c++)
+                                        if (y[legOff1 + c] != origLeg1[c])
+                                        {
+                                            ApplySingleCoordResidualDelta(y, p, res, legOff1 + c, y[legOff1 + c], origLeg1[c]);
+                                            y[legOff1 + c] = origLeg1[c];
+                                        }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if (!ReferenceEquals(bestSnap, snapshotX))

@@ -129,50 +129,53 @@ internal static partial class RankGpu
 
         private static bool TryInsertParetoPoint(PrimeLane lane, PrimeLane.ParetoPoint cand)
         {
-            var frontier = lane.ParetoFrontier;
-            for (int i = 0; i < frontier.Count; i++)
+            lock (lane.windowGate)
             {
-                var pt = frontier[i];
-                if (ParetoDominates(in pt, in cand))
-                    return false;
-            }
-            for (int i = frontier.Count - 1; i >= 0; i--)
-            {
-                var pt = frontier[i];
-                if (ParetoDominates(in cand, in pt))
-                    frontier.RemoveAt(i);
-            }
-            frontier.Add(cand);
-            if (frontier.Count > 8)
-            {
-                // Preserve the minimum-deficient-block, maximum-exact-block, maximum-cross-rank, and minimum-error extremes.
-                var minDef = frontier.MinBy(p => (p.DeficientBlocks, p.SpanDeficientBlocks, p.PairedDeficientBlocks,
-                    p.LocalRankSumDeficientBlocks, p.BlockDeficit, p.Errors))!;
-                var maxExact = frontier.MaxBy(p => (p.ExactBlocks, -p.DeficientBlocks, -p.SpanDeficientBlocks,
-                    -p.PairedDeficientBlocks, -p.LocalRankSumDeficientBlocks, -p.Errors))!;
-                var minErr = frontier.MinBy(p => (p.Errors, p.DeficientBlocks, -p.MinCrossRank))!;
-                var maxCf = frontier.MaxBy(p => (p.MinCrossRank, -p.TargetHoles, -p.Errors))!;
-                var worst = frontier
-                    .Where(p => !ReferenceEquals(p, minDef) && !ReferenceEquals(p, maxExact) &&
-                        !ReferenceEquals(p, minErr) && !ReferenceEquals(p, maxCf))
-                    .MaxBy(p => p.Errors + 4 * p.DeficientBlocks + 2 * p.SpanDeficientBlocks +
-                        p.PairedDeficientBlocks + p.LocalRankSumDeficientBlocks +
-                        p.BlockDeficit + 2 * (64 - p.MinCrossRank) + p.TargetHoles - p.ExactBlocks);
-                if (worst != null)
+                var frontier = lane.ParetoFrontier;
+                for (int i = 0; i < frontier.Count; i++)
                 {
-                    frontier.Remove(worst);
-                    if (ReferenceEquals(worst, cand))
+                    var pt = frontier[i];
+                    if (ParetoDominates(in pt, in cand))
                         return false;
                 }
-                else
+                for (int i = frontier.Count - 1; i >= 0; i--)
                 {
-                    var removed = frontier[^1];
-                    frontier.RemoveAt(frontier.Count - 1);
-                    if (ReferenceEquals(removed, cand))
-                        return false;
+                    var pt = frontier[i];
+                    if (ParetoDominates(in cand, in pt))
+                        frontier.RemoveAt(i);
                 }
+                frontier.Add(cand);
+                if (frontier.Count > 8)
+                {
+                    // Preserve the minimum-deficient-block, maximum-exact-block, maximum-cross-rank, and minimum-error extremes.
+                    var minDef = frontier.MinBy(p => (p.DeficientBlocks, p.SpanDeficientBlocks, p.PairedDeficientBlocks,
+                        p.LocalRankSumDeficientBlocks, p.BlockDeficit, p.Errors))!;
+                    var maxExact = frontier.MaxBy(p => (p.ExactBlocks, -p.DeficientBlocks, -p.SpanDeficientBlocks,
+                        -p.PairedDeficientBlocks, -p.LocalRankSumDeficientBlocks, -p.Errors))!;
+                    var minErr = frontier.MinBy(p => (p.Errors, p.DeficientBlocks, -p.MinCrossRank))!;
+                    var maxCf = frontier.MaxBy(p => (p.MinCrossRank, -p.TargetHoles, -p.Errors))!;
+                    var worst = frontier
+                        .Where(p => !ReferenceEquals(p, minDef) && !ReferenceEquals(p, maxExact) &&
+                            !ReferenceEquals(p, minErr) && !ReferenceEquals(p, maxCf))
+                        .MaxBy(p => p.Errors + 4 * p.DeficientBlocks + 2 * p.SpanDeficientBlocks +
+                            p.PairedDeficientBlocks + p.LocalRankSumDeficientBlocks +
+                            p.BlockDeficit + 2 * (64 - p.MinCrossRank) + p.TargetHoles - p.ExactBlocks);
+                    if (worst != null)
+                    {
+                        frontier.Remove(worst);
+                        if (ReferenceEquals(worst, cand))
+                            return false;
+                    }
+                    else
+                    {
+                        var removed = frontier[^1];
+                        frontier.RemoveAt(frontier.Count - 1);
+                        if (ReferenceEquals(removed, cand))
+                            return false;
+                    }
+                }
+                return true;
             }
-            return true;
         }
 
         // Update all feasible champion slots (FeasibleBest, RepairBest, CrossBest, BlockBest, ExactBlockBest)

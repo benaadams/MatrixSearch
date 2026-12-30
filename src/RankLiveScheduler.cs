@@ -159,9 +159,13 @@ internal static partial class RankGpu
 
         private void PrefetchFieldEngines(int campaignSeed, int? verified)
         {
-            for (int s = Skip47 || verified == 47 ? 1 : 0; s < 2; s++)
-                if (stagedPrime[s] == null)
-                    StagePrimeBatch(s, 47 - s, NextPrimeStageSeed(campaignSeed, s), 16, 2048);
+            bool lowerOnly = Skip47 || verified == 47;
+            int primeDepth = lowerOnly ? 2 : 1;
+            for (int s = lowerOnly ? 1 : 0; s < 2; s++)
+            {
+                while (stagedPrime[s].Count < primeDepth && PrimeLanes.Count > 0)
+                    StagePrimeBatch(s, 47 - s, NextPrimeStageSeed(campaignSeed, s), 16, 2048, maxDepth: primeDepth);
+            }
             if (stagedSigned == null)
                 StageSignedBatch(NextSignedStageSeed(campaignSeed), 6, 4096, 4096);
             PrefetchJoint(campaignSeed, verified);

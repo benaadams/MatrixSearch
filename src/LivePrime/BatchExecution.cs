@@ -33,7 +33,7 @@ internal static partial class RankGpu
             internal Task Work = Task.CompletedTask;
         }
 
-        private readonly PrimePending?[] pendingPrime = new PrimePending?[2];
+        private readonly Queue<PrimePending>[] pendingPrime = [new(), new()];
         private readonly Queue<PrimeTopBuffers> primeBuffers = new();
 
         // One set per batch that can be alive: the one being packed and the one pending per slot.

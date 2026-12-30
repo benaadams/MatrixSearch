@@ -144,11 +144,19 @@ internal static partial class RankGpu
             if (laneErr < st.Parent.Errors)
                 state.ParentErrorDrop = true;
             int prevFeasErr = st.PrimeLane.FeasibleErrors;
-            int maxCeil = Math.Max(LiveState.CleanErrorCeiling(st.ParentRank),
-                Math.Max(LiveState.BlockErrorCeiling(st.ParentRank),
-                    Math.Max(LiveState.CrossErrorCeiling(st.ParentRank), Math.Max(LiveState.RepairErrorCeiling(st.ParentRank), 48))));
-            if (st.PrimeLane.FeasibleBest.Length == st.ParentRank * Width && laneErr > prevFeasErr && laneErr > maxCeil)
+            int feasCeil = Math.Max(LiveState.BlockErrorCeiling(st.ParentRank),
+                Math.Max(LiveState.CrossErrorCeiling(st.ParentRank), Math.Max(LiveState.RepairErrorCeiling(st.ParentRank), 48)));
+            int maxCeil = Math.Max(LiveState.CleanErrorCeiling(st.ParentRank), feasCeil);
+            bool hasFeasBest = st.PrimeLane.FeasibleBest.Length == st.ParentRank * Width;
+            if (hasFeasBest && laneErr > prevFeasErr && laneErr > maxCeil)
                 return;
+            if (hasFeasBest && laneErr > prevFeasErr && laneErr > feasCeil)
+            {
+                // Above feasCeil only Protected Clean Archive (0/0/0/0) can accept; fast-gate before full Evaluate216.
+                LiveState.Evaluate216FastGate(laneCand, st.P, st.PrimeLane.BasisInv, out int dFast, out int sFast);
+                if (dFast != 0 || sFast != 0)
+                    return;
+            }
             long evalStart = Phases.Mark();
             var candSub = LiveState.Evaluate216(laneCand, st.P, st.PrimeLane.BasisInv);
             Phases.Named("joint.evaluate216", evalStart);
