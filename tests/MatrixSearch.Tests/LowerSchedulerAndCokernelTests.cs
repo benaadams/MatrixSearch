@@ -13,7 +13,7 @@ public sealed class LowerSchedulerAndCokernelTests
     /// <summary>
     /// Replays the cf240ee0 / bc5e21c7 production regime where non-Prime rank-46 engines (FixedMs +
     /// SymmetryMs[6] + JointMs[6]) exceed 28% of total GPU time, verifying that rank-46 Prime is
-    /// protected by its 45%-of-target Prime-share floor (>= 12.6% instead of collapsing to 1.0%).
+    /// protected by its 60%-of-target Prime-share floor (16.8%).
     /// </summary>
     [Fact]
     public void LowerRankBudgetUnstarvesRank46PrimeUnderHeavyFixedOverhead()
@@ -75,6 +75,65 @@ public sealed class LowerSchedulerAndCokernelTests
         Assert.True(alloc.Targets[7] >= 60.0, $"Expected lower-rank Prime baseline >= 60%, got {alloc.Targets[7]}%");
         Assert.True(alloc.Targets[8] <= 10.5, $"Expected lower-rank Signed baseline <= 10.5%, got {alloc.Targets[8]}%");
         Assert.True(alloc.Targets[9] >= 23.5, $"Expected lower-rank Joint baseline >= 23.5%, got {alloc.Targets[9]}%");
+    }
+
+    /// <summary>
+    /// Outstanding slots contribute to estimated rank shares. Only slots selected in the
+    /// current wave count against its catch-up limit.
+    /// </summary>
+    [Fact]
+    public void OutstandingPrimeCostsCountTowardTheFloorButLeaveTheNewWaveCapFree()
+    {
+        const int ranks45And46 = (1 << 5) | (1 << 6);
+        var budget = new LowerRankBudget { FixedMs = 10_000, PrimeSlots = 1_000, PrimeMs = [0, 0, 0, 0, 0, 833, 167] };
+        int[] wave = new int[7];
+        int[] planned = new int[7];
+        Assert.Equal(46, budget.Choose(1, ranks45And46, planned, wave));
+        planned[6] = 5; // Five outstanding slots take rank 46 above its 16.8% floor.
+        Assert.Equal(45, budget.Choose(1, ranks45And46, planned, wave));
+
+        budget.PrimeMs = [0, 0, 0, 0, 0, 900, 100];
+        Assert.Equal(46, budget.Choose(1, ranks45And46, planned, wave));
+        wave[6] = 5;
+        planned[6] += wave[6];
+        Assert.Equal(45, budget.Choose(1, ranks45And46, planned, wave));
+    }
+
+    /// <summary>
+    /// Switching to a distinct structural or alternate snapshot advances the lane's
+    /// four-turn idle polish sequence.
+    /// </summary>
+    [Fact]
+    public async Task IdlePolishVisitsBestTwiceThenStructureAndAlternateAndStops()
+    {
+        const int rank = 46;
+        var lane = new LiveState.PrimeLane
+        {
+            P = 7,
+            Rank = rank,
+            CleanBestErrors = 64,
+            CleanStructErrors = 64,
+            CleanAltErrors = 64,
+            CleanBest = new int[rank * Width],
+            CleanStructBest = new int[rank * Width],
+            CleanAlt = new int[rank * Width]
+        };
+        // Distinguish the snapshots without giving the worker a polishable tensor.
+        lane.CleanStructBest[0] = 1;
+        lane.CleanAlt[0] = 2;
+        using var state = new LiveState { directory = ".", PrimeLanes = [lane] };
+        for (int turn = 1; turn <= 4; turn++)
+        {
+            state.TryScheduleNeglectedCleanPolish();
+            await (state.cleanPolishWorker ?? Task.CompletedTask);
+            Assert.Equal(turn, lane.CleanPolishWaves);
+            int[] expected = turn switch { 3 => lane.CleanStructBest, 4 => lane.CleanAlt, _ => lane.CleanBest };
+            // Re-offering the same record must be a no-op.
+            state.EnqueueCleanCpuPolish(lane, expected, 64);
+            Assert.Equal((long)turn, state.CleanCpuPolishQueued);
+        }
+        state.TryScheduleNeglectedCleanPolish();
+        Assert.Equal(4L, state.CleanCpuPolishQueued);
     }
 
     /// <summary>

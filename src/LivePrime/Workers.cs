@@ -46,7 +46,9 @@ internal static partial class RankGpu
                     return;
                 if (lane.LastCleanPolishedHash == h && (!allowRevisit || lane.CleanPolishWaves >= 4))
                     return;
-                if (lane.LastCleanPolishedHash != h)
+                // Only a new archive record starts a new sequence. Visiting a distinct parent
+                // during an idle replay advances the same lane's four scheduled turns.
+                if (!allowRevisit)
                     lane.CleanPolishWaves = 1;
                 else
                     lane.CleanPolishWaves++;

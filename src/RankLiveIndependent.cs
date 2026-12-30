@@ -151,7 +151,8 @@ internal static partial class RankGpu
         }
 
         private PrimeLane ChoosePrimeAt(int rank, HashSet<PrimeLane>? exclude, ref long simDispatches,
-            HashSet<PrimeLane>? inFlightLanes = null, Span<int> simRankOffsets = default)
+            HashSet<PrimeLane>? inFlightLanes = null, Span<int> simRankOffsets = default,
+            Span<int> wave = default, ReadOnlySpan<int> issued = default)
         {
             if (Skip47)
             {
@@ -160,14 +161,22 @@ internal static partial class RankGpu
                 int requested = LowerRank(request);
                 if (LowerGpu.PrimeSlots >= 400 && simRankOffsets.Length >= 7)
                 {
-                    int available = 0;
+                    int available = 0, ready = 0;
                     foreach (var lane in PrimeLanes)
                         if (lane.Rank is >= 40 and <= 46 && lane.Rank <= rank && exclude?.Contains(lane) != true)
+                        {
                             available |= 1 << (lane.Rank - 40);
-                    requested = LowerGpu.Choose(request, available, simRankOffsets);
+                            if (inFlightLanes?.Contains(lane) != true)
+                                ready |= 1 << (lane.Rank - 40);
+                        }
+                    requested = LowerGpu.Choose(request, ready != 0 ? ready : available, simRankOffsets, wave);
                 }
                 int rIdx = Math.Clamp(requested - 40, 0, 7);
                 long rankSessionTurn = simRankOffsets.Length > rIdx ? simRankOffsets[rIdx]++ : 0;
+                if (issued.Length > rIdx)
+                    rankSessionTurn -= issued[rIdx];
+                if (wave.Length > rIdx)
+                    wave[rIdx]++;
                 for (int i = 0; i < PrimeLanes.Count; i++)
                 {
                     var pl = PrimeLanes[i];

@@ -32,6 +32,7 @@ internal static partial class RankGpu
             internal bool WitnessEscaped;
             internal bool MultiNonlinearTried;
             internal bool MultiNonlinearApplied;
+            internal ulong StrictNonlinearMask;
             internal bool MultiNonlinearStrictCovered;
             internal bool MultiNonlinearStillObstructed;
             internal LiveState.NonlinearCoverageMetrics MultiCoverage;
@@ -300,17 +301,20 @@ internal static partial class RankGpu
                     {
                         if (merged.Count >= padTarget)
                             break;
-                        if (!merged.Contains(t))
+                        if ((state.StrictNonlinearMask & (1UL << t)) == 0 && !merged.Contains(t))
                             merged.Add(t);
                     }
                     for (int t = 0; t < job.ParentRank && merged.Count < padTarget; t++)
-                        if (!merged.Contains(t))
+                        if ((state.StrictNonlinearMask & (1UL << t)) == 0 && !merged.Contains(t))
                             merged.Add(t);
                     if (merged.Count > starts.Length)
                     {
                         int[] mergedIds = [.. merged];
                         starts = Array.ConvertAll(mergedIds, static t => t * Width);
-                        axes = LiveState.SelectBlockAwareJointAxes(x, p, mergedIds, null, rng);
+                        int[] expandedAxes = LiveState.SelectBlockAwareJointAxes(x, p, mergedIds, null, rng);
+                        if (state.StrictNonlinearMask != 0)
+                            axes.CopyTo(expandedAxes, 0);
+                        axes = expandedAxes;
                     }
                 }
 
@@ -343,7 +347,7 @@ internal static partial class RankGpu
             {
                 state.MultiNonlinearTried = true;
                 if (LiveState.TryMultiProductNonlinearRepair(x, p, lane.BasisInv, [], rng,
-                    out int[] multiNlX, out _, out int[] helperIds, out int[] helperAxes,
+                    out int[] multiNlX, out ulong nonlinearMask, out int[] helperIds, out int[] helperAxes,
                     out int beforeHelperCleared, out int witCleared, out bool stillObs,
                     out var baseWits, out var nlOutcome, out var nlCov,
                     strictSingleLegHelpers: strict, allowPartialCover: true))
@@ -351,6 +355,7 @@ internal static partial class RankGpu
                     x = multiNlX;
                     state.WitnessEscaped = true;
                     state.MultiNonlinearApplied = true;
+                    state.StrictNonlinearMask = strict ? nonlinearMask : 0;
                     state.MultiNonlinearStrictCovered = nlOutcome == LiveState.NonlinearRepairOutcome.StrictFullCover;
                     state.MultiNonlinearStillObstructed = stillObs;
                     state.MultiCoverage = nlCov;

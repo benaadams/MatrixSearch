@@ -38,6 +38,7 @@ internal static partial class RankGpu
             int TotalTerms);
 
         private readonly Queue<(PrimeBatchPlan Plan, Task<PreparedPrimeBatch> Work)>[] stagedPrime = [new(), new()];
+        private readonly PrimeBatchPlan?[] launchingPrime = new PrimeBatchPlan?[2];
         // The index of the prime engine among Engines.
         private const int PrimeEngine = 7;
         private readonly HashSet<PrimeLane> lastPlannedPrimeLanes = [];
@@ -52,19 +53,31 @@ internal static partial class RankGpu
             long startDispatches = PrimeDispatches;
             Span<int> simRankOffsets = stackalloc int[8];
             simRankOffsets.Clear();
+            Span<int> issued = stackalloc int[8];
+            issued.Clear();
             HashSet<PrimeLane> excludeInFlight = lastPlannedPrimeLanes;
-            if ((uint)slot < 2 && (pendingPrime[slot].Count > 0 || stagedPrime[slot].Count > 0))
+            if ((uint)slot < 2 && (pendingPrime[slot].Count > 0 || stagedPrime[slot].Count > 0 || launchingPrime[slot] != null))
             {
-                excludeInFlight = new HashSet<PrimeLane>(32);
+                excludeInFlight = new HashSet<PrimeLane>(64);
                 foreach (var pend in pendingPrime[slot])
                 {
                     foreach (var sl in pend.Batch.Plan.Slots)
                     {
                         excludeInFlight.Add(sl.Lane);
                         if (sl.Lane.Rank is >= 40 and <= 46)
-                            simRankOffsets[sl.Lane.Rank - 40]++;
+                            issued[sl.Lane.Rank - 40]++;
                     }
                 }
+                if (launchingPrime[slot] is { } launching)
+                {
+                    foreach (var sl in launching.Slots)
+                    {
+                        excludeInFlight.Add(sl.Lane);
+                        if (sl.Lane.Rank is >= 40 and <= 46)
+                            issued[sl.Lane.Rank - 40]++;
+                    }
+                }
+                issued.CopyTo(simRankOffsets);
                 foreach (var st in stagedPrime[slot])
                 {
                     startDispatches = st.Plan.NextPrimeDispatches;
@@ -77,11 +90,13 @@ internal static partial class RankGpu
                 }
             }
             long simDispatches = startDispatches;
+            Span<int> wave = stackalloc int[8];
+            wave.Clear();
 
             for (int s = 0; s < count; s++)
             {
                 int stepSeed = s == 0 ? seed : unchecked(seed + s * 1000000007) & int.MaxValue;
-                var lane = ChoosePrimeAt(rank, picked, ref simDispatches, excludeInFlight, simRankOffsets);
+                var lane = ChoosePrimeAt(rank, picked, ref simDispatches, excludeInFlight, simRankOffsets, wave, issued);
                 picked?.Add(lane);
                 int r = lane.Rank;
                 long visit = lane.Visits;
@@ -355,7 +370,6 @@ internal static partial class RankGpu
             CollectPrimeWorkers(finish: false);
             // Under --skip-47 all field dispatches use slot 1; keep a 2-deep lane-disjoint post-processing
             // pipeline so consecutive Prime rounds overlap CPU ProcessPrimeSlots with the next CUDA kernel.
-            int[]? hit = null;
             double reward = 0;
             if ((uint)slot < 2)
             {
@@ -365,8 +379,9 @@ internal static partial class RankGpu
                 {
                     var prior = q.Dequeue();
                     var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
-                    hit ??= priorHit;
                     reward += priorReward;
+                    if (priorHit is not null)
+                        return (priorHit, 0, reward);
                 }
             }
             if (TakeWorkerProof() is { } workerHit)
@@ -383,7 +398,7 @@ internal static partial class RankGpu
                     prepared = ValidateOrRefreshPrefetchedContinuations(prepared);
                     PrimePrepWaitMs += System.Diagnostics.Stopwatch.GetElapsedTime(refreshStart).TotalMilliseconds;
                     Phases.Add(PrimeEngine, Phases.Rebuild, refreshStart);
-                    return Defer(LaunchPrimeBatch(prepared, beforeLaunch));
+                    return Launch(prepared);
                 }
             }
             long syncStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -391,7 +406,22 @@ internal static partial class RankGpu
             var syncPrepared = BuildPreparedPrimeBatch(syncPlan);
             PrimePrepWaitMs += System.Diagnostics.Stopwatch.GetElapsedTime(syncStart).TotalMilliseconds;
             Phases.Add(PrimeEngine, Phases.Rebuild, syncStart);
-            return Defer(LaunchPrimeBatch(syncPrepared, beforeLaunch));
+            return Launch(syncPrepared);
+
+            (int[]? Hit, double Ms, double Reward) Launch(PreparedPrimeBatch prepared)
+            {
+                if ((uint)slot >= 2)
+                    return Defer(LaunchPrimeBatch(prepared, beforeLaunch));
+                launchingPrime[slot] = prepared.Plan;
+                try
+                {
+                    return Defer(LaunchPrimeBatch(prepared, beforeLaunch));
+                }
+                finally
+                {
+                    launchingPrime[slot] = null;
+                }
+            }
 
             (int[]? Hit, double Ms, double Reward) Defer(PrimePending launched)
             {
@@ -400,10 +430,10 @@ internal static partial class RankGpu
                     // Without a slot to remember it, the batch finishes now.
                     launched.Work.GetAwaiter().GetResult();
                     var (own, ms, ownReward) = FinishPrimeBatch(launched);
-                    return (own ?? hit, ms, reward + ownReward);
+                    return (own, ms, reward + ownReward);
                 }
                 pendingPrime[slot].Enqueue(launched);
-                return (hit, launched.BatchMs, reward);
+                return (null, launched.BatchMs, reward);
             }
         }
 

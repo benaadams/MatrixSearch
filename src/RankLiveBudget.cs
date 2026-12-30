@@ -31,8 +31,10 @@ internal static partial class RankGpu
             return weights;
         }
 
-        internal int Choose(long turn, int available, ReadOnlySpan<int> planned)
+        internal int Choose(long turn, int available, ReadOnlySpan<int> planned, ReadOnlySpan<int> wave = default)
         {
+            if (wave.IsEmpty)
+                wave = planned;
             // Reserve a turn for each rank every 100 slots even if fixed work
             // alone exceeds its target. Unavailable ranks cannot take a slot.
             int position = (int)(turn % 100);
@@ -59,7 +61,7 @@ internal static partial class RankGpu
                 {
                     if ((available & (1 << i)) == 0)
                         continue;
-                    if (planned[i] * totalWeight >= Weights[i] * 16)
+                    if (wave[i] * totalWeight >= Weights[i] * 16)
                         continue;
                     double primeSpent = PrimeMs[i] + perSlot * planned[i];
                     if (primeSpent * totalWeight >= 0.60 * Weights[i] * totalPrime)
