@@ -150,6 +150,46 @@ internal static partial class RankGpu
                 : Array.ConvertAll(ids, _ => rng.Next(3));
             bool perturbed = false;
 
+            // If Kruskal-pencil / shrunk-subspace exact flat screening already proves this <= 16-product
+            // ExactMode window cannot close even with all three legs free, redraw or widen before CUDA.
+            if (primeLane != null && state.ExactMode && starts.Length <= 16 &&
+                LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead)
+            {
+                var prof = LiveState.GetQuotientProfile(null, null, p, parent, primeLane.BasisInv);
+                int[] altIds = LiveState.SelectQuotientWindowCore(prof, p, ids.Length, rng, out _, diversify: true);
+                ulong altMask = ToMask(altIds);
+                bool replaced = false;
+                if (!primeLane.SeenRecentWindow(altMask) && !Screen(parent, p, altMask, out _))
+                {
+                    int[] altStarts = Array.ConvertAll(altIds, static t => t * Width);
+                    if (LiveState.CheckJointWindow(x, p, altStarts) != LiveState.FlatVerdict.Dead)
+                    {
+                        ids = altIds;
+                        starts = altStarts;
+                        axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                        primeLane.RememberWindow(altMask);
+                        replaced = true;
+                    }
+                }
+                if (!replaced && ids.Length < Math.Min(job.ParentRank, 20))
+                {
+                    int wider = Math.Min(job.ParentRank, ids.Length + 4);
+                    int[] wideIds = LiveState.SelectQuotientWindowCore(prof, p, wider, rng, out _, diversify: true);
+                    ulong wideMask = ToMask(wideIds);
+                    if (!Screen(parent, p, wideMask, out _))
+                    {
+                        int[] wideStarts = Array.ConvertAll(wideIds, static t => t * Width);
+                        if (wider > 16 || LiveState.CheckJointWindow(x, p, wideStarts) != LiveState.FlatVerdict.Dead)
+                        {
+                            ids = wideIds;
+                            starts = wideStarts;
+                            axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                            primeLane.RememberWindow(wideMask);
+                        }
+                    }
+                }
+            }
+
             // Measure raw single-pass viability before any changes to the parent.
             if (primeLane != null && state.ExactMode)
             {

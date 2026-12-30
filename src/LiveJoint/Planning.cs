@@ -22,17 +22,21 @@ internal static partial class RankGpu
         }
 
         private (int RequestedCount, PlannedJointJob[] Jobs) PlanJointJobsReadOnly(
-            int rank, int seed, int batchSize, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes, int slotBias = 0)
+            int rank, int seed, int batchSize, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes, int slotBias = 0,
+            long triedAdvance = 0, long primeAdvance = 0, long poolAdvance = 0, long target47Advance = 0,
+            HashSet<LiveState.PrimeLane>? reservedLanes = null)
         {
             int count = Math.Clamp(batchSize, 1, 8);
-            var pickedLanes = count > 1 && feasibleLanes != null ? new HashSet<LiveState.PrimeLane>(count) : null;
+            var pickedLanes = (count > 1 || reservedLanes is { Count: > 0 }) && feasibleLanes != null
+                ? (reservedLanes != null ? new HashSet<LiveState.PrimeLane>(reservedLanes) : new HashSet<LiveState.PrimeLane>(count))
+                : null;
             var pickedTargets = count > 1 ? new HashSet<int>(count) : null;
             var jobs = new List<PlannedJointJob>(count);
 
-            long simTried = JointTried + slotBias * 4;
-            long sim47 = Joint47;
-            long simPrime = JointPrimeSelected + (LowerRankRotation ? 0 : slotBias);
-            long simPoolTurn = JointPoolTurn + slotBias;
+            long simTried = JointTried + slotBias * 4 + triedAdvance;
+            long sim47 = Joint47 + target47Advance;
+            long simPrime = JointPrimeSelected + (LowerRankRotation ? 0 : slotBias) + primeAdvance;
+            long simPoolTurn = JointPoolTurn + slotBias + poolAdvance;
 
             for (int s = 0; s < count; s++)
             {

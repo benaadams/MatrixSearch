@@ -12,9 +12,10 @@ internal static partial class RankGpu
         private static readonly double[] Baseline = [15, 11, 1.5, 1.5, .5, 1.5, 5, 31, 18, 15];
         private static readonly double[] Floors = [9, 6, .5, .5, .25, .5, 0, 18, 10, 9];
         // Separate ordinary rank-46 defect pools (engine 1) from multi-rank 40-46
-        // joint and block-recruitment repair (engine 9) so joint gains reward joint directly.
-        private static readonly double[] LowerBaseline = [0, 4, 1, 1, .5, 1.5, 2, 52, 20, 18];
-        private static readonly double[] LowerFloors = [0, 2, .5, .5, .25, .5, 0, 28, 12, 11];
+        // joint and block-recruitment repair (engine 9) so joint gains reward joint directly,
+        // and trim rank-46-only continuous baselines so FixedMs does not crowd out rank-46 Prime.
+        private static readonly double[] LowerBaseline = [0, 2.5, .5, .5, .5, .75, 1.25, 58, 16, 20];
+        private static readonly double[] LowerFloors = [0, 1.5, .25, .25, .25, .25, 0, 34, 10, 13];
         public int? FirstRound { get; set; }
         public long Windows { get; set; }
         public long ScaledUntilWindow { get; set; }
@@ -153,6 +154,36 @@ internal static partial class RankGpu
             for (int i = 0; i < Baseline.Length; i++)
                 Credit[i] += cost * Targets[i] / 100;
             Credit[engine] -= cost;
+            // Cap positive backlog credit on any preparation-limited engine at one target-proportional
+            // allocation window (>= 350 ms so sub-window batch jitter is untouched) and redistribute
+            // excess proportionally across the remaining active targets so zero-sum conservation is
+            // preserved without dragging low-share engines down to a shared negative credit floor.
+            if (!graph)
+            {
+                int first = WalkDisabled ? 1 : 0;
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    for (int b = first; b < Baseline.Length; b++)
+                    {
+                        if (Targets[b] <= 0)
+                            continue;
+                        double cap = Math.Max(350.0, WindowDurationMs * Targets[b] / 100.0);
+                        if (Credit[b] <= cap)
+                            continue;
+                        double otherTarget = 0;
+                        for (int j = first; j < Baseline.Length; j++)
+                            if (j != b && Targets[j] > 0)
+                                otherTarget += Targets[j];
+                        if (otherTarget <= 0)
+                            continue;
+                        double excess = Credit[b] - cap;
+                        Credit[b] = cap;
+                        for (int j = first; j < Baseline.Length; j++)
+                            if (j != b && Targets[j] > 0)
+                                Credit[j] += excess * Targets[j] / otherTarget;
+                    }
+                }
+            }
             Work[engine] += ms;
             Host[engine] += wall;
             WindowMs[engine] += ms;

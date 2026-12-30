@@ -26,7 +26,11 @@ internal static partial class RankGpu
             List<ulong>? GuideFlats,
             SubproblemSummary Sub216,
             ulong AncestorCoreMask,
-            int AncestorMinDrops);
+            int AncestorMinDrops,
+            int MinCrossRank = 0)
+        {
+            internal int CrossErrorFloor => MinCrossRank > 0 ? 64 - MinCrossRank : 0;
+        }
 
         private static readonly ConditionalWeakTable<int[], QuotientProfile> ArrayQuotientProfiles = new();
         private static readonly ConditionalWeakTable<LiveDefect.Entry, QuotientProfile> EntryQuotientProfiles = new();
@@ -90,13 +94,14 @@ internal static partial class RankGpu
                         touch[t] += m == 3 ? 3 : 1;
                 }
             }
+            int minCrossRank = CrossFlatteningRanks(x, p, residual).Min();
             QuotientMode[] modes = [QuotientMode.Empty, QuotientMode.Empty, QuotientMode.Empty];
-            int threeModeBound = AnalyzeThreeModeReplacementCore(x, p, residual, null, modes,
+            int threeModeBound = AnalyzeThreeModeReplacementCore(x, p, residual, minCrossRank, modes,
                 residualRowTouch, out var survivingFlats, out var guideFlats, out var sub216,
                 screenMaxSets: 256, cachedEntry: cachedEntry, basisInv48: basisInv48);
             var (ancMask, ancDrops) = DetectPartialAncestorConstraint(x, p, basisInv48);
             return new(hash, basisHash, p, n, x, residual, [.. errCells], touch, residualRowTouch, modes,
-                threeModeBound, survivingFlats, guideFlats, sub216, ancMask, ancDrops);
+                threeModeBound, survivingFlats, guideFlats, sub216, ancMask, ancDrops, minCrossRank);
         }
 
         // Select a replacement window S combining 3-orientation matrix-rank flats,

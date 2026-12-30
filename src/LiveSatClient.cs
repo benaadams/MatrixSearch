@@ -264,6 +264,7 @@ internal sealed class LiveSatClient(string? workerPath = null) : IDisposable
         child = Process.Start(start) ?? throw new IOException("LiveSat did not start");
         if (job != null && !AssignProcessToJobObject(job, child.SafeHandle))
             throw new Win32Exception();
+        RankGpu.TryLowerBackgroundPriority(child);
     }
 
     private void Stop()

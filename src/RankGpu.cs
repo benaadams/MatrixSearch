@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -263,8 +265,34 @@ internal static partial class RankGpu
         string checkpointPath = Path.Combine(directory, "checkpoint.json");
         string sourceCopy = Path.Combine(directory, "source.json");
         Checkpoint checkpoint = OpenRunCheckpoint(request, checkpointPath, sourceCopy, out bool fallback);
+        if (request.Live || checkpoint.Live != null)
+            TryLowerBackgroundPriority();
         var run = new SearchRun(request, checkpoint, sourceCopy, fallback);
         run.Execute(checkpoint, checkpointPath);
+    }
+
+    // Overlapped multi-core Prime post-processing, CPU polish, and CP-SAT workers starve the CUDA
+    // dispatch thread and desktop compositor at Normal OS priority on 32-core Windows workstations.
+    internal static bool ShouldLowerBackgroundPriority() =>
+        Environment.GetEnvironmentVariable("MATRIX_NORMAL_PRIORITY") is not ("1" or "true" or "TRUE");
+
+    internal static bool TryLowerBackgroundPriority(Process? process = null)
+    {
+        if (!ShouldLowerBackgroundPriority())
+            return false;
+        try
+        {
+            var target = process ?? Process.GetCurrentProcess();
+            if (target.PriorityClass is ProcessPriorityClass.Normal or ProcessPriorityClass.AboveNormal or ProcessPriorityClass.High)
+                target.PriorityClass = ProcessPriorityClass.BelowNormal;
+            if (process == null && Thread.CurrentThread.Priority == ThreadPriority.Normal)
+                Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+            return true;
+        }
+        catch (Exception e) when (e is Win32Exception or InvalidOperationException or PlatformNotSupportedException or NotSupportedException or ThreadStateException)
+        {
+            return false;
+        }
     }
 
     internal static void Test(string[] args)

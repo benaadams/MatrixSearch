@@ -142,12 +142,18 @@ internal static partial class RankGpu
         private int NextSignedStageSeed(int campaignSeed) =>
             unchecked(campaignSeed + (int)(signedStageSeq++) * 1640531527 + 0x517cc1b7) & int.MaxValue;
 
-        private void PrefetchJoint(int campaignSeed, int? verified)
+        private void PrefetchJoint(int campaignSeed, int? verified, int inFlightSlot = -1)
         {
-            for (int s = Skip47 || verified == 47 ? 1 : 0; s < 2; s++)
+            bool lowerOnly = Skip47 || verified == 47;
+            int depth = lowerOnly ? 3 : 2;
+            for (int s = lowerOnly ? 1 : 0; s < 2; s++)
             {
-                long target = Batches[18 + s];
-                Defect.StageJointBatch(s, 47 - s, JointBatchSeed(campaignSeed, s, target), 6, 4096, PrimeLanes);
+                long baseTarget = Batches[18 + s] + (s == inFlightSlot ? 1 : 0);
+                for (int offset = 0; offset < depth; offset++)
+                {
+                    Defect.StageJointBatch(s, 47 - s, JointBatchSeed(campaignSeed, s, baseTarget + offset),
+                        6, 4096, PrimeLanes, maxDepth: depth);
+                }
             }
         }
 
@@ -316,7 +322,8 @@ internal static partial class RankGpu
                         long gains = Defect.JointGains;
                         var joint = Defect.ConsumeOrRunJointBatch(slot, rank,
                             JointBatchSeed(settings.Seed, slot, Batches[index]),
-                            batchSize: 6, trials: 4096, feasibleLanes: PrimeLanes);
+                            batchSize: 6, trials: 4096, feasibleLanes: PrimeLanes,
+                            beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot));
                         jointBatch = true;
                         ms = joint.Ms;
                         reward = Defect.JointGains - gains;

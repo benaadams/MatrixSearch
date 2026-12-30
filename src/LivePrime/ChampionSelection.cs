@@ -181,7 +181,8 @@ internal static partial class RankGpu
         // elimination of activity/4D-span/paired-rank/local-rank-sum subproblem deficits, and exact 2x2x2 blocks.
         internal static double UpdateFeasibleChampions(PrimeLane lane, int[] y, int errors, out bool anyRecord,
             int[]? residual = null, bool? precheckedFeasible = null, int[]? precomputedCfRanks = null,
-            int? precomputedRepBound = null, SubproblemSummary? precomputedSub216 = null, bool isRefresh = false)
+            int? precomputedRepBound = null, SubproblemSummary? precomputedSub216 = null, bool isRefresh = false,
+            PrecomputedCleanInfo? precomputedClean = null)
         {
             anyRecord = false;
             int blockCeil = BlockErrorCeiling(lane.Rank);
@@ -202,7 +203,8 @@ internal static partial class RankGpu
                 var cleanSub = precomputedSub216 ?? Evaluate216(y, p, lane.BasisInv, cleanRes);
                 Phases.Named("champ.evaluate216", tClean);
                 long tC = Phases.Mark();
-                double cleanRew = UpdateProtectedCleanArchive(lane, y, errors, cleanRes, in cleanSub, isRefresh, out bool cRec);
+                double cleanRew = UpdateProtectedCleanArchive(lane, y, errors, cleanRes, in cleanSub, isRefresh, out bool cRec,
+                    precomputedClean: precomputedClean);
                 Phases.Named("champ.cleanArchive", tC);
                 if (cRec)
                 {
@@ -227,7 +229,8 @@ internal static partial class RankGpu
                 sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0)
             {
                 long tC = Phases.Mark();
-                cleanRewardBelow = UpdateProtectedCleanArchive(lane, y, errors, res, in sub216, isRefresh, out bool cBelow);
+                cleanRewardBelow = UpdateProtectedCleanArchive(lane, y, errors, res, in sub216, isRefresh, out bool cBelow,
+                    precomputedClean: precomputedClean);
                 Phases.Named("champ.cleanArchive", tC);
                 if (cBelow)
                     anyRecord = true;
@@ -457,9 +460,11 @@ internal static partial class RankGpu
             return reward;
         }
 
-        internal static void AcceptJointFeasible(PrimeLane lane, int[] winner, int errors, out bool anyRecord, bool? precheckedFeasible = null)
+        internal static void AcceptJointFeasible(PrimeLane lane, int[] winner, int errors, out bool anyRecord,
+            bool? precheckedFeasible = null, SubproblemSummary? precomputedSub216 = null)
         {
-            UpdateFeasibleChampions(lane, winner, errors, out anyRecord, precheckedFeasible: precheckedFeasible);
+            UpdateFeasibleChampions(lane, winner, errors, out anyRecord, precheckedFeasible: precheckedFeasible,
+                precomputedSub216: precomputedSub216);
             if (anyRecord)
                 lane.Current = winner;
             if (errors < lane.Errors && FullStructure(winner, lane.P))

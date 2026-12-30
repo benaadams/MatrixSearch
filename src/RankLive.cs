@@ -617,8 +617,8 @@ internal static partial class RankGpu
             int prime = Primes[index], island = -1, partial = -1;
             string? primeOrigin = null;
             int[] x;
-            bool routeExtra = (index == 3 && Repairs[index] % 6 != 0) ||
-                (index is 0 or 1 && (lowerOnly ? Repairs[index] % 8 != 0 : Repairs[index] % 8 is 1 or 2 or 3 or 6 or 7)) ||
+            bool routeExtra = (index == 3 && (lowerOnly ? Repairs[index] % 16 != 0 : Repairs[index] % 6 != 0)) ||
+                (index is 0 or 1 && (lowerOnly ? Repairs[index] % 16 != 0 : Repairs[index] % 8 is 1 or 2 or 3 or 6 or 7)) ||
                 (index == 2 && (lowerOnly || Repairs[index] % 2 == 1));
             if (routeExtra && NextExtra(lowerOnly) is { } extra)
             {
@@ -655,7 +655,11 @@ internal static partial class RankGpu
                 x = Array.ConvertAll(entry.Factors, b => (int)b);
             }
             bool isPrimeReq = primeOrigin != null && partial < 0 && prime is 7 or 11 or 13;
-            var satSub = isPrimeReq ? Evaluate216SingleFrame(x, default, p: prime) : default;
+            int satRank = x.Length / Width;
+            var satLane = isPrimeReq
+                ? PrimeLanes.Find(l => l.P == prime && l.Rank == satRank && l.Origin == primeOrigin)
+                : null;
+            var satSub = isPrimeReq ? Evaluate216(x, prime, satLane?.BasisInv) : default;
             bool useBlockExplore = isPrimeReq && Repairs[index] % 3 == 1 &&
                 (satSub.DeficientBlocks > 0 || satSub.SpanDeficientBlocks > 0);
             bool useCleanGuard = isPrimeReq && !useBlockExplore &&

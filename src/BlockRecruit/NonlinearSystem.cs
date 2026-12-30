@@ -16,13 +16,18 @@ internal static partial class RankGpu
             private readonly List<int>[] assignedInvCells;
             private readonly int[] legNnzAll, coupling;
 
+            internal const int MaxFeedbackRounds = 2;
+
             private readonly int[][] activeCaPerSlotOri, preferredCaPerSlotOri;
             private readonly ushort[] reqCaMaskOri, resHitCbOri;
-            private readonly int[] slotSpillCostOri, preferredOri;
+            private readonly int[] slotSpillCostOri, preferredOri, witnessCaHitsOri;
             private readonly int[] matG, pivColG, homRowWork, colOrder, colKeys;
             private readonly bool[] isPivCol, isReqCbCol;
             private readonly int[] exactTargetDb, curOri, deltaA, deltaB;
             private int rkG, mHom;
+
+            internal int MaxAdaptiveGuards => MaxFeedbackRounds * HomogeneousQuotient.MaxFeedback;
+            internal int AddedGuards => mHom - initialGuards;
 
             internal NonlinearSystem(int[] baseX, int p, int[] res, NonlinearSupport support, MultiWitnessProfile mw)
             {
@@ -46,9 +51,10 @@ internal static partial class RankGpu
                 resHitCbOri = new ushort[2 * k];
                 slotSpillCostOri = new int[2 * k];
                 preferredOri = new int[k];
+                witnessCaHitsOri = new int[2 * k * 16];
                 colsB = 16 * k;
                 strideG = colsB + 1;
-                int maxRowsG = m + initialGuards + HomogeneousQuotient.MaxFeedback;
+                int maxRowsG = m + initialGuards + MaxAdaptiveGuards;
                 matG = new int[maxRowsG * strideG];
                 pivColG = new int[maxRowsG];
                 homRowWork = new int[strideG];
@@ -104,7 +110,10 @@ internal static partial class RankGpu
                             int offset = SetCoupling(ko, q, mw.Witnesses[q], lockedCol48);
                             for (int ca = 0; ca < 16; ca++)
                                 if (coupling.AsSpan(offset + 16 * ca, 16).IndexOfAnyExcept(0) >= 0)
+                                {
                                     caMask |= (ushort)(1 << ca);
+                                    witnessCaHitsOri[16 * ko + ca]++;
+                                }
                         }
 
                         ushort resCaMask = 0, resCbMask = rCb;
@@ -144,8 +153,13 @@ internal static partial class RankGpu
                 }
             }
 
-            internal void AddGuard((int Cell, int Weight)[] guard, ReadOnlySpan<bool> locks) =>
+            internal bool AddGuard((int Cell, int Weight)[] guard, ReadOnlySpan<bool> locks)
+            {
+                if (AddedGuards >= MaxAdaptiveGuards || guard.Length == 0)
+                    return false;
                 SetGuard(mHom++, guard, locks);
+                return true;
+            }
 
             private void SetGuard(int hq, (int Cell, int Weight)[] guard, ReadOnlySpan<bool> locks)
             {
@@ -198,26 +212,53 @@ internal static partial class RankGpu
                     row[i] %= p;
             }
 
-            // Prefer zero entries outside the required cover as pivots. Free required
-            // columns can then take the exact cancelling values for their cells.
+            // Prefer zero entries outside the required cover as pivots, ranking each candidate
+            // second-leg coordinate (sl, cb) by its exact zero-cell tensor spill under (baseA + deltaA) x X_f.
             private void OrderColumns(int trial)
             {
-                for (int col = 0; col < colsB; col++)
+                Span<int> effACoords = stackalloc int[16];
+                Span<int> fCoords = stackalloc int[16];
+                for (int sl = 0; sl < k; sl++)
                 {
-                    colOrder[col] = col;
-                    int sl = col / 16, cb = col % 16;
                     int ori = curOri[sl];
                     int ko = 2 * sl + ori;
-                    int fAx = chosen[sl].FixedAxis;
+                    int prod = chosen[sl].Prod, fAx = chosen[sl].FixedAxis;
+                    int aAx = ori == 0 ? (fAx + 1) % 3 : (fAx + 2) % 3;
                     int bAx = ori == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
-                    bool isZeroB = Mod(baseX[Width * chosen[sl].Prod + 16 * bAx + cb], p) == 0;
-                    bool hitsRes = ((resHitCbOri[ko] >> cb) & 1) != 0;
-                    int tier = !isReqCbCol[col] && isZeroB
-                        ? (hitsRes ? 0 : 1)
-                        : isReqCbCol[col]
-                            ? 2
-                            : 3;
-                    colKeys[col] = (tier << 20) + (slotSpillCostOri[ko] << 8) + (((cb + trial) & 15) << 4) + sl;
+                    int shF = 8 - 4 * fAx, shA = 8 - 4 * aAx, shB = 8 - 4 * bAx;
+                    int offA = Width * prod + 16 * aAx, offB = Width * prod + 16 * bAx, offF = Width * prod + 16 * fAx;
+
+                    int nEffA = 0, nF = 0;
+                    for (int ca = 0; ca < 16; ca++)
+                        if (Mod(baseX[offA + ca] + deltaA[16 * sl + ca], p) != 0)
+                            effACoords[nEffA++] = ca << shA;
+                    for (int cf = 0; cf < 16; cf++)
+                        if (Mod(baseX[offF + cf], p) != 0)
+                            fCoords[nF++] = cf << shF;
+
+                    for (int cb = 0; cb < 16; cb++)
+                    {
+                        int col = 16 * sl + cb;
+                        colOrder[col] = col;
+                        bool isZeroB = Mod(baseX[offB + cb], p) == 0;
+                        bool hitsRes = ((resHitCbOri[ko] >> cb) & 1) != 0;
+                        int tier = !isReqCbCol[col] && isZeroB
+                            ? (hitsRes ? 0 : 1)
+                            : isReqCbCol[col]
+                                ? 2
+                                : 3;
+
+                        int cbMask = cb << shB;
+                        int colSpill = 16;
+                        for (int ia = 0; ia < nEffA; ia++)
+                        {
+                            int aMask = effACoords[ia] | cbMask;
+                            for (int jf = 0; jf < nF; jf++)
+                                colSpill += res[aMask | fCoords[jf]] == 0 ? 4 : -1;
+                        }
+                        int combinedSpill = Math.Clamp(slotSpillCostOri[ko] + Math.Max(0, colSpill), 0, 32767);
+                        colKeys[col] = (tier << 24) + (combinedSpill << 8) + (((cb + trial) & 15) << 4) + (sl & 15);
+                    }
                 }
                 Array.Sort(colKeys, colOrder);
             }
@@ -271,10 +312,10 @@ internal static partial class RankGpu
                     for (int c = 0; c < colsB; c++)
                         if (isReqCbCol[c])
                             reqCbCount++;
+                    int added = mHom - initialGuards;
                     int homBudget = Math.Max(0, Math.Min(mHom, colsB - reqCbCount - rkG - 2));
                     for (int hi = 0; hi < mHom && homBudget > 0; hi++)
                     {
-                        int added = mHom - initialGuards;
                         int hq = hi < added ? initialGuards + hi : (hi - added + 3 * trial) % initialGuards;
                         if (hi < added)
                             adaptiveTried = true;

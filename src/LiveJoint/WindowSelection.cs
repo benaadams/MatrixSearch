@@ -60,6 +60,7 @@ internal static partial class RankGpu
             int parentBound = Math.Max(prof.ThreeModeBound, prof.AncestorMinDrops);
             bool parentFourLawClean = prof.Sub216.DeficientBlocks == 0 && prof.Sub216.SpanDeficientBlocks == 0 &&
                 prof.Sub216.PairedDeficientBlocks == 0 && prof.Sub216.LocalRankSumDeficientBlocks == 0;
+            bool atCrossFloor = prof.MinCrossRank > 0 && parent.Errors <= prof.CrossErrorFloor + 1;
             state.ParentFourLawClean = parentFourLawClean;
             // Exact repair can replace at most 24 products.
             bool forceExploratory = (!parentFourLawClean && job.Exploratory) ||
@@ -69,7 +70,8 @@ internal static partial class RankGpu
             if (forceExploratory)
             {
                 state.ExploratoryMode = true;
-                ids = LiveState.SelectQuotientWindowCore(prof, p, desiredWidth, rng, out int coverBound, diversify: false);
+                int exploratoryWidth = atCrossFloor ? Math.Max(desiredWidth, Math.Min(parentRank, 16)) : desiredWidth;
+                ids = LiveState.SelectQuotientWindowCore(prof, p, exploratoryWidth, rng, out int coverBound, diversify: false);
                 if (job.WidthIdx >= 2 && coverBound > ids.Length && coverBound <= Math.Min(24, parentRank))
                     ids = LiveState.SelectQuotientWindowCore(prof, p, Math.Min(24, coverBound), rng, out _, diversify: false);
                 mask = ToMask(ids);
@@ -84,6 +86,8 @@ internal static partial class RankGpu
 
             state.ExactMode = true;
             int wIdx = primeLane.SelectExactWidthIndex(job.WidthIdx, job.CutTurn, parentBound);
+            if (atCrossFloor)
+                wIdx = Math.Max(wIdx, 1);
             int wSize = Math.Min(parentRank, Math.Max(12 + 4 * wIdx, parentBound));
             ids = LiveState.SelectQuotientWindowCore(prof, p, wSize, rng, out int exactBound, diversify: false);
             int reqWidth = Math.Max(parentBound, exactBound);

@@ -224,8 +224,13 @@ internal static partial class RankGpu
             {
                 int width = Rank * Width;
                 long mod = turn % 6;
-                if (mod == 1 && BlockBest.Length == width && !BlockBest.AsSpan().SequenceEqual(FeasibleBest))
-                    return (4, BlockBest, BlockBestErrors);
+                if (mod == 1)
+                {
+                    if (HasActiveProtectedClean && BlockBestDeficient == 0 && ((turn / 6) & 1) == 1)
+                        return (14, CleanBest, CleanBestErrors);
+                    if (BlockBest.Length == width && !BlockBest.AsSpan().SequenceEqual(FeasibleBest))
+                        return (4, BlockBest, BlockBestErrors);
+                }
                 if (mod == 2 && CrossBest.Length == width)
                     return (2, CrossBest, CrossBestErrors);
                 if (mod == 3 && RepairBest.Length == width)
@@ -240,7 +245,7 @@ internal static partial class RankGpu
                 if (mod == 5)
                 {
                     bool cleanAboveBlockCeil = HasActiveProtectedClean && CleanBestErrors > BlockErrorCeiling(Rank);
-                    if (HasActiveProtectedClean && (cleanAboveBlockCeil ? ((turn / 6) & 1) == 1 : (turn / 6) % 3 == 2))
+                    if (HasActiveProtectedClean && (cleanAboveBlockCeil ? (turn / 6) % 3 != 0 : (turn / 6) % 3 != 2))
                     {
                         long cPick = (turn / 12) & 3;
                         if (cPick == 2 && CleanStructBest.Length == width && CleanExploreBudget > 0)

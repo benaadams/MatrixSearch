@@ -117,56 +117,99 @@ internal static partial class RankGpu
             IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null) =>
             JointRepairBatch(rank, seed, 1, trials, feasibleLanes);
 
-        private readonly Task<PreparedJointBatch>?[] stagedJoint = new Task<PreparedJointBatch>?[2];
+        private sealed record StagedJointItem(
+            int Seed,
+            int RequestedCount,
+            int PrimeDelta,
+            int PoolDelta,
+            int Target47Delta,
+            LiveState.PrimeLane[] PickedLanes,
+            Task<PreparedJointBatch> Work);
+
+        private readonly Queue<StagedJointItem>[] stagedJoint = [new(), new()];
         internal bool LowerRankRotation { get; set; }
 
         internal bool JointPreparing(int slot) =>
-            (uint)slot < 2 && stagedJoint[slot] is { IsCompleted: false };
+            (uint)slot < 2 && stagedJoint[slot].TryPeek(out var front) && !front.Work.IsCompleted;
 
         internal void DrainStagedJoint()
         {
             for (int s = 0; s < 2; s++)
             {
-                if (stagedJoint[s] is { } task)
-                {
-                    stagedJoint[s] = null;
-                    task.GetAwaiter().GetResult();
-                }
+                while (stagedJoint[s].TryDequeue(out var item))
+                    item.Work.GetAwaiter().GetResult();
             }
         }
 
         internal void StageJointBatch(int slot, int rank, int seed, int batchSize, int trials,
-            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes)
+            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes, int maxDepth = 1)
         {
-            if ((uint)slot >= 2 || stagedJoint[slot] != null)
+            if ((uint)slot >= 2)
                 return;
-            var (requestedCount, jobs) = PlanJointJobsReadOnly(rank, seed, batchSize, feasibleLanes, slotBias: slot);
-            stagedJoint[slot] = Task.Run(() => BuildPreparedJointBatch(rank, requestedCount, jobs, trials));
+            var queue = stagedJoint[slot];
+            if (queue.Count >= Math.Max(1, maxDepth))
+                return;
+            long triedAdv = 0, primeAdv = 0, poolAdv = 0, target47Adv = 0;
+            HashSet<LiveState.PrimeLane>? reserved = null;
+            foreach (var pending in queue)
+            {
+                if (pending.Seed == seed)
+                    return;
+                triedAdv += pending.RequestedCount;
+                primeAdv += pending.PrimeDelta;
+                poolAdv += pending.PoolDelta;
+                target47Adv += pending.Target47Delta;
+                if (pending.PickedLanes.Length > 0)
+                {
+                    reserved ??= [];
+                    foreach (var pl in pending.PickedLanes)
+                        reserved.Add(pl);
+                }
+            }
+            var (requestedCount, jobs) = PlanJointJobsReadOnly(rank, seed, batchSize, feasibleLanes, slotBias: slot,
+                triedAdvance: triedAdv, primeAdvance: primeAdv, poolAdvance: poolAdv, target47Advance: target47Adv,
+                reservedLanes: reserved);
+            int primeDelta = 0, poolDelta = 0, target47Delta = 0;
+            var pickedList = new List<LiveState.PrimeLane>(jobs.Length);
+            for (int k = 0; k < jobs.Length; k++)
+            {
+                var job = jobs[k];
+                if (job.SourceKind == 0 && job.Target >= 0)
+                    target47Delta++;
+                else if (job.SourceKind == 1 && job.PrimeLane != null)
+                {
+                    primeDelta++;
+                    pickedList.Add(job.PrimeLane);
+                }
+                else
+                    poolDelta++;
+            }
+            var work = Task.Run(() => BuildPreparedJointBatch(rank, requestedCount, jobs, trials));
+            queue.Enqueue(new(seed, requestedCount, primeDelta, poolDelta, target47Delta, [.. pickedList], work));
         }
 
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
-            int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null)
+            int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
         {
-            if ((uint)slot < 2 && stagedJoint[slot] is { } task)
+            if ((uint)slot < 2 && stagedJoint[slot].TryDequeue(out var item))
             {
-                stagedJoint[slot] = null;
                 long waitStart = Phases.Mark();
-                var prepBatch = task.GetAwaiter().GetResult();
+                var prepBatch = item.Work.GetAwaiter().GetResult();
                 Phases.Add(Phases.Stage, waitStart);
                 if (prepBatch.Rank == rank)
-                    return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes);
+                    return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch);
             }
-            return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes);
+            return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes, beforeLaunch);
         }
 
         internal (int[]? Hit, double Ms, int P) JointRepairBatch(int rank, int seed, int batchSize = 4, int trials = 2048,
-            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null)
+            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
         {
             long syncStart = Phases.Mark();
             var (requestedCount, jobs) = PlanJointJobsReadOnly(rank, seed, batchSize, feasibleLanes, slotBias: 0);
             var prepBatch = BuildPreparedJointBatch(rank, requestedCount, jobs, trials);
             Phases.Add(Phases.Rebuild, syncStart);
-            return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes);
+            return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch);
         }
     }
 }
