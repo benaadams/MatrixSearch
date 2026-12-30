@@ -164,9 +164,9 @@ internal static partial class RankGpu
                 : Array.ConvertAll(ids, _ => rng.Next(3));
             bool perturbed = false;
 
-            // If Kruskal-pencil / shrunk-subspace exact flat screening already proves this <= 16-product
-            // ExactMode window cannot close even with all three legs free, redraw or escalate width (12 -> 16 -> 20 -> 24).
-            if (primeLane != null && state.ExactMode && starts.Length <= 16 &&
+            // If Kruskal-pencil / shrunk-subspace / Tucker-core compound exterior screening already proves
+            // this ExactMode window cannot close even with all three legs free, redraw or escalate width (12 -> 16 -> 20 -> 24).
+            if (primeLane != null && state.ExactMode && starts.Length <= LiveState.FlatMaxProducts &&
                 LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead)
             {
                 var prof = LiveState.GetQuotientProfile(null, null, p, parent, primeLane.BasisInv);
@@ -189,25 +189,39 @@ internal static partial class RankGpu
                     }
                 }
                 int maxW = Math.Min(job.ParentRank, 24);
+                int[]? widestFallbackIds = null;
                 for (int stepW = ((ids.Length / 4) + 1) * 4; !replaced && ids.Length < maxW; stepW += 4)
                 {
                     int wider = Math.Min(maxW, stepW);
-                    int[] wideIds = LiveState.SelectQuotientWindowCore(prof, p, wider, rng, out _, diversify: true);
-                    ulong wideMask = ToMask(wideIds);
-                    if (!Screen(parent, p, wideMask, out _))
+                    int drawsAtWidth = wider == maxW ? 2 : 1;
+                    for (int dr = 0; dr < drawsAtWidth && !replaced; dr++)
                     {
-                        int[] wideStarts = Array.ConvertAll(wideIds, static t => t * Width);
-                        if (wider > 16 || LiveState.CheckJointWindow(x, p, wideStarts) != LiveState.FlatVerdict.Dead)
+                        int[] wideIds = LiveState.SelectQuotientWindowCore(prof, p, wider, rng, out _, diversify: true);
+                        ulong wideMask = ToMask(wideIds);
+                        if (!Screen(parent, p, wideMask, out _))
                         {
-                            ids = wideIds;
-                            starts = wideStarts;
-                            axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
-                            primeLane.RememberWindow(wideMask);
-                            replaced = true;
+                            widestFallbackIds = wideIds;
+                            int[] wideStarts = Array.ConvertAll(wideIds, static t => t * Width);
+                            if (wider > LiveState.FlatMaxProducts ||
+                                LiveState.CheckJointWindow(x, p, wideStarts) != LiveState.FlatVerdict.Dead)
+                            {
+                                ids = wideIds;
+                                starts = wideStarts;
+                                axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                                primeLane.RememberWindow(wideMask);
+                                replaced = true;
+                            }
                         }
                     }
                     if (wider == maxW)
                         break;
+                }
+                if (!replaced && widestFallbackIds != null && widestFallbackIds.Length > ids.Length)
+                {
+                    ids = widestFallbackIds;
+                    starts = Array.ConvertAll(ids, static t => t * Width);
+                    axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                    primeLane.RememberWindow(ToMask(ids));
                 }
             }
 
@@ -289,10 +303,10 @@ internal static partial class RankGpu
                     perturbed |= TryEscapeWindow(primeLane, p, ids, rng, false, false, ref state, ref x, ref starts, ref axes);
                 }
 
-                if (state.ExactMode && starts.Length <= 16 && starts.Length < Math.Min(job.ParentRank, 20) &&
+                if (state.ExactMode && starts.Length <= LiveState.FlatMaxProducts && starts.Length < Math.Min(job.ParentRank, 24) &&
                     LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead)
                 {
-                    int padTarget = Math.Min(job.ParentRank, 20);
+                    int padTarget = Math.Min(job.ParentRank, starts.Length < 20 ? 20 : 24);
                     int[] curIds = Array.ConvertAll(starts, static s => s / Width);
                     int[] padQuot = LiveState.SelectQuotientWindow(x, FieldResidual(x, p), p, padTarget, rng, out _);
                     var merged = new List<int>(padTarget);

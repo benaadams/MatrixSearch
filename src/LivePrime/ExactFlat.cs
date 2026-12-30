@@ -47,8 +47,9 @@ internal static partial class RankGpu
         internal static int FlatVerdictCapacity { get; set; } = 1 << 18;
         private const int FlatQueueCapacity = 256;
         private const double FlatInlineBudgetMs = 2;
-        // A mode span has at most 16 dimensions, so a drop set of more products is never dead.
-        private const int FlatMaxProducts = 16;
+        // Multi-order Koszul / compound exterior flattenings on the Tucker core certify rank > k
+        // up to ceil(35 * 16 / 20) - 1 = 27 products, while Kruskal pencils run up to k* <= 16.
+        internal const int FlatMaxProducts = 27;
         // Smallest field size used for extension runs so a nonzero determinant of degree at most 16
         // vanishes at a random point with probability at most 16/25, below 10^-39 across 200 draws.
         private const int FlatMinFieldSize = 25;
@@ -324,13 +325,29 @@ internal static partial class RankGpu
             }
             // With k* < k the tensor may still have rank k* + 1 .. k with dependent legs.
             FlatVerdict unresolved = kStar < k ? FlatVerdict.Undecided : FlatVerdict.Dead;
-            if (outcome == FlatOutcome.ExceedsRank)
-                return unresolved;
+            if (outcome == FlatOutcome.ExceedsRank && unresolved == FlatVerdict.Dead)
+                return FlatVerdict.Dead;
             if (outcome != FlatOutcome.Solved)
             {
+                // When fewer than two modes reach k*, k* < k (including 17 <= k <= 27), or a
+                // singular pencil had no shrunk subspace, test deterministic polarized compound-2,
+                // multi-order Koszul exterior (m = 3, 5, 7), and rank-one slice substitution bounds
+                // directly on the d_0 x d_1 x d_2 Tucker core before leaving the set unresolved.
+                var fullCore = new int[dims[0] * dims[1] * dims[2]];
+                for (int i = 0; i < dims[0]; i++)
+                    for (int j = 0; j < dims[1]; j++)
+                        for (int l = 0; l < dims[2]; l++)
+                            fullCore[(i * dims[1] + j) * dims[2] + l] =
+                                goal[(pivotColumns[0][i] << 8) + (pivotColumns[1][j] << 4) + pivotColumns[2][l]];
+                int coreSeed = unchecked((int)FlatKey(HashFactors64(x), set, p));
+                if (FlatCertifyCoreCompoundDead(fullCore, dims[0], dims[1], dims[2], p, k, coreSeed))
+                    return FlatVerdict.Dead;
+
                 // No x of full rank over a field with more than 16 elements, in every contraction: a
                 // singular pencil, which has a rank above k*. Not a proof, so it has a verdict of its own.
-                return noContraction && !failed && kStar == k ? FlatVerdict.Singular : FlatVerdict.Undecided;
+                return outcome != FlatOutcome.ExceedsRank && noContraction && !failed && kStar == k
+                    ? FlatVerdict.Singular
+                    : FlatVerdict.Undecided;
             }
             var candidate = new int[(kept + products.Count) * Width];
             FlatKeepProducts(x, set, candidate, 0);

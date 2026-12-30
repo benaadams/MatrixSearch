@@ -156,12 +156,13 @@ public sealed class ExactFlatTests
 
     /// <summary>
     /// The 3 x 3 x 3 alternating tensor x_0 (e_0 ^ e_1) + x_1 (e_0 ^ e_2) + x_2 (e_1 ^ e_2) has
-    /// skew-symmetric 3 x 3 contractions in every mode (commutative rank 2) but no shrunk subspace
-    /// (non-commutative rank 3). As a drop set of three it is reported singular (diagnostic, not
-    /// proven dead); as a drop set of six it has a repair and stays undecided.
+    /// skew-symmetric 3 x 3 contractions in every mode (commutative rank 2) and no shrunk subspace
+    /// (non-commutative rank 3), so Kruskal's spectral pencil alone sees a singular pencil without a
+    /// shrunk subspace; polarized compound-2 Cauchy-Binet (rank 6 &gt; C(3, 2) = 3) proves the drop set
+    /// of three deterministically dead, whereas dropping six leaves a repair and stays undecided.
     /// </summary>
     [Fact]
-    public void AlternatingThreeByThreeSpaceWithoutShrunkSubspaceIsSingular()
+    public void AlternatingThreeByThreeSpaceWithoutShrunkSubspaceIsProvenDead()
     {
         const int p = 7;
         var alternating = new List<int[]>
@@ -179,8 +180,99 @@ public sealed class ExactFlatTests
         ulong threeSet = Enumerable.Range(48 + alternating.Count, 3).Aggregate(0UL, (s, t) => s | (1UL << t));
         ulong sixSet = Enumerable.Range(48 + alternating.Count, 6).Aggregate(0UL, (s, t) => s | (1UL << t));
 
-        Assert.Equal(RankGpu.LiveState.FlatVerdict.Singular, RankGpu.LiveState.DecideExactFlat(three, threeSet, p, out _));
+        Assert.Equal(RankGpu.LiveState.FlatVerdict.Dead, RankGpu.LiveState.DecideExactFlat(three, threeSet, p, out _));
         Assert.Equal(RankGpu.LiveState.FlatVerdict.Undecided, RankGpu.LiveState.DecideExactFlat(six, sixSet, p, out _));
+    }
+
+    /// <summary>
+    /// Polarized compound-2 Cauchy-Binet, higher-order Koszul exterior core flattenings (m = 7 up to k = 27),
+    /// and rank-one slice substitution each certify strictly new regimes on the concise Tucker core while
+    /// never rejecting planted rank-k tensors.
+    /// </summary>
+    [Fact]
+    public void TuckerCoreCompoundExteriorAndSubstitutionCutsSeparateRegimesWithoutFalseRejections()
+    {
+        const int p = 7;
+
+        // 1. Single-k* (15, 7, 7) core at k = 15 (sum of 19 planted terms):
+        //    Kruskal skips (only one mode reaches 15), and Koszul m in {3, 5, 7} have
+        //    3*7 = 21 <= 30, 10*7 = 70 <= 90, 35*7 = 245 <= 300; polarized compound-2 has
+        //    C(16, 2) = 120 > C(15, 2) = 105 and uniquely proves rank > 15, while k = 19 passes.
+        var rng1 = new Random(150719);
+        int[] core15 = BuildPlantedCore(15, 7, 7, terms: 19, p, rng1);
+        long c2Before = LiveState.FlatExactCompound2;
+        Assert.True(LiveState.FlatTryPolarizedCompound2Cut(core15, 15, 7, 7, p, k: 15));
+        Assert.True(LiveState.FlatCertifyCoreCompoundDead(core15, 15, 7, 7, p, k: 15, seed: 11));
+        Assert.True(LiveState.FlatExactCompound2 > c2Before);
+        Assert.False(LiveState.FlatCertifyCoreCompoundDead(core15, 15, 7, 7, p, k: 19, seed: 11));
+
+        // 2. Sub-maximal mode-span (16, 12, 12) core at k = 20 (sum of 24 planted terms, k* = 16 < k <= 27):
+        //    Compound-2 has C(17, 2) = 136 <= C(20, 2) = 190, Koszul-3 has 36 <= 40, Koszul-5 has 120 <= 120;
+        //    Koszul-7 (35*12 = 420 > 20*20 = 400) uniquely proves rank > 20, while k = 24 passes.
+        var rng2 = new Random(161224);
+        int[] core20 = BuildPlantedCore(16, 12, 12, terms: 24, p, rng2);
+        Assert.False(LiveState.FlatTryPolarizedCompound2Cut(core20, 16, 12, 12, p, k: 20));
+        long k7Before = LiveState.FlatExactKoszul7;
+        Assert.True(LiveState.FlatCertifyCoreCompoundDead(core20, 16, 12, 12, p, k: 20, seed: 22));
+        Assert.True(LiveState.FlatExactKoszul7 > k7Before);
+        Assert.False(LiveState.FlatCertifyCoreCompoundDead(core20, 16, 12, 12, p, k: 24, seed: 22));
+
+        // 3. Rank-one slice substitution on (10, 6, 6) at k = 11:
+        //    Before peeling, C(11, 2) = 55 <= 55, 3*6 = 18 <= 22, 10*6 = 60 <= 66, 35*6 = 210 <= 220,
+        //    so neither compound-2 nor any exterior cut can fire directly; peeling mode-1 slice j = 0
+        //    (e_0 (x) e_0) leaves a (10, 5, 5) core at k' = 10 certified dead by compound-2 (55 > 45).
+        var rng3 = new Random(100611);
+        int[] coreSub = new int[10 * 6 * 6];
+        coreSub[0] = 1; // e_0 (x) e_0 (x) e_0
+        for (int t = 0; t < 13; t++)
+        {
+            int[] u = Enumerable.Range(0, 10).Select(i => t < 10 && i == t ? 1 : rng3.Next(p)).ToArray();
+            int[] v = Enumerable.Range(0, 5).Select(j => 1 + rng3.Next(p - 1)).ToArray();
+            int[] w = Enumerable.Range(0, 5).Select(l => 1 + rng3.Next(p - 1)).ToArray();
+            for (int i = 0; i < 10; i++)
+                for (int j = 0; j < 5; j++)
+                    for (int l = 0; l < 5; l++)
+                        coreSub[(i * 6 + (j + 1)) * 6 + (l + 1)] =
+                            (coreSub[(i * 6 + (j + 1)) * 6 + (l + 1)] + u[i] * v[j] * w[l]) % p;
+        }
+        Assert.False(LiveState.FlatTryPolarizedCompound2Cut(coreSub, 10, 6, 6, p, k: 11));
+        long subBefore = LiveState.FlatExactSubstituted;
+        Assert.True(LiveState.FlatCertifyCoreCompoundDead(coreSub, 10, 6, 6, p, k: 11, seed: 33));
+        Assert.True(LiveState.FlatExactSubstituted > subBefore);
+        Assert.False(LiveState.FlatCertifyCoreCompoundDead(coreSub, 10, 6, 6, p, k: 14, seed: 33));
+
+        // 4. End-to-end wide windows (k = 20 and k = 24 <= FlatMaxProducts = 27) on rank48.json:
+        //    unperturbed rank-48 drop sets of sizes 20 and 24 are never falsely marked dead,
+        //    whereas perturbing six kept products makes a 20-product window deterministically dead.
+        int[] exact48 = LoadExactRank48Mod(p);
+        ulong drop20 = (1UL << 20) - 1;
+        ulong drop24 = (1UL << 24) - 1;
+        Assert.NotEqual(LiveState.FlatVerdict.Dead, LiveState.DecideExactFlat(exact48, drop20, p, out _));
+        Assert.NotEqual(LiveState.FlatVerdict.Dead, LiveState.DecideExactFlat(exact48, drop24, p, out _));
+
+        int[] multiPerturbed = (int[])exact48.Clone();
+        for (int t = 24; t < 32; t++)
+        {
+            multiPerturbed[48 * t + (t - 24)] = (multiPerturbed[48 * t + (t - 24)] + 2) % p;
+            multiPerturbed[48 * t + 16 + (t - 24)] = (multiPerturbed[48 * t + 16 + (t - 24)] + 3) % p;
+        }
+        Assert.Equal(LiveState.FlatVerdict.Dead, LiveState.DecideExactFlat(multiPerturbed, drop20, p, out _));
+
+        static int[] BuildPlantedCore(int d0, int d1, int d2, int terms, int mod, Random rng)
+        {
+            int[] c = new int[d0 * d1 * d2];
+            for (int r = 0; r < terms; r++)
+            {
+                int[] u = Enumerable.Range(0, d0).Select(i => r < d0 && i == r ? 1 : rng.Next(mod)).ToArray();
+                int[] v = Enumerable.Range(0, d1).Select(j => r < d1 && j == r ? 1 : rng.Next(mod)).ToArray();
+                int[] w = Enumerable.Range(0, d2).Select(l => r < d2 && l == r ? 1 : rng.Next(mod)).ToArray();
+                for (int i = 0; i < d0; i++)
+                    for (int j = 0; j < d1; j++)
+                        for (int l = 0; l < d2; l++)
+                            c[(i * d1 + j) * d2 + l] = (c[(i * d1 + j) * d2 + l] + u[i] * v[j] * w[l]) % mod;
+            }
+            return c;
+        }
     }
 
     /// <summary>

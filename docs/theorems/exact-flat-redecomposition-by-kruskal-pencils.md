@@ -1,6 +1,6 @@
 # Exact re-decomposition of a drop set: repair is a rank question, settled by a spectral pencil
 
-This document states and proves the results behind `RankGpu.LiveState.DecideExactFlat` in [`src/LivePrime/ExactFlat.cs`](../../src/LivePrime/ExactFlat.cs), which settles the drop sets that survive the replacement-bound screens of [`ReplacementBounds.cs`](../../src/LivePrime/ReplacementBounds.cs): a drop set is rebuilt into an exact endpoint, proven to admit no repair, or left undecided.
+This document states and proves the results behind `RankGpu.LiveState.DecideExactFlat` in [`src/LivePrime/ExactFlat.cs`](../../src/LivePrime/ExactFlat.cs) and [`src/LivePrime/ExactFlatCompound.cs`](../../src/LivePrime/ExactFlatCompound.cs), which settle the drop sets that survive the replacement-bound screens of [`ReplacementBounds.cs`](../../src/LivePrime/ReplacementBounds.cs) and the joint repair windows of [`Preparation.cs`](../../src/LiveJoint/Preparation.cs): a drop set is rebuilt into an exact endpoint, proven to admit no repair, or left undecided.
 
 ---
 
@@ -97,15 +97,84 @@ In either case Theorem 1(3) proves $\mathrm{rk}(G_S) > k^{\ast}$ deterministical
 
 **Corollary 2 (verdicts with shrunk subspaces and an extension).** Let $E$ be an extension of $\mathbb{F}$ with at least $25$ elements (or $E = \mathbb{F}$ when $|\mathbb{F}| \ge 25$). Whenever Proposition 3 certifies $\det \mathcal{T}(x) \equiv 0$ over $\mathbb{F}$ or $E$, $\mathrm{rk}(G_S) > k^{\ast}$ is proven deterministically: *dead* when $k^{\ast} = k$ and *undecided* when $k^{\ast} < k$. Otherwise, a run over $E$ that finds no contraction of full rank proves nothing on its own: by Lemma 1 the determinant of $\mathcal{T}(x)$ (of degree $k^{\ast} \le 16$) is then identically zero with probability at least $1 - (16 / 25)^{200}$, and the solver reports such a set with $k^{\ast} = k$ as *singular*, a diagnostic verdict kept apart from *dead* and not pruned from the deterministic replacement bound. A run over $E$ with a contraction of full rank that fails proves $\mathrm{rk}_ E(G_S) > k^{\ast}$ by Theorem 1(4), hence $\mathrm{rk}(G_S) > k^{\ast}$ by Proposition 2(1): *dead* when $k^{\ast} = k$ and *undecided* otherwise. A run over $E$ that finds $k^{\ast}$ products returns *live* when they lie in $\mathbb{F}$, and *dead* when $k^{\ast} = k$ and one of them does not, by Proposition 2(2).
 
-**Remark (Wong's second sequence and what is drawn).** Over $\mathbb{F}_ p$ the hyperplanes $x \cdot \alpha_r = 0$ can cover the whole of $\mathbb{F}_ p^{\dim U_0}$: by Lemma 1, $p + 1$ of them suffice in every dimension of at least two, passing through a common subspace of codimension two, and fewer never do. So once $k^{\ast} \ge p + 1$ the determinant of $\mathcal{T}(x)$, a form of degree $k^{\ast}$, can vanish at every point of $\mathbb{F}_ p^{\dim U_0}$ without being zero. When $d_0 \le 2$, the solver evaluates deterministic projective points directly (at most $\min(q, t) + 1$ points over a field of size $q$). When $d_0 \ge 3$ and no full-rank contraction is found in the draws, the solver runs Wong's second sequence from the highest-rank observed contraction $A_0 = \mathcal{T}(x^{(0)})$ of rank $r < t$: starting at $V_0 = \ker A_0$, it iterates $W_{m+1} = \sum_{i < d_0} G_i V_m$ and $V_{m+1} = A_0^{-1}(W_{m+1})$ (and likewise on $(G_i^{\mathsf{T}}, A_0^{\mathsf{T}})$) and certifies Proposition 3(1) as soon as $\dim W_{m+1} < \dim V_m$. Only when neither finds a contraction nor certifies a shrunk subspace over $\mathbb{F}_ p$, and $p < 25$, does the solver repeat over the smallest extension of $\mathbb{F}_ p$ with at least $25$ elements ($\mathbb{F}_ {32}$, $\mathbb{F}_ {27}$, $\mathbb{F}_ {25}$, $\mathbb{F}_ {49}$, $\mathbb{F}_ {121}$, $\mathbb{F}_ {169}$, $\mathbb{F}_ {289}$, $\mathbb{F}_ {361}$ and $\mathbb{F}_ {529}$ for $p = 2, 3, 5, 7, 11, 13, 17, 19$ and $23$). Both runs seed $x$ from the drop set ($64$ draws over $\mathbb{F}_ p$ when an extension exists, $200$ over the field of size $\ge 25$, missing a nonzero determinant of degree at most $16$ with probability at most $(16 / 25)^{200} < 10^{-39}$). Every *dead* verdict rests on an exact proof: Theorem 1(4), Proposition 2(2), or Proposition 3.
+**Remark (Wong's second sequence and what is drawn).** Over $\mathbb{F}_ p$ the hyperplanes $x \cdot \alpha_r = 0$ can cover the whole of $\mathbb{F}_ p^{\dim U_0}$: by Lemma 1, $p + 1$ of them suffice in every dimension of at least two, passing through a common subspace of codimension two, and fewer never do. So once $k^{\ast} \ge p + 1$ the determinant of $\mathcal{T}(x)$, a form of degree $k^{\ast}$, can vanish at every point of $\mathbb{F}_ p^{\dim U_0}$ without being zero. When $d_0 \le 2$, the solver evaluates deterministic projective points directly (at most $\min(q, t) + 1$ points over a field of size $q$). When $d_0 \ge 3$ and no full-rank contraction is found in the draws, the solver runs Wong's second sequence from the highest-rank observed contraction $A_0 = \mathcal{T}(x^{(0)})$ of rank $r < t$: starting at $V_0 = \ker A_0$, it iterates $W_{m+1} = \sum_{i < d_0} G_i V_m$ and $V_{m+1} = A_0^{-1}(W_{m+1})$ (and likewise on $(G_i^{\mathsf{T}}, A_0^{\mathsf{T}})$) and certifies Proposition 3(1) as soon as $\dim W_{m+1} < \dim V_m$. Only when neither finds a contraction nor certifies a shrunk subspace over $\mathbb{F}_ p$, and $p < 25$, does the solver repeat over the smallest extension of $\mathbb{F}_ p$ with at least $25$ elements ($\mathbb{F}_ {32}$, $\mathbb{F}_ {27}$, $\mathbb{F}_ {25}$, $\mathbb{F}_ {49}$, $\mathbb{F}_ {121}$, $\mathbb{F}_ {169}$, $\mathbb{F}_ {289}$, $\mathbb{F}_ {361}$ and $\mathbb{F}_ {529}$ for $p = 2, 3, 5, 7, 11, 13, 17, 19$ and $23$). Both runs seed $x$ from the drop set ($64$ draws over $\mathbb{F}_ p$ when an extension exists, $200$ over the field of size $\ge 25$, missing a nonzero determinant of degree at most $16$ with probability at most $(16 / 25)^{200} < 10^{-39}$). Every *dead* verdict rests on an exact proof: Theorem 1(4), Proposition 2(2), Proposition 3, or Proposition 4 below.
+
+---
+
+## 2.5. Deterministic Tucker-core rank lower bounds outside the spectral-pencil regime
+
+Let $C_S \in \mathbb{F}^{d_0 \times d_1 \times d_2}$ be the concise Tucker core of $G_S$ extracted at the pivot coordinates of its three mode spans $(U_0, U_1, U_2)$, so $\mathrm{rk}(C_S) = \mathrm{rk}(G_S)$ by Theorem 1(2). Whenever Kruskal's spectral pencil leaves $G_S$ unsettled—because fewer than two mode spans reach $k^{\ast}$, because $k^{\ast} < k$ (including wider repair windows with $17 \le k \le 27$ where $d_a \le 16 < k$), or because a singular pencil has no shrunk subspace—[`ExactFlatCompound.cs`](../../src/LivePrime/ExactFlatCompound.cs) tests three deterministic rank lower bounds directly on $C_S$ (inspired in part by the compound-matrix Cauchy–Binet and rank-factorization formalizations in [`constantterm/gln`](https://github.com/constantterm/gln)).
+
+**Proposition 4 (Polarized compound-2 Cauchy–Binet, multi-order exterior core flattenings, and rank-one slice substitution).** Let $\mathbb{F}$ be any field and $C_S \in \mathbb{F}^{d_0 \times d_1 \times d_2}$ a tensor with mode $a$ slices $S_0, \dots, S_{d_a - 1} \in \mathbb{F}^{d_b \times d_c}$.
+
+1. **(Polarized compound-2 Cauchy–Binet bound.)** Define the $\binom{d_a + 1}{2} \times \binom{d_b}{2}\binom{d_c}{2}$ matrix $\Phi^{(a)}(C_S)$ over $\mathbb{F}$ with rows indexed by pairs $0 \le i \le i' < d_a$ and columns indexed by pairs $((j_1 < j_2),\, (l_1 < l_2))$ by
+
+$$
+\Phi^{(a)}(C_S)_ {(i \le i'),\, ((j_1 < j_2), (l_1 < l_2))} =
+\begin{cases}
+S_i[j_1, l_1]\, S_i[j_2, l_2] - S_i[j_1, l_2]\, S_i[j_2, l_1], & i = i', \\
+S_i[j_1, l_1]\, S_{i'}[j_2, l_2] - S_i[j_1, l_2]\, S_{i'}[j_2, l_1] + S_{i'}[j_1, l_1]\, S_i[j_2, l_2] - S_{i'}[j_1, l_2]\, S_i[j_2, l_1], & i < i'.
+\end{cases}
+$$
+
+   Then
+
+$$
+\mathrm{rk}\bigl(\Phi^{(a)}(C_S)\bigr) \le \binom{\mathrm{rk}(C_S)}{2}.
+$$
+
+   In particular, if $\mathrm{rk}(\Phi^{(a)}(C_S)) > \binom{k}{2}$ for any mode $a \in \{0, 1, 2\}$ (or on any $d_b' \times d_c'$ sub-block of $S_i$), then $\mathrm{rk}(G_S) = \mathrm{rk}(C_S) > k$.
+
+2. **(Multi-order Koszul / Landsberg–Ottaviani exterior flattenings on the Tucker core.)** Let $q \ge 1$, put $m = 2q + 1$, and let $\pi : \mathbb{F}^{d_a} \to \mathbb{F}^ m$ be any linear map producing projected slices $\tilde{S}_ s = \sum_{i=0}^{d_a - 1} \pi_{s, i} S_i \in \mathbb{F}^{d_b \times d_c}$ for $0 \le s < m$. Define the exterior multiplication operator
+
+$$
+K_q^{(a)}(\pi(C_S)) : \Lambda^q(\mathbb{F}^ m) \otimes \mathbb{F}^{d_c} \longrightarrow \Lambda^{q+1}(\mathbb{F}^ m) \otimes \mathbb{F}^{d_b}, \qquad \omega \otimes z \longmapsto \sum_{s=0}^{m-1} (e_s \wedge \omega) \otimes (\tilde{S}_ s z).
+$$
+
+   Then $K_q^{(a)}(\pi(C_S))$ has matrix size $\bigl(\binom{2q+1}{q+1} d_b\bigr) \times \bigl(\binom{2q+1}{q} d_c\bigr)$ and satisfies
+
+$$
+\mathrm{rk}\bigl(K_q^{(a)}(\pi(C_S))\bigr) \le \binom{2q}{q}\,\mathrm{rk}(C_S).
+$$
+
+   Evaluating $(q, m) \in \{(1, 3),\, (2, 5),\, (3, 7)\}$ gives per-term rank caps $\binom{2q}{q} \in \{2, 6, 20\}$ and maximum matrix size $(35 d_b) \times (35 d_c) \le 560 \times 560$, certifying $\mathrm{rk}(G_S) > k$ whenever $\mathrm{rk}(K_q^{(a)}(\pi(C_S))) > \binom{2q}{q} k$ (for up to $k \le \lceil 35 \cdot 16 / 20 \rceil - 1 = 27$).
+
+3. **(Rank-one slice substitution peeling.)** Suppose some mode $a$ slice $S_{i_0} = v_0 w_0^{\mathsf{T}} \ne 0$ of $C_S$ has matrix rank $1$, and let $\bar{\pi}_ b : \mathbb{F}^{d_b} \to \mathbb{F}^{d_b} / \mathrm{span}\{v_0\}$ and $\bar{\pi}_ c : \mathbb{F}^{d_c} \to \mathbb{F}^{d_c} / \mathrm{span}\{w_0\}$ be the quotient projections. Then
+
+$$
+\mathrm{rk}\bigl((\mathrm{id} \otimes \bar{\pi}_ b \otimes \mathrm{id})(C_S)\bigr) \le \mathrm{rk}(C_S) - 1 \qquad \text{and} \qquad \mathrm{rk}\bigl((\mathrm{id} \otimes \mathrm{id} \otimes \bar{\pi}_ c)(C_S)\bigr) \le \mathrm{rk}(C_S) - 1.
+$$
+
+   Hence if either quotiented core is certified to have rank strictly above $k - 1$, then $\mathrm{rk}(G_S) = \mathrm{rk}(C_S) > k$.
+
+*Proof.*
+
+**(1)** Let $R = \mathrm{rk}(C_S)$ and write $C_S = \sum_{r=1}^{R} u_r \otimes v_r \otimes w_r$, so $S_i = \sum_{r=1}^{R} u_r[i]\, v_r w_r^{\mathsf{T}}$. For any two matrices $A, B \in \mathbb{F}^{d_b \times d_c}$, let $\beta_2(A, B) = \Lambda^2(A + B) - \Lambda^2(A) - \Lambda^2(B) \in \Lambda^2(\mathbb{F}^{d_b}) \otimes \Lambda^2(\mathbb{F}^{d_c})$ denote the polarized $2 \times 2$ compound form, whose $((j_1 < j_2), (l_1 < l_2))$ coordinate is $A_{j_1, l_1} B_{j_2, l_2} - A_{j_1, l_2} B_{j_2, l_1} + B_{j_1, l_1} A_{j_2, l_2} - B_{j_1, l_2} A_{j_2, l_1}$, with $\Lambda^2(A) = \frac{1}{2}\beta_2(A, A)$ in characteristic $\ne 2$ and $\Lambda^2(A)_ {(j_1 < j_2), (l_1 < l_2)} = A_{j_1, l_1} A_{j_2, l_2} - A_{j_1, l_2} A_{j_2, l_1}$ in every characteristic. Because every rank-one matrix $M_r = v_r w_r^{\mathsf{T}}$ satisfies $\Lambda^2(M_r) = 0$ identically, expanding $\Lambda^2(\sum_{r=1}^{R} u_r[i] M_r)$ for $i = i'$ and $\beta_2(\sum_{r=1}^{R} u_r[i] M_r,\, \sum_{s=1}^{R} u_s[i'] M_s)$ for $i < i'$ over $\mathbb{Z}$ eliminates every diagonal term $r = s$:
+
+$$
+\Phi^{(a)}(C_S)_ {i = i'} = \sum_{1 \le r < s \le R} u_r[i]\, u_s[i]\, \beta_2(M_r, M_s), \qquad
+\Phi^{(a)}(C_S)_ {i < i'} = \sum_{1 \le r < s \le R} \bigl(u_r[i]\, u_s[i'] + u_s[i]\, u_r[i']\bigr)\, \beta_2(M_r, M_s).
+$$
+
+Every row of $\Phi^{(a)}(C_S)$ therefore lies in the linear span of the $\binom{R}{2}$ vectors $\{\beta_2(M_r, M_s) : 1 \le r < s \le R\}$, whence $\mathrm{rk}(\Phi^{(a)}(C_S)) \le \binom{R}{2}$.
+
+**(2)** Linearity of $\pi$ and $K_q^{(a)}$ gives $K_q^{(a)}(\pi(C_S)) = \sum_{r=1}^{R} K_q^{(a)}((\pi u_r) \otimes v_r \otimes w_r)$. For a single term $\tilde{u} \otimes v \otimes w$, $K_q^{(a)}(\tilde{u} \otimes v \otimes w) = (\tilde{u} \wedge -) \otimes (v w^{\mathsf{T}})$. If $\tilde{u} = 0$ this map is zero; if $\tilde{u} \ne 0$, extending $\tilde{u}$ to a basis of $\mathbb{F}^ m$ diagonalizes exterior multiplication $\tilde{u} \wedge - : \Lambda^q(\mathbb{F}^ m) \to \Lambda^{q+1}(\mathbb{F}^ m)$ onto the $\binom{m - 1}{q} = \binom{2q}{q}$ basis wedges of degree $q$ omitting $\tilde{u}$, while $\mathrm{rk}(v w^{\mathsf{T}}) \le 1$. By Kronecker rank multiplicativity and rank subadditivity, $\mathrm{rk}(K_q^{(a)}(\pi(C_S))) \le \sum_{r=1}^{R} \binom{2q}{q} = \binom{2q}{q} R$.
+
+**(3)** Write $C_S = \sum_{r=1}^{R} u_r \otimes v_r \otimes w_r$ with $R = \mathrm{rk}(C_S)$. Evaluating slice $i_0$ of mode $a$ gives $\sum_{r=1}^{R} u_r[i_0]\, v_r \otimes w_r = v_0 \otimes w_0 \ne 0$, so $u_{r_0}[i_0] \ne 0$ for at least one $r_0 \in \{1, \dots, R\}$. Solving for $v_{r_0} \otimes w_{r_0}$ and substituting back into $C_S$ yields
+
+$$
+C_S = \bigl(u_{r_0}[i_0]^{-1} u_{r_0}\bigr) \otimes v_0 \otimes w_0 + \sum_{r \ne r_0} \bigl(u_r - u_{r_0}[i_0]^{-1} u_r[i_0]\, u_{r_0}\bigr) \otimes v_r \otimes w_r.
+$$
+
+Applying $\bar{\pi}_ b$ to mode $b$ annihilates $v_0$ (and applying $\bar{\pi}_ c$ to mode $c$ annihilates $w_0$), leaving a decomposition into at most $R - 1$ rank-one tensors. $\blacksquare$
 
 ---
 
 ## 3. Use in the search
 
-The replacement bound of [`rank-search.md`](../rank-search.md) keeps the drop sets of size $k$ that pass its necessary conditions and enumerates at most $256$ of them for the Koszul screen. `ResolveExactFlats` applies the cached verdicts to those subsets: only a proven-dead subset leaves the list (counted in `FlatExactPruned`), an unknown one is settled inline within a small time budget or queued for a background worker, and a candidate whose subsets are all proven dead moves on to $k + 1$. The scheduler thread only performs cache lookups and the budgeted inline decisions. A live verdict carries the kept products followed by the replacement products and is delivered through `QueueWorkerHit`, so it is lifted like any other field endpoint. Drop sets of more than $16$ products are not checked: a mode span has at most $16$ dimensions, so such a set is never dead, and a repair of at most $16$ products for $17$ or more would lower the rank of the formula by several. Singular pencils certified dead by Proposition 3 are counted in `live.scheduler.FlatExactShrunk`; runs decided over an extension are counted in `FlatExactExtended`; runs without a contraction or shrunk-subspace certificate over the extension are counted in `FlatExactSingular`, with diagnostic drop-set and window verdicts in `FlatExactSingularVerdicts` and `FlatWindowSingular` (not pruned from `MinRepairBound` and not included in `JointDeadFlat*`).
+The replacement bound of [`rank-search.md`](../rank-search.md) keeps the drop sets of size $k$ that pass its necessary conditions and enumerates at most $256$ of them for the Koszul screen. `ResolveExactFlats` applies the cached verdicts to those subsets: only a proven-dead subset leaves the list (counted in `FlatExactPruned`), an unknown one is settled inline within a small time budget or queued for a background worker, and a candidate whose subsets are all proven dead moves on to $k + 1$. The scheduler thread only performs cache lookups and the budgeted inline decisions. A live verdict carries the kept products followed by the replacement products and is delivered through `QueueWorkerHit`, so it is lifted like any other field endpoint. Drop sets of up to `FlatMaxProducts = 27` products are checked: Kruskal's spectral pencil runs when $k^{\ast} \le 16$ and two modes reach $k^{\ast}$, while Proposition 4 certifies deterministic `Dead` verdicts on the Tucker core up to $k = 27$ (counted in `FlatExactCompound`, broken down into `FlatExactCompound2`, `FlatExactKoszul3`, `FlatExactKoszul5`, `FlatExactKoszul7`, and `FlatExactSubstituted`). Singular pencils certified dead by Proposition 3 are counted in `live.scheduler.FlatExactShrunk`; runs decided over an extension are counted in `FlatExactExtended`; runs without a contraction, shrunk-subspace certificate, or Proposition 4 compound cut over the extension are counted in `FlatExactSingular`, with diagnostic drop-set and window verdicts in `FlatExactSingularVerdicts` and `FlatWindowSingular` (not pruned from `MinRepairBound` and not included in `JointDeadFlat*`).
 
-The joint engine prepares its windows on the thread pool, and [`CheckJointWindow`](../../src/LivePrime/ExactFlat.cs) settles each window's products the same way. There a dead or undecided verdict only counts, in `live.scheduler.FlatWindowDead` and `FlatWindowUndecided`: a window that cannot be closed still serves the single-leg passes, which descend without closing, as in the runs of the [research log](../research-log.md#exact-verdicts-on-drop-sets-and-joint-windows). Only a live verdict changes anything, by delivering the exact endpoint. Passes on proven-dead windows are counted separately, in `JointDeadFlatSolves`, `JointDeadFlatMs` and `JointDeadFlatGains`, and `JointDeadFlatClosed` must stay zero: a closed window would contradict Theorem 1.
+The joint engine prepares its windows on the thread pool, and [`CheckJointWindow`](../../src/LivePrime/ExactFlat.cs) settles each window's products (across widths $12$, $16$, $20$, and $24 \le 27$) the same way. In `ExactMode` ([`Preparation.cs`](../../src/LiveJoint/Preparation.cs)), proven-dead quotient windows trigger width escalation (`12 -> 16 -> 20 -> 24`) and a diverse retry draw at width $24$ before falling back to single-leg exploratory descent. There a dead or undecided verdict only counts, in `live.scheduler.FlatWindowDead` and `FlatWindowUndecided`: a window that cannot be closed still serves the single-leg passes, which descend without closing, as in the runs of the [research log](../research-log.md#exact-verdicts-on-drop-sets-and-joint-windows). Only a live verdict changes anything, by delivering the exact endpoint. Passes on proven-dead windows are counted separately, in `JointDeadFlatSolves`, `JointDeadFlatMs` and `JointDeadFlatGains`, and `JointDeadFlatClosed` must stay zero: a closed window would contradict Theorem 1.
 
 Verdicts are a function of the candidate, the drop set and the prime, and the cache is keyed by all three. The cache and the worker belong to the process, and each search delivers a found repair once, when its results are collected; a worker still busy is awaited before the state freezes.
 
@@ -126,6 +195,7 @@ dotnet test tests/MatrixSearch.Tests -c Release --filter ExactFlatTests
 - A remainder with mode-0 legs in a plane is rebuilt from seven directions over $\mathbb{F}_ 7$ and from the eight directions of $\mathbb{P}^1(\mathbb{F}_ 7)$ over $\mathbb{F}_ {49}$: those cover every contraction over $\mathbb{F}_ 7$, although the remainder has a repair.
 - A remainder over $\mathbb{F}_ 3$ of rank $7$ over $\mathbb{F}_ {27}$ and rank $8$ over $\mathbb{F}_ 3$, four products in the directions of $\mathbb{P}^1(\mathbb{F}_ 3)$ around a $2 \times 3 \times 3$ tensor whose pencil has an irreducible determinant, is dead as a drop set of seven, since the three directions over $\mathbb{F}_ {27}$ lie outside $\mathbb{F}_ 3$; as a drop set of eight it has a repair over $\mathbb{F}_ 3$ and is left undecided.
 - Singular pencils with a bivariate mode-0 span (a $2 \times 3 \times 3$ tensor) or a higher-dimensional `(3 -> 2)` shrunk subspace ($3 \times 5 \times 5$ with minimal left and right polynomial kernel degree $2$) are proven dead deterministically over $\mathbb{F}_ 7$ without an extension run, while larger drops that admit a repair stay undecided.
-- The $3 \times 3 \times 3$ alternating tensor $x_0\, (e_0 \wedge e_1) + x_1\, (e_0 \wedge e_2) + x_2\, (e_1 \wedge e_2)$, whose contractions are $3 \times 3$ skew-symmetric (commutative rank $2$) with no shrunk subspace (non-commutative rank $3$), is reported *singular* (diagnostic) as a drop set of three and *undecided* as a drop set of six.
+- The $3 \times 3 \times 3$ alternating tensor $x_0\, (e_0 \wedge e_1) + x_1\, (e_0 \wedge e_2) + x_2\, (e_1 \wedge e_2)$, whose contractions are $3 \times 3$ skew-symmetric (commutative rank $2$) with no shrunk subspace (non-commutative rank $3$), is proven *dead* deterministically as a drop set of three by Proposition 4(1) (with $\mathrm{rk}\, \Phi^{(0)} = 6 > \binom{3}{2} = 3$) and stays *undecided* as a drop set of six.
+- Single-mode $k^{\ast}$ $(15, 7, 7)$ cores at $k = 15$ (uniquely certified dead by polarized compound-2, $\binom{16}{2} = 120 > 105$), sub-maximal-span $(16, 12, 12)$ cores at $k = 20$ (uniquely certified dead by $K_3^{(a)}$ at $m = 7$, $35 \cdot 12 = 420 > 400$), and $(10, 6, 6)$ cores with a rank-one slice at $k = 11$ (uniquely certified dead after one Proposition 4(3) substitution peel) are all settled deterministically without rejecting planted rank $k$ controls up to $k = 24$.
 - A pencil with repeated eigenvalues, four products in one direction and two in another, is factored block by block.
 - The window check returns the verdict it settled when the verdict cache starts over on that entry.

@@ -323,67 +323,104 @@ internal static partial class RankGpu
                 if (q == pSrc)
                     continue;
                 CrossPrimeTransfersTried++;
-                if (!TransferWeightedSamplesAcrossPrimes(stdFactors, pSrc, q, out int[] xfer))
-                    continue;
-                if (!FullFeasible(xfer, q))
-                    continue;
+                if (TransferWeightedSamplesAcrossPrimes(stdFactors, pSrc, q, out int[] xfer))
+                    OfferTransferredCleanCandidate(rank, origin, groupTag, q, xfer, isRefresh, fromMultiPrimeCrt: false);
 
-                int[] qRes = FieldResidual(xfer, q);
-                int qErr = qRes.Length - qRes.AsSpan().Count(0);
-                if (qErr == 0)
-                {
-                    CrossPrimeFourLawPreserved++;
-                    CrossPrimeGains++;
-                    QueueWorkerHit(xfer, q);
-                    continue;
-                }
-                if (qErr > CleanErrorCeiling(rank))
-                    continue;
-
-                Evaluate216FastGate(xfer, q, null, out int dFast, out int sFast);
-                if (dFast != 0 || sFast != 0)
-                    continue;
-                var qSub = Evaluate216(xfer, q, null, qRes);
-                if (qSub.DeficientBlocks != 0 || qSub.SpanDeficientBlocks != 0 ||
-                    qSub.PairedDeficientBlocks != 0 || qSub.LocalRankSumDeficientBlocks != 0)
-                    continue;
-
-                CrossPrimeFourLawPreserved++;
-                CanonicalizeProductGaugeHeight(xfer, q);
-
-                var dstLane = PrimeLanes
-                    .Where(l => l.P == q && l.Rank == rank && l.Origin != "trace" &&
-                        (l.BasisInv.Length != 48 || IsIdentityFrame48(l.BasisInv)))
+                // When the third prime pAux in {7, 11, 13} \ {pSrc, q} also holds a standard-basis four-law
+                // record at this rank, run shared-pivot two-prime CRT + 2D lattice synthesis modulo pSrc * pAux.
+                int pAux = 7 + 11 + 13 - pSrc - q;
+                var auxLane = PrimeLanes
+                    .Where(l => l.P == pAux && l.Rank == rank && l.CleanBest.Length == w && l.CleanBestErrors > 0)
                     .OrderBy(l => l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2)
-                    .ThenBy(l => l.CleanBest.Length == w ? l.CleanBestErrors : 4097)
+                    .ThenBy(l => l.CleanBestErrors)
                     .FirstOrDefault();
+                if (auxLane != null)
+                {
+                    int[] auxStd = auxLane.BasisInv.Length == 48 && !IsIdentityFrame48(auxLane.BasisInv)
+                        ? UnapplyBasisFrame(auxLane.CleanBest, auxLane.BasisInv, pAux)
+                        : auxLane.CleanBest;
+                    CrossPrimeCrtTried++;
+                    if (TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, auxStd, pAux, q, out int[] crtXfer, out _))
+                        OfferTransferredCleanCandidate(rank, origin, groupTag, q, crtXfer, isRefresh, fromMultiPrimeCrt: true);
+                }
+            }
+        }
 
+        private void OfferTransferredCleanCandidate(
+            int rank, string origin, string groupTag, int q, int[] xfer, bool isRefresh, bool fromMultiPrimeCrt)
+        {
+            int w = rank * Width;
+            if (!FullFeasible(xfer, q))
+                return;
+
+            int[] qRes = FieldResidual(xfer, q);
+            int qErr = qRes.Length - qRes.AsSpan().Count(0);
+            if (qErr == 0)
+            {
+                CrossPrimeFourLawPreserved++;
+                CrossPrimeGains++;
+                if (fromMultiPrimeCrt)
+                {
+                    CrossPrimeCrtPreserved++;
+                    CrossPrimeCrtGains++;
+                }
+                QueueWorkerHit(xfer, q);
+                return;
+            }
+            if (qErr > CleanErrorCeiling(rank))
+                return;
+
+            Evaluate216FastGate(xfer, q, null, out int dFast, out int sFast);
+            if (dFast != 0 || sFast != 0)
+                return;
+            var qSub = Evaluate216(xfer, q, null, qRes);
+            if (qSub.DeficientBlocks != 0 || qSub.SpanDeficientBlocks != 0 ||
+                qSub.PairedDeficientBlocks != 0 || qSub.LocalRankSumDeficientBlocks != 0)
+            {
+                return;
+            }
+
+            CrossPrimeFourLawPreserved++;
+            if (fromMultiPrimeCrt)
+                CrossPrimeCrtPreserved++;
+            CanonicalizeProductGaugeHeight(xfer, q);
+
+            var dstLane = PrimeLanes
+                .Where(l => l.P == q && l.Rank == rank && l.Origin != "trace" &&
+                    (l.BasisInv.Length != 48 || IsIdentityFrame48(l.BasisInv)))
+                .OrderBy(l => l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2)
+                .ThenBy(l => l.CleanBest.Length == w ? l.CleanBestErrors : 4097)
+                .FirstOrDefault();
+
+            if (dstLane == null)
+            {
+                if (!Skip47)
+                    return;
+                string cleanOrigin = $"clean/{groupTag}";
+                AddPrime(q, cleanOrigin, xfer, qErr);
+                dstLane = PrimeLanes.Find(l => l.P == q && l.Rank == rank && l.Origin == cleanOrigin);
                 if (dstLane == null)
-                {
-                    if (!Skip47)
-                        continue;
-                    string cleanOrigin = $"clean/{groupTag}";
-                    AddPrime(q, cleanOrigin, xfer, qErr);
-                    dstLane = PrimeLanes.Find(l => l.P == q && l.Rank == rank && l.Origin == cleanOrigin);
-                    if (dstLane == null)
-                        continue;
-                }
+                    return;
+            }
 
-                dstLane.OwnerState = this;
-                dstLane.EnsureSessionBaselines();
-                UpdateProtectedCleanArchive(dstLane, xfer, qErr, qRes, in qSub, isRefresh, out bool cleanRec, allowCrossPrimeTransfer: false);
-                if (cleanRec && dstLane.CleanExploreBudget == 0)
-                    dstLane.CleanExploreBudget = 16;
+            dstLane.OwnerState = this;
+            dstLane.EnsureSessionBaselines();
+            UpdateProtectedCleanArchive(dstLane, xfer, qErr, qRes, in qSub, isRefresh, out bool cleanRec, allowCrossPrimeTransfer: false);
+            if (cleanRec && dstLane.CleanExploreBudget == 0)
+                dstLane.CleanExploreBudget = 16;
 
-                bool feasRec = false;
-                if (qErr <= BlockErrorCeiling(rank))
-                {
-                    UpdateFeasibleChampions(dstLane, xfer, qErr, out feasRec,
-                        residual: qRes, precheckedFeasible: true, precomputedSub216: qSub, isRefresh: isRefresh);
-                }
+            bool feasRec = false;
+            if (qErr <= BlockErrorCeiling(rank))
+            {
+                UpdateFeasibleChampions(dstLane, xfer, qErr, out feasRec,
+                    residual: qRes, precheckedFeasible: true, precomputedSub216: qSub, isRefresh: isRefresh);
+            }
 
-                if (cleanRec || feasRec)
-                    CrossPrimeGains++;
+            if (cleanRec || feasRec)
+            {
+                CrossPrimeGains++;
+                if (fromMultiPrimeCrt)
+                    CrossPrimeCrtGains++;
             }
         }
 

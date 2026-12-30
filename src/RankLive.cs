@@ -306,6 +306,8 @@ internal static partial class RankGpu
                 return null;
             }
             Lifts++;
+            if (p > 2 && p != 4 && RememberAndTryMultiPrimeCrtLift(x, p) is { } crtProof)
+                return crtProof;
             var proof = LiftField(x, p == 4 ? 2 : p, out _, fromMod4: p == 4, publish: Publish);
             if (proof != null && !Exact(proof))
                 throw new InvalidDataException("Bad lift");

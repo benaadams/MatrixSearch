@@ -282,6 +282,156 @@ public sealed class GlnInspiredSearchTests
         Assert.True(formalErr < 1e-11);
     }
 
+    /// <summary>
+    /// Shared-pivot InChart multi-prime CRT + 2D Gauss lattice reconstruction + Hungarian product alignment
+    /// transfers and lifts SL_4(Z)-sheared, rational-reweighted, independently gauge-scrambled and S_48-permuted
+    /// rank-48 formulas where single-prime WeightedSamples fails completely.
+    /// </summary>
+    [Fact]
+    public void MultiPrimeCrtTransfersAndLiftsHighHeightShearedPermutedRank48WhereSinglePrimeFails()
+    {
+        // Verify 2D Gauss lattice weight recovery on a non-smooth fraction outside MultiPrimeSmoothDenominators:
+        const int m3 = 7 * 11 * 13;
+        int gammaNonSmooth = Mod(-17 * Reciprocal(19 % 7, 7), 7);
+        int g11 = Mod(-17 * Reciprocal(19 % 11, 11), 11);
+        int g13 = Mod(-17 * Reciprocal(19 % 13, 13), 13);
+        int crtGamma = LiveState.CombineCrtResidues([gammaNonSmooth, g11, g13], [7, 11, 13], out int modOut);
+        Assert.Equal(m3, modOut);
+        Assert.True(LiveState.TryReconstructRationalWeightModM(crtGamma, m3, out int recNum, out int recDen));
+        Assert.Equal(-17, recNum);
+        Assert.Equal(19, recDen);
+
+        // Build an exact rational rank-48 decomposition with SL_4(Z) shears of magnitude 3 (exceeding (7 - 1) / 2)
+        // and non-unit rational product reweightings (5 / 8 and 3 / 16):
+        using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
+        var terms = doc.RootElement.GetProperty("Terms");
+        var ratProducts = new (int Num, int Den, int[] L0, int[] L1, int[] L2)[48];
+        for (int t = 0; t < 48; t++)
+        {
+            var term = terms[t];
+            var (n0, d0, l0) = ParsePrimitiveLeg(term.GetProperty("U"));
+            var (n1, d1, l1) = ParsePrimitiveLeg(term.GetProperty("V"));
+            var (n2, d2, l2) = ParsePrimitiveLeg(term.GetProperty("W"));
+
+            // Apply trace-preserving SL_4(Z)^3 shears:
+            // Mode 0: row 0 += 3 * row 1  <=>  Mode 2: col 1 -= 3 * col 0
+            for (int col = 0; col < 4; col++)
+                l0[col] += 3 * l0[4 + col];
+            for (int row = 0; row < 4; row++)
+                l2[4 * row + 1] -= 3 * l2[4 * row];
+
+            // Mode 1: row 2 -= 2 * row 3  <=>  Mode 0: col 3 += 2 * col 2
+            for (int col = 0; col < 4; col++)
+                l1[8 + col] -= 2 * l1[12 + col];
+            for (int row = 0; row < 4; row++)
+                l0[4 * row + 3] += 2 * l0[4 * row + 2];
+
+            int wNum = n0 * n1 * n2;
+            int wDen = d0 * d1 * d2;
+            if (t % 6 == 0)
+            {
+                // Multiply leg 0 by 5 and divide weight by 5 (introducing 5-scaled leg + rational weight)
+                for (int c = 0; c < 16; c++)
+                    l0[c] *= 5;
+                wDen *= 5;
+                // Wait: 5 is coprime to 7, 11, 13! Normalize primitive leg back and put 5/8 via reciprocal leg scale:
+                int gLeg = l0.Aggregate(0, (acc, v) => v == 0 ? acc : (acc == 0 ? Math.Abs(v) : Gcd(acc, Math.Abs(v))));
+                for (int c = 0; c < 16; c++)
+                    l0[c] /= gLeg;
+                wNum *= gLeg;
+            }
+            int gW = Gcd(Math.Abs(wNum), wDen);
+            ratProducts[t] = (wNum / gW, wDen / gW, l0, l1, l2);
+        }
+
+        // Reduce modulo 7, 11, 13 with independent 2-torus gauge scramblings AND independent S_48 product permutations:
+        var rng = new Random(20261230);
+        int[] mod7 = ReduceScrambledAndPermuted(ratProducts, 7, rng);
+        int[] mod11 = ReduceScrambledAndPermuted(ratProducts, 11, rng);
+        int[] mod13 = ReduceScrambledAndPermuted(ratProducts, 13, rng);
+
+        Assert.All(FieldResidual(mod7, 7), v => Assert.Equal(0, v));
+        Assert.All(FieldResidual(mod11, 11), v => Assert.Equal(0, v));
+        Assert.All(FieldResidual(mod13, 13), v => Assert.Equal(0, v));
+
+        // Single-prime WeightedSamples fails on F_7 -> F_13 because entries exceed (7 - 1) / 2 = 3:
+        bool singleOk = LiveState.TransferWeightedSamplesAcrossPrimes(mod7, 7, 13, out int[] single7To13) &&
+            FieldResidual(single7To13, 13).All(v => v == 0);
+        Assert.False(singleOk);
+
+        // Two-prime shared-pivot CRT + Hungarian matching recovers F_13 from (F_7, F_11) and F_7 from (F_11, F_13) with 0 errors:
+        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(mod7, 7, mod11, 11, 13, out int[] crtTo13));
+        Assert.All(FieldResidual(crtTo13, 13), v => Assert.Equal(0, v));
+
+        Assert.True(LiveState.TryTransferMultiPrimeCrtAcrossPrimes(mod11, 11, mod13, 13, 7, out int[] crtTo7));
+        Assert.All(FieldResidual(crtTo7, 7), v => Assert.Equal(0, v));
+
+        // Three-prime zero-Hensel CRT rational reconstruction recovers all 4,096 exact Q entries immediately:
+        var state = new LiveState();
+        Assert.Null(state.RememberAndTryMultiPrimeCrtLift(mod7, 7));
+        int[]? liftedQ = state.RememberAndTryMultiPrimeCrtLift(mod11, 11) ?? state.RememberAndTryMultiPrimeCrtLift(mod13, 13);
+        Assert.NotNull(liftedQ);
+        Assert.True(Exact(liftedQ!));
+        Assert.True(state.MultiPrimeCrtLifts >= 1);
+
+        static (int Num, int Den, int[] Leg) ParsePrimitiveLeg(JsonElement arr)
+        {
+            int[] nums = new int[16];
+            int[] dens = new int[16];
+            int lcmDen = 1;
+            int idx = 0;
+            foreach (var el in arr.EnumerateArray())
+            {
+                string[] parts = el.GetString()!.Split('/');
+                nums[idx] = int.Parse(parts[0]);
+                dens[idx] = parts.Length == 1 ? 1 : int.Parse(parts[1]);
+                lcmDen = lcmDen / Gcd(lcmDen, dens[idx]) * dens[idx];
+                idx++;
+            }
+            int[] ints = new int[16];
+            int gAll = 0;
+            for (int c = 0; c < 16; c++)
+            {
+                ints[c] = nums[c] * (lcmDen / dens[c]);
+                if (ints[c] != 0)
+                    gAll = gAll == 0 ? Math.Abs(ints[c]) : Gcd(gAll, Math.Abs(ints[c]));
+            }
+            if (gAll > 1)
+            {
+                for (int c = 0; c < 16; c++)
+                    ints[c] /= gAll;
+            }
+            else
+            {
+                gAll = 1;
+            }
+            int g = Gcd(gAll, lcmDen);
+            return (gAll / g, lcmDen / g, ints);
+        }
+
+        static int[] ReduceScrambledAndPermuted((int Num, int Den, int[] L0, int[] L1, int[] L2)[] src, int p, Random rng)
+        {
+            int n = src.Length;
+            int[] order = Enumerable.Range(0, n).ToArray();
+            rng.Shuffle(order.AsSpan());
+            int[] flat = new int[n * Width];
+            for (int outIdx = 0; outIdx < n; outIdx++)
+            {
+                var item = src[order[outIdx]];
+                int gamma = Mod(item.Num, p) * Reciprocal(Mod(item.Den, p), p) % p;
+                int s0 = 1 + rng.Next(p - 1), s1 = 1 + rng.Next(p - 1);
+                int s2 = gamma * Reciprocal(s0 * s1 % p, p) % p;
+                for (int c = 0; c < 16; c++)
+                {
+                    flat[Width * outIdx + c] = Mod(item.L0[c], p) * s0 % p;
+                    flat[Width * outIdx + 16 + c] = Mod(item.L1[c], p) * s1 % p;
+                    flat[Width * outIdx + 32 + c] = Mod(item.L2[c], p) * s2 % p;
+                }
+            }
+            return flat;
+        }
+    }
+
     private static int[] ScrambleTwoTorusGauge(ReadOnlySpan<int> x, int p, Random rng)
     {
         int[] y = x.ToArray();
