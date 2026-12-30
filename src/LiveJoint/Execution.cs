@@ -3,7 +3,7 @@ internal static partial class RankGpu
     sealed partial class LiveDefect
     {
         private (int[]? Hit, double Ms, int P) CommitAndExecuteJointBatch(PreparedJointBatch batch, int trials,
-            IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null)
+            IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null, Action? beforeLaunch = null)
         {
             long commitStart = Phases.Mark();
             CommitJobSelections(batch, feasibleLanesForDecay);
@@ -12,6 +12,7 @@ internal static partial class RankGpu
             if (liveMap.Length == 0)
             {
                 Phases.Add(Phases.Commit, commitStart);
+                beforeLaunch?.Invoke();
                 return (null, 0, batch.Jobs.Length == 0 ? 7 : batch.Jobs[0].P);
             }
 
@@ -30,7 +31,7 @@ internal static partial class RankGpu
                 JointPrepared[] preps = pass == 0 ? batch.Pass0Preps : PrepareRotatedPass(batch, slots, pass, trials);
                 Phases.Add(Phases.Rebuild, rebuildStart);
                 Phases.Named("joint.preparePass", rebuildStart);
-                var solved = JointBatchStep(preps);
+                var solved = JointBatchStep(preps, pass == 0 ? beforeLaunch : null);
                 JointSolves += slots.Length;
                 long passStart = Phases.Mark();
                 for (int i = 0; i < slots.Length; i++)

@@ -180,4 +180,271 @@ public sealed class LowerSchedulerAndCokernelTests
             Environment.SetEnvironmentVariable("MATRIX_NORMAL_PRIORITY", prior);
         }
     }
+
+    /// <summary>
+    /// When preparation-limited engine 9 (Joint) must defer 75% of its turns, target-proportional
+    /// positive credit redistribution preserves exact zero-sum conservation while preventing low-share
+    /// numerical engines 2..5 from absorbing a shared negative credit floor and ballooning above 4%.
+    /// </summary>
+    [Fact]
+    public void ZeroSumCreditCapPreventsDeferredJointFromInflatingLowShareEngines()
+    {
+        var alloc = new LiveAllocation();
+        alloc.Exclude47();
+
+        for (int step = 0; step < 2500; step++)
+        {
+            int pick = alloc.Next(promoted: false);
+            if (pick == 9 && step % 4 != 0)
+                pick = alloc.ReadyAlternative(9);
+            alloc.Charge(pick, ms: 6.0, wall: 6.0, reward: 0.0);
+        }
+
+        Assert.Equal(0.0, alloc.Credit.Sum(), 6);
+        double jointCap = Math.Max(350.0, 8000.0 * alloc.Targets[9] / 100.0);
+        Assert.True(alloc.Credit[9] <= jointCap + 1e-6, $"Expected Joint credit <= {jointCap:F1}, got {alloc.Credit[9]:F1}");
+
+        double totalWork = alloc.Work.Sum();
+        double numericalShare = (alloc.Work[2] + alloc.Work[3] + alloc.Work[4] + alloc.Work[5]) / totalWork;
+        Assert.True(numericalShare <= 0.04, $"Expected combined numerical share <= 4.0%, got {100 * numericalShare:F2}%");
+    }
+
+    /// <summary>
+    /// CleanAlt ranks distinct (>= 24 differing coordinates from CleanBest) four-law basins by
+    /// (errors, nlCover, -exactBlocks) on both live archive updates and RevalidateCleanAlt, and
+    /// background PrecomputedCleanInfo produces identical archive states.
+    /// </summary>
+    [Fact]
+    public void CleanAltRetainsLowestErrorDistinctBasinAndMatchesPrecomputedCleanInfo()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/clean_lower40_45.json")));
+        var laneJson = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 44 && l.GetProperty("P").GetInt32() == 7);
+        int[] baseClean = laneJson.GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        const int p = 7;
+        const int rank = 44;
+
+        static int[] PermuteFirstProducts(int[] src, int cycleLen)
+        {
+            int[] dst = src.ToArray();
+            for (int t = 0; t < cycleLen; t++)
+                src.AsSpan(Width * ((t + 1) % cycleLen), Width).CopyTo(dst.AsSpan(Width * t, Width));
+            return dst;
+        }
+
+        static int[] FindHigherErrorCleanNeighbor(int[] src, int minErrors)
+        {
+            int[] cur = src.ToArray();
+            Span<int> inv = stackalloc int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
+            for (int pass = 0; pass < 4; pass++)
+            {
+                int[] res = FieldResidual(cur, p);
+                int curErr = res.Count(v => v != 0);
+                if (curErr >= minErrors)
+                    return cur;
+                bool edited = false;
+                for (int pos = 0; pos < cur.Length && !edited; pos++)
+                {
+                    int orig = cur[pos];
+                    if (orig == 0)
+                        continue;
+                    for (int nv = 1; nv < p; nv++)
+                    {
+                        if (nv == orig)
+                            continue;
+                        int de = LiveState.SingleCoordErrorDelta(cur, p, res, pos, nv);
+                        if (de is < 1 or > 6)
+                            continue;
+                        cur[pos] = nv;
+                        var sub = LiveState.Evaluate216(cur, p);
+                        if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                            sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0 &&
+                            LiveState.FullFeasible(cur, p))
+                        {
+                            edited = true;
+                            break;
+                        }
+                        cur[pos] = orig;
+                    }
+                }
+                Assert.True(edited, "Expected a four-law preserving positive-delta perturbation");
+            }
+            return cur;
+        }
+
+        int[] res0 = FieldResidual(baseClean, p);
+        int err0 = res0.Count(v => v != 0);
+        var sub0 = LiveState.Evaluate216(baseClean, p, null, res0);
+
+        int[] lowAlt = FindHigherErrorCleanNeighbor(PermuteFirstProducts(baseClean, 6), err0 + 1);
+        int[] resLow = FieldResidual(lowAlt, p);
+        int errLow = resLow.Count(v => v != 0);
+        var subLow = LiveState.Evaluate216(lowAlt, p, null, resLow);
+
+        int[] highAlt = FindHigherErrorCleanNeighbor(PermuteFirstProducts(baseClean, 10), errLow + 3);
+        int[] resHigh = FieldResidual(highAlt, p);
+        int errHigh = resHigh.Count(v => v != 0);
+        var subHigh = LiveState.Evaluate216(highAlt, p, null, resHigh) with { ExactBlocks = subLow.ExactBlocks + 25 };
+
+        Assert.True(err0 < errLow && errLow < errHigh);
+
+        var laneDirect = new LiveState.PrimeLane { Rank = rank, P = p };
+        var lanePre = new LiveState.PrimeLane { Rank = rank, P = p };
+
+        foreach (var (cand, res, err, sub) in new[] { (baseClean, res0, err0, sub0), (highAlt, resHigh, errHigh, subHigh), (lowAlt, resLow, errLow, subLow) })
+        {
+            LiveState.UpdateProtectedCleanArchive(laneDirect, cand, err, res, in sub, isRefresh: false, out _, allowCrossPrimeTransfer: false);
+            var pre = LiveState.BuildPrecomputedCleanInfo(lanePre, cand, p, err, res, in sub);
+            LiveState.UpdateProtectedCleanArchive(lanePre, cand, err, res, in sub, isRefresh: false, out _, allowCrossPrimeTransfer: false, pre);
+        }
+
+        Assert.Equal(errLow, laneDirect.CleanAltErrors);
+        Assert.True(laneDirect.CleanAlt.AsSpan().SequenceEqual(lowAlt));
+        Assert.Equal(laneDirect.CleanBestErrors, lanePre.CleanBestErrors);
+        Assert.Equal(laneDirect.CleanAltErrors, lanePre.CleanAltErrors);
+        Assert.True(laneDirect.CleanAlt.AsSpan().SequenceEqual(lanePre.CleanAlt));
+
+        // Even if CleanAlt starts on highAlt and RevalidateCleanAlt compares against lowAlt in FeasibleBest,
+        // RevalidateCleanAlt must prefer lowAlt's strictly smaller residual error count.
+        laneDirect.CleanAlt = highAlt;
+        laneDirect.CleanAltErrors = errHigh;
+        laneDirect.FeasibleBest = lowAlt;
+        LiveState.RevalidateCleanAlt(laneDirect);
+        Assert.Equal(errLow, laneDirect.CleanAltErrors);
+        Assert.True(laneDirect.CleanAlt.AsSpan().SequenceEqual(lowAlt));
+    }
+
+    /// <summary>
+    /// Stage 3 coupled two-product residual-cell clean descent recovers an exact planted two-product
+    /// trap on the four-law rank-48 mod-7 reference where neither product has a standalone de &lt; 0 edit.
+    /// </summary>
+    [Fact]
+    public void CoupledTwoProductCleanDescentRecoversPlantedTwoProductTrap()
+    {
+        const int p = 7;
+        static int ParseMod(string s, int mod)
+        {
+            int slash = s.IndexOf('/');
+            if (slash < 0)
+                return Mod(int.Parse(s), mod);
+            int num = Mod(int.Parse(s.AsSpan(0, slash)), mod);
+            int den = Mod(int.Parse(s.AsSpan(slash + 1)), mod);
+            return num * Reciprocal(den, mod) % mod;
+        }
+
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/rank48.json")));
+        var terms = doc.RootElement.GetProperty("Terms");
+        int n = terms.GetArrayLength();
+        int[] exact48 = new int[n * Width];
+        int tIdx = 0;
+        foreach (var term in terms.EnumerateArray())
+        {
+            var u = term.GetProperty("U");
+            var v = term.GetProperty("V");
+            var w = term.GetProperty("W");
+            for (int c = 0; c < 16; c++)
+            {
+                exact48[Width * tIdx + c] = ParseMod(u[c].GetString()!, p);
+                exact48[Width * tIdx + 16 + c] = ParseMod(v[c].GetString()!, p);
+                exact48[Width * tIdx + 32 + c] = ParseMod(w[c].GetString()!, p);
+            }
+            tIdx++;
+        }
+        Assert.Equal(0, CountFieldErrors(exact48, p));
+
+        // Find two distinct products t1 != t2 and single coordinates pos1, pos2 whose perturbation supports
+        // cancel on >= 1 shared cell so the combined perturbation is four-law clean, has > 0 errors, and has
+        // zero standalone single-coordinate moves with de < 0 across the entire 2,304-coordinate state.
+        int[]? trapped = null;
+        int trappedErr = 0;
+        Span<int> inv = stackalloc int[p];
+        Span<int> deltas = stackalloc int[p];
+        for (int k = 1; k < p; k++)
+            inv[k] = Reciprocal(k, p);
+
+        for (int t1 = 0; t1 < n && trapped is null; t1++)
+        {
+            for (int a1 = 0; a1 < 3 && trapped is null; a1++)
+            {
+                for (int c1 = 0; c1 < 16 && trapped is null; c1++)
+                {
+                    int pos1 = Width * t1 + 16 * a1 + c1;
+                    if (exact48[pos1] == 0)
+                        continue;
+                    int nv1 = (exact48[pos1] + 1) % p;
+                    if (nv1 == 0)
+                        nv1 = 1;
+                    int[] cand = exact48.ToArray();
+                    cand[pos1] = nv1;
+                    int[] r1 = FieldResidual(cand, p);
+                    int k1 = r1.Count(val => val != 0);
+                    if (k1 is < 2 or > 12)
+                        continue;
+
+                    int firstCell = Array.FindIndex(r1, static val => val != 0);
+                    int i0 = firstCell >> 8, i1 = (firstCell >> 4) & 15, i2 = firstCell & 15;
+                    for (int t2 = t1 + 1; t2 < n && trapped is null; t2++)
+                    {
+                        for (int a2 = 0; a2 < 3 && trapped is null; a2++)
+                        {
+                            int b2 = (a2 + 1) % 3, d2 = (a2 + 2) % 3;
+                            int ca2 = a2 == 0 ? i0 : a2 == 1 ? i1 : i2;
+                            int cb2 = b2 == 0 ? i0 : b2 == 1 ? i1 : i2;
+                            int cd2 = d2 == 0 ? i0 : d2 == 1 ? i1 : i2;
+                            int bv2 = cand[Width * t2 + 16 * b2 + cb2];
+                            int dv2 = cand[Width * t2 + 16 * d2 + cd2];
+                            if (bv2 == 0 || dv2 == 0)
+                                continue;
+                            int pos2 = Width * t2 + 16 * a2 + ca2;
+                            int nv2 = (cand[pos2] + Mod(r1[firstCell], p) * inv[bv2 * dv2 % p]) % p;
+                            if (nv2 == cand[pos2])
+                                continue;
+                            int orig2 = cand[pos2];
+                            cand[pos2] = nv2;
+                            int[] r12 = FieldResidual(cand, p);
+                            int err12 = r12.Count(val => val != 0);
+                            if (err12 is >= 1 and <= 12)
+                            {
+                                bool anySingleDrop = false;
+                                for (int j = 0; j < cand.Length && !anySingleDrop; j++)
+                                {
+                                    LiveState.ScoreCoordinateValues(cand, p, r12, j, inv, deltas);
+                                    for (int val = 0; val < p; val++)
+                                        if (val != cand[j] && deltas[val] < 0)
+                                        {
+                                            anySingleDrop = true;
+                                            break;
+                                        }
+                                }
+                                if (!anySingleDrop && LiveState.FullFeasible(cand, p))
+                                {
+                                    var sub = LiveState.Evaluate216(cand, p, null, r12);
+                                    if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                                        sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0)
+                                    {
+                                        trapped = cand;
+                                        trappedErr = err12;
+                                    }
+                                }
+                            }
+                            if (trapped is null)
+                                cand[pos2] = orig2;
+                        }
+                    }
+                }
+            }
+        }
+
+        Assert.NotNull(trapped);
+        bool improved = LiveState.PolishCleanRecordCpu(
+            trapped!, p, evalBasis: null, seed: 17,
+            out int[] polished, out int polishedErr,
+            maxDescentSteps: 16, maxPlateauSteps: 0);
+
+        Assert.True(improved, $"Expected coupled two-product clean descent to escape {trappedErr}-error trap");
+        Assert.True(polishedErr < trappedErr);
+        Assert.Equal(CountFieldErrors(polished, p), polishedErr);
+    }
 }

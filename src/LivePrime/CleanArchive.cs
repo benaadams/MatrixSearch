@@ -12,11 +12,46 @@ internal static partial class RankGpu
             return diff;
         }
 
+        internal readonly record struct PrecomputedCleanInfo(
+            int InvisibleErrors,
+            int NonlinearCover,
+            int TargetHoles,
+            int? ShearFailures = null,
+            int FirstFailingShear = -1);
+
+        internal static bool MayNeedCleanShearPanel(PrimeLane lane, int errors, int targetHoles, int exactBlocks)
+        {
+            int w = lane.Rank * Width;
+            if (lane.CleanBest.Length != w || errors <= lane.CleanBestErrors)
+                return true;
+            if (targetHoles < lane.CleanBestTargetHoles || exactBlocks > lane.CleanBestExactBlocks)
+                return true;
+            return lane.CleanBestShearFailures > 0 &&
+                (lane.CleanStructBest.Length != w ||
+                 targetHoles < lane.CleanStructTargetHoles ||
+                 (targetHoles == lane.CleanStructTargetHoles && exactBlocks >= lane.CleanStructExactBlocks));
+        }
+
+        internal static PrecomputedCleanInfo BuildPrecomputedCleanInfo(PrimeLane lane, int[] y, int p, int errors,
+            ReadOnlySpan<int> res, in SubproblemSummary sub216)
+        {
+            var cover = ComputeNonlinearSupportCover(y, p, res);
+            int nlCover = cover.TwoLegCoverSize + cover.ColdErrors;
+            int targetHoles = CountTargetHoles(res);
+            if (MayNeedCleanShearPanel(lane, errors, targetHoles, sub216.ExactBlocks))
+            {
+                int shearFail = EvaluateShearPanel8(y, p, out int firstFail);
+                return new(cover.InvisibleErrors, nlCover, targetHoles, shearFail, firstFail);
+            }
+            return new(cover.InvisibleErrors, nlCover, targetHoles);
+        }
+
         // Protected structural archive for four-law complete (0/0/0/0) candidates up to CleanErrorCeiling(rank),
         // keeping the least-error clean record plus a structurally distinct alternative with a bounded exploration budget
         // that renews only on falling errors, improved nonlinear support cover, reduced normal weight, or additional exact blocks.
         internal static double UpdateProtectedCleanArchive(PrimeLane lane, int[] y, int errors, ReadOnlySpan<int> res,
-            in SubproblemSummary sub216, bool isRefresh, out bool cleanRecord, bool allowCrossPrimeTransfer = true)
+            in SubproblemSummary sub216, bool isRefresh, out bool cleanRecord, bool allowCrossPrimeTransfer = true,
+            PrecomputedCleanInfo? precomputedClean = null)
         {
             cleanRecord = false;
             int w = lane.Rank * Width;
@@ -30,18 +65,34 @@ internal static partial class RankGpu
             if (!isRefresh && errors > blockCeil)
                 lane.CleanAboveCeilingOffers++;
 
-            var cover = ComputeNonlinearSupportCover(y, lane.P, res);
-            int nlCover = cover.TwoLegCoverSize + cover.ColdErrors;
-            int targetHoles = CountTargetHoles(res);
+            int invErrors, nlCover, targetHoles;
+            if (precomputedClean is { } pre)
+            {
+                invErrors = pre.InvisibleErrors;
+                nlCover = pre.NonlinearCover;
+                targetHoles = pre.TargetHoles;
+            }
+            else
+            {
+                var cover = ComputeNonlinearSupportCover(y, lane.P, res);
+                invErrors = cover.InvisibleErrors;
+                nlCover = cover.TwoLegCoverSize + cover.ColdErrors;
+                targetHoles = CountTargetHoles(res);
+            }
             int exactBlocks = sub216.ExactBlocks;
-            int shearFail = EvaluateShearPanel8(y, lane.P, out int firstFailIdx);
+            int firstFailIdx = precomputedClean?.FirstFailingShear ?? -1;
+            int shearFail = precomputedClean?.ShearFailures is { } sPre
+                ? sPre
+                : MayNeedCleanShearPanel(lane, errors, targetHoles, exactBlocks)
+                    ? EvaluateShearPanel8(y, lane.P, out firstFailIdx)
+                    : 8;
             bool hadAboveCeil = lane.CleanBest.Length == w && lane.CleanBestErrors > blockCeil;
             double reward = 0;
 
             bool primaryTied = lane.CleanBest.Length == w &&
                 errors == lane.CleanBestErrors &&
                 nlCover == lane.CleanBestNonlinearCover &&
-                cover.InvisibleErrors == lane.CleanBestInvisibleErrors &&
+                invErrors == lane.CleanBestInvisibleErrors &&
                 shearFail == lane.CleanBestShearFailures &&
                 exactBlocks == lane.CleanBestExactBlocks &&
                 targetHoles == lane.CleanBestTargetHoles;
@@ -49,8 +100,8 @@ internal static partial class RankGpu
             bool betterMain = lane.CleanBest.Length != w ||
                 errors < lane.CleanBestErrors ||
                 (errors == lane.CleanBestErrors && (nlCover < lane.CleanBestNonlinearCover ||
-                    (nlCover == lane.CleanBestNonlinearCover && (cover.InvisibleErrors < lane.CleanBestInvisibleErrors ||
-                        (cover.InvisibleErrors == lane.CleanBestInvisibleErrors && (shearFail < lane.CleanBestShearFailures ||
+                    (nlCover == lane.CleanBestNonlinearCover && (invErrors < lane.CleanBestInvisibleErrors ||
+                        (invErrors == lane.CleanBestInvisibleErrors && (shearFail < lane.CleanBestShearFailures ||
                             (shearFail == lane.CleanBestShearFailures && (exactBlocks > lane.CleanBestExactBlocks ||
                                 (exactBlocks == lane.CleanBestExactBlocks && targetHoles < lane.CleanBestTargetHoles))))))))) ||
                 (primaryTied && !lane.CleanBest.AsSpan().SequenceEqual(y) &&
@@ -78,7 +129,7 @@ internal static partial class RankGpu
                 lane.CleanBestErrors = errors;
                 lane.CleanBestTargetHoles = targetHoles;
                 lane.CleanBestExactBlocks = exactBlocks;
-                lane.CleanBestInvisibleErrors = cover.InvisibleErrors;
+                lane.CleanBestInvisibleErrors = invErrors;
                 lane.CleanBestNonlinearCover = nlCover;
                 lane.CleanBestNormalWeight = wit.NormalWeight;
                 lane.CleanBestShearFailures = shearFail;
@@ -127,9 +178,9 @@ internal static partial class RankGpu
             if (FactorHammingDistance(lane.CleanBest, y) >= 24)
             {
                 bool betterAlt = lane.CleanAlt.Length != w ||
-                    nlCover < lane.CleanAltNonlinearCover ||
-                    (nlCover == lane.CleanAltNonlinearCover && (exactBlocks > lane.CleanAltExactBlocks ||
-                        (exactBlocks == lane.CleanAltExactBlocks && errors < lane.CleanAltErrors)));
+                    errors < lane.CleanAltErrors ||
+                    (errors == lane.CleanAltErrors && (nlCover < lane.CleanAltNonlinearCover ||
+                        (nlCover == lane.CleanAltNonlinearCover && exactBlocks > lane.CleanAltExactBlocks)));
                 if (betterAlt)
                 {
                     bool renewAlt = lane.CleanAlt.Length != w ||
@@ -191,9 +242,9 @@ internal static partial class RankGpu
                 var cov = ComputeNonlinearSupportCover(cand, p, cRes);
                 int nlCov = cov.TwoLegCoverSize + cov.ColdErrors;
                 bool better = bestAlt == null ||
-                    nlCov < bestCov ||
-                    (nlCov == bestCov && (cSub.ExactBlocks > bestEx ||
-                        (cSub.ExactBlocks == bestEx && cErr < bestErr)));
+                    cErr < bestErr ||
+                    (cErr == bestErr && (nlCov < bestCov ||
+                        (nlCov == bestCov && cSub.ExactBlocks > bestEx)));
                 if (better)
                 {
                     bestAlt = cand;

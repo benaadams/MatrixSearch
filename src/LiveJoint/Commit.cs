@@ -149,8 +149,12 @@ internal static partial class RankGpu
                     Math.Max(LiveState.CrossErrorCeiling(st.ParentRank), Math.Max(LiveState.RepairErrorCeiling(st.ParentRank), 48))));
             if (st.PrimeLane.FeasibleBest.Length == st.ParentRank * Width && laneErr > prevFeasErr && laneErr > maxCeil)
                 return;
+            long evalStart = Phases.Mark();
+            var candSub = LiveState.Evaluate216(laneCand, st.P, st.PrimeLane.BasisInv);
+            Phases.Named("joint.evaluate216", evalStart);
             long acceptStart = Phases.Mark();
-            LiveState.AcceptJointFeasible(st.PrimeLane, laneCand, laneErr, out bool anyRecord, precheckedFeasible: true);
+            LiveState.AcceptJointFeasible(st.PrimeLane, laneCand, laneErr, out bool anyRecord, precheckedFeasible: true,
+                precomputedSub216: candSub);
             Phases.Named("joint.acceptFeasible", acceptStart);
             if (!anyRecord)
                 return;
@@ -160,9 +164,6 @@ internal static partial class RankGpu
             state.RetainedGain = true;
             if (laneErr < prevFeasErr)
                 state.ErrorGain = true;
-            long evalStart = Phases.Mark();
-            var candSub = LiveState.Evaluate216(laneCand, st.P, st.PrimeLane.BasisInv);
-            Phases.Named("joint.evaluate216", evalStart);
             if (candSub.DeficientBlocks == 0 && candSub.SpanDeficientBlocks == 0 &&
                 candSub.PairedDeficientBlocks == 0 && candSub.LocalRankSumDeficientBlocks == 0)
             {

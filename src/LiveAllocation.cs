@@ -154,6 +154,36 @@ internal static partial class RankGpu
             for (int i = 0; i < Baseline.Length; i++)
                 Credit[i] += cost * Targets[i] / 100;
             Credit[engine] -= cost;
+            // Cap positive backlog credit on any preparation-limited engine at one target-proportional
+            // allocation window (>= 350 ms so sub-window batch jitter is untouched) and redistribute
+            // excess proportionally across the remaining active targets so zero-sum conservation is
+            // preserved without dragging low-share engines down to a shared negative credit floor.
+            if (!graph)
+            {
+                int first = WalkDisabled ? 1 : 0;
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    for (int b = first; b < Baseline.Length; b++)
+                    {
+                        if (Targets[b] <= 0)
+                            continue;
+                        double cap = Math.Max(350.0, WindowDurationMs * Targets[b] / 100.0);
+                        if (Credit[b] <= cap)
+                            continue;
+                        double otherTarget = 0;
+                        for (int j = first; j < Baseline.Length; j++)
+                            if (j != b && Targets[j] > 0)
+                                otherTarget += Targets[j];
+                        if (otherTarget <= 0)
+                            continue;
+                        double excess = Credit[b] - cap;
+                        Credit[b] = cap;
+                        for (int j = first; j < Baseline.Length; j++)
+                            if (j != b && Targets[j] > 0)
+                                Credit[j] += excess * Targets[j] / otherTarget;
+                    }
+                }
+            }
             Work[engine] += ms;
             Host[engine] += wall;
             WindowMs[engine] += ms;
