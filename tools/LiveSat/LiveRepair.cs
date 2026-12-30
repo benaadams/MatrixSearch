@@ -361,18 +361,26 @@ internal static partial class LiveRepair
     internal sealed record Patch(Template Model, int[] Parent, int[] Terms, int Slice, int Score,
         bool[]? Editable, int Focus);
 
-    private static int ModP(int v, int p)
+    private static int ModP(long v, int p)
     {
-        int r = v % p;
+        int r = (int)(v % p);
         return r < 0 ? r + p : r;
     }
 
     private static int InvP(int v, int p)
     {
-        v = ModP(v, p);
-        for (int i = 1; i < p; i++)
-            if (v * i % p == 1)
-                return i;
+        if (p > 1)
+        {
+            int t = 0, newT = 1, r = p, newR = ModP(v, p);
+            while (newR != 0)
+            {
+                int q = r / newR;
+                (t, newT) = (newT, t - q * newT);
+                (r, newR) = (newR, r - q * newR);
+            }
+            if (r == 1)
+                return t < 0 ? t + p : t;
+        }
         throw new InvalidDataException("No modular inverse");
     }
 

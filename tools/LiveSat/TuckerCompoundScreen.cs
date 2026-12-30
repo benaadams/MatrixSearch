@@ -46,34 +46,35 @@ internal static partial class LiveRepair
         if (k <= 0 || k > CompoundMaxProducts || p < 2)
             return false;
 
-        int[] goal = (int[])residual.Clone();
+        long[] goalLong = new long[4096];
+        for (int u = 0; u < 4096; u++)
+            goalLong[u] = residual[u];
         for (int s = 0; s < k; s++)
         {
             int t = termOffsets[s];
             for (int i = 0; i < 16; i++)
             {
-                int xi = x[t + i];
+                long xi = x[t + i];
                 if (xi == 0)
                     continue;
                 for (int j = 0; j < 16; j++)
                 {
-                    int xj = x[t + 16 + j];
+                    long xj = x[t + 16 + j];
                     if (xj == 0)
                         continue;
-                    int ab = xi * xj;
+                    long ab = xi * xj % p;
                     int rowBase = 256 * i + 16 * j;
                     for (int l = 0; l < 16; l++)
-                        goal[rowBase + l] += ab * x[t + 32 + l];
+                        goalLong[rowBase + l] += ab * x[t + 32 + l];
                 }
             }
         }
 
+        int[] goal = new int[4096];
         bool anyNz = false;
         for (int u = 0; u < 4096; u++)
         {
-            int v = goal[u] % p;
-            if (v < 0)
-                v += p;
+            int v = ModP(goalLong[u], p);
             goal[u] = v;
             if (v != 0)
                 anyNz = true;
@@ -119,9 +120,13 @@ internal static partial class LiveRepair
         if (d0 == 0 || d1 == 0 || d2 == 0)
             return false;
 
-        int[] inv = new int[p];
-        for (int v = 1; v < p; v++)
-            inv[v] = InvP(v, p);
+        int[]? inv = null;
+        if (p <= 257)
+        {
+            inv = new int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = InvP(v, p);
+        }
 
         if (TryCompound2CoreCut(core, d0, d1, d2, p, k, inv))
             return true;
@@ -144,7 +149,7 @@ internal static partial class LiveRepair
         _ => core[(j * d1 + l) * d2 + i],
     };
 
-    private static bool TryCompound2CoreCut(int[] core, int d0, int d1, int d2, int p, int k, int[] inv)
+    private static bool TryCompound2CoreCut(int[] core, int d0, int d1, int d2, int p, int k, int[]? inv)
     {
         if (k < 2)
             return false;
@@ -163,7 +168,7 @@ internal static partial class LiveRepair
             if (cols <= limit)
                 continue;
 
-            uint[] mat = ArrayPool<uint>.Shared.Rent(symRows * cols);
+            ulong[] mat = ArrayPool<ulong>.Shared.Rent(symRows * cols);
             try
             {
                 var span = mat.AsSpan(0, symRows * cols);
@@ -182,28 +187,28 @@ internal static partial class LiveRepair
                                 int colC = 0;
                                 for (int l1 = 0; l1 < dc; l1++)
                                 {
-                                    int a11 = CoreEntry(core, d1, d2, a, i, j1, l1);
-                                    int a21 = CoreEntry(core, d1, d2, a, i, j2, l1);
+                                    long a11 = CoreEntry(core, d1, d2, a, i, j1, l1);
+                                    long a21 = CoreEntry(core, d1, d2, a, i, j2, l1);
                                     if (i == ip)
                                     {
                                         for (int l2 = l1 + 1; l2 < dc; l2++)
                                         {
-                                            int a12 = CoreEntry(core, d1, d2, a, i, j1, l2);
-                                            int a22 = CoreEntry(core, d1, d2, a, i, j2, l2);
-                                            span[colBase + colC++] = (uint)ModP(a11 * a22 - a12 * a21, p);
+                                            long a12 = CoreEntry(core, d1, d2, a, i, j1, l2);
+                                            long a22 = CoreEntry(core, d1, d2, a, i, j2, l2);
+                                            span[colBase + colC++] = (ulong)ModP(a11 * a22 - a12 * a21, p);
                                         }
                                     }
                                     else
                                     {
-                                        int b11 = CoreEntry(core, d1, d2, a, ip, j1, l1);
-                                        int b21 = CoreEntry(core, d1, d2, a, ip, j2, l1);
+                                        long b11 = CoreEntry(core, d1, d2, a, ip, j1, l1);
+                                        long b21 = CoreEntry(core, d1, d2, a, ip, j2, l1);
                                         for (int l2 = l1 + 1; l2 < dc; l2++)
                                         {
-                                            int a12 = CoreEntry(core, d1, d2, a, i, j1, l2);
-                                            int a22 = CoreEntry(core, d1, d2, a, i, j2, l2);
-                                            int b12 = CoreEntry(core, d1, d2, a, ip, j1, l2);
-                                            int b22 = CoreEntry(core, d1, d2, a, ip, j2, l2);
-                                            span[colBase + colC++] = (uint)ModP(a11 * b22 - a12 * b21 + b11 * a22 - b12 * a21, p);
+                                            long a12 = CoreEntry(core, d1, d2, a, i, j1, l2);
+                                            long a22 = CoreEntry(core, d1, d2, a, i, j2, l2);
+                                            long b12 = CoreEntry(core, d1, d2, a, ip, j1, l2);
+                                            long b22 = CoreEntry(core, d1, d2, a, ip, j2, l2);
+                                            span[colBase + colC++] = (ulong)ModP(a11 * b22 - a12 * b21 + b11 * a22 - b12 * a21, p);
                                         }
                                     }
                                 }
@@ -213,19 +218,19 @@ internal static partial class LiveRepair
                         row++;
                     }
                 }
-                if (ExceedsUintRank(span, symRows, cols, p, limit, inv))
+                if (ExceedsUlongRank(span, symRows, cols, p, limit, inv))
                     return true;
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(mat);
+                ArrayPool<ulong>.Shared.Return(mat);
             }
         }
         return false;
     }
 
     private static bool TryExteriorCoreCut(int[] core, int d0, int d1, int d2, int p, int k,
-        int m, int perTermRank, CoreExtBlock[] blocks, int nBlocks, int trials, int[] inv, Random rng)
+        int m, int perTermRank, CoreExtBlock[] blocks, int nBlocks, int trials, int[]? inv, Random rng)
     {
         int[] dims = [d0, d1, d2];
         int limit = perTermRank * k;
@@ -237,11 +242,11 @@ internal static partial class LiveRepair
             return false;
 
         int maxDim = nBlocks * 16;
-        uint[] buf = ArrayPool<uint>.Shared.Rent(maxDim * maxDim);
+        ulong[] buf = ArrayPool<ulong>.Shared.Rent(maxDim * maxDim);
         int[] perm = new int[16];
         int[] proj = new int[m * 16];
-        int[] slices = new int[m * 256];
-        uint[] signed = new uint[2 * m * 256];
+        long[] slices = new long[m * 256];
+        ulong[] signed = new ulong[2 * m * 256];
         try
         {
             for (int a = 0; a < 3; a++)
@@ -295,7 +300,7 @@ internal static partial class LiveRepair
                                 {
                                     int w = proj[s * da + ca];
                                     if (w != 0)
-                                        slices[s * slArea + bc] += w * val;
+                                        slices[s * slArea + bc] += (long)w * val;
                                 }
                             }
                         }
@@ -303,8 +308,8 @@ internal static partial class LiveRepair
                     for (int h = 0; h < slLen; h++)
                     {
                         int v = ModP(slices[h], p);
-                        signed[h] = (uint)v;
-                        signed[slLen + h] = (uint)(v == 0 ? 0 : p - v);
+                        signed[h] = (ulong)v;
+                        signed[slLen + h] = (ulong)(v == 0 ? 0 : p - v);
                     }
 
                     var mat = buf.AsSpan(0, rows * cols);
@@ -317,7 +322,7 @@ internal static partial class LiveRepair
                         for (int jb = 0; jb < db; jb++)
                             signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * cols + cBase, dc));
                     }
-                    if (ExceedsUintRank(mat, rows, cols, p, limit, inv))
+                    if (ExceedsUlongRank(mat, rows, cols, p, limit, inv))
                         return true;
                 }
             }
@@ -325,11 +330,11 @@ internal static partial class LiveRepair
         }
         finally
         {
-            ArrayPool<uint>.Shared.Return(buf);
+            ArrayPool<ulong>.Shared.Return(buf);
         }
     }
 
-    private static bool TryPeelRankOneCoreSlice(int[] core, int d0, int d1, int d2, int p, int k, int seed, int[] inv)
+    private static bool TryPeelRankOneCoreSlice(int[] core, int d0, int d1, int d2, int p, int k, int seed, int[]? inv)
     {
         int[] dims = [d0, d1, d2];
         Span<int> v0 = stackalloc int[16];
@@ -356,15 +361,15 @@ internal static partial class LiveRepair
                     }
                 if (pivJ < 0)
                     continue;
-                int invPiv = inv[pivVal];
+                int invPiv = inv != null ? inv[pivVal] : InvP(pivVal, p);
                 for (int j = 0; j < db; j++)
                     v0[j] = CoreEntry(core, d1, d2, a, i0, j, pivL);
                 for (int l = 0; l < dc; l++)
-                    w0[l] = CoreEntry(core, d1, d2, a, i0, pivJ, l) * invPiv % p;
+                    w0[l] = (int)((long)CoreEntry(core, d1, d2, a, i0, pivJ, l) * invPiv % p);
                 bool rk1 = true;
                 for (int j = 0; j < db && rk1; j++)
                     for (int l = 0; l < dc; l++)
-                        if (v0[j] * w0[l] % p != CoreEntry(core, d1, d2, a, i0, j, l))
+                        if ((int)((long)v0[j] * w0[l] % p) != CoreEntry(core, d1, d2, a, i0, j, l))
                         {
                             rk1 = false;
                             break;
@@ -379,16 +384,16 @@ internal static partial class LiveRepair
     }
 
     private static bool QuotientCoreAndTest(int[] core, int d0, int d1, int d2, int p, int kNext,
-        int qMode, ReadOnlySpan<int> vec, int pivCoord, int seed, int[] inv)
+        int qMode, ReadOnlySpan<int> vec, int pivCoord, int seed, int[]? inv)
     {
         int[] dims = [d0, d1, d2];
         int dq = dims[qMode];
         if (dq <= 1)
             return false;
-        int invPiv = inv[vec[pivCoord]];
+        int invPiv = inv != null ? inv[vec[pivCoord]] : InvP(vec[pivCoord], p);
         Span<int> lambda = stackalloc int[16];
         for (int c = 0; c < dq; c++)
-            lambda[c] = vec[c] * invPiv % p;
+            lambda[c] = (int)((long)vec[c] * invPiv % p);
 
         int[] qDims = [d0, d1, d2];
         qDims[qMode] = dq - 1;
@@ -414,7 +419,7 @@ internal static partial class LiveRepair
                         _ => core[(i0 * d1 + i1) * d2 + pivCoord],
                     };
                     int coord = qMode == 0 ? i0 : (qMode == 1 ? i1 : i2);
-                    quot[(o0 * n1 + o1) * n2 + o2] = ModP(baseVal - lambda[coord] * pivVal, p);
+                    quot[(o0 * n1 + o1) * n2 + o2] = ModP((long)baseVal - (long)lambda[coord] * pivVal, p);
                     o2++;
                 }
                 o1++;
@@ -464,14 +469,14 @@ internal static partial class LiveRepair
             if (piv != rk)
                 for (int j = col; j < cols; j++)
                     (mat[rk * cols + j], mat[piv * cols + j]) = (mat[piv * cols + j], mat[rk * cols + j]);
-            int inv = InvP(mat[rk * cols + col], p);
+            long inv = InvP(mat[rk * cols + col], p);
             for (int j = col; j < cols; j++)
-                mat[rk * cols + j] = mat[rk * cols + j] * inv % p;
+                mat[rk * cols + j] = (int)(mat[rk * cols + j] * inv % p);
             for (int r = 0; r < rows; r++)
             {
                 if (r == rk || mat[r * cols + col] == 0)
                     continue;
-                int f = mat[r * cols + col];
+                long f = mat[r * cols + col];
                 for (int j = col; j < cols; j++)
                     mat[r * cols + j] = ModP(mat[r * cols + j] - f * mat[rk * cols + j], p);
             }
@@ -480,12 +485,12 @@ internal static partial class LiveRepair
         return rk;
     }
 
-    private static bool ExceedsUintRank(Span<uint> mat, int rows, int cols, int p, int limit, ReadOnlySpan<int> inv)
+    private static bool ExceedsUlongRank(Span<ulong> mat, int rows, int cols, int p, int limit, int[]? inv)
     {
         if (Math.Min(rows, cols) <= limit)
             return false;
         int rank = 0;
-        uint up = (uint)p;
+        ulong up = (ulong)p;
         for (int col = 0; col < cols; col++)
         {
             if (rank + (cols - col) <= limit)
@@ -502,7 +507,7 @@ internal static partial class LiveRepair
             int piv = -1;
             for (int r = rank; r < rows; r++)
             {
-                uint v = mat[r * cols + col] % up;
+                ulong v = mat[r * cols + col] % up;
                 mat[r * cols + col] = v;
                 if (v != 0 && piv < 0)
                     piv = r;
@@ -518,7 +523,8 @@ internal static partial class LiveRepair
                 for (int k = col; k < cols; k++)
                     (srcRow[k], pivRow[k]) = (pivRow[k], srcRow[k]);
             }
-            uint invPiv = (uint)inv[(int)pivRow[col]];
+            int pivRes = (int)pivRow[col];
+            ulong invPiv = inv != null ? (ulong)inv[pivRes] : (ulong)InvP(pivRes, p);
             for (int k = col + 1; k < cols; k++)
                 pivRow[k] = (pivRow[k] % up) * invPiv % up;
             pivRow[col] = 1;
@@ -527,10 +533,10 @@ internal static partial class LiveRepair
             for (int r = rank + 1; r < rows; r++)
             {
                 int rOff = r * cols;
-                uint rc = mat[rOff + col];
+                ulong rc = mat[rOff + col];
                 if (rc == 0)
                     continue;
-                uint scale = up - rc;
+                ulong scale = up - rc;
                 var rowTail = mat.Slice(rOff + col + 1, cols - col - 1);
                 for (int k = 0; k < rowTail.Length; k++)
                     rowTail[k] += scale * pivTail[k];

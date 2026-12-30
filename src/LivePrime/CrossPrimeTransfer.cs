@@ -421,6 +421,11 @@ internal static partial class RankGpu
                     {
                         CrossPrimeFourLawPreserved++;
                         CrossPrimeGains++;
+                        if (fromMultiPrimeCrt)
+                        {
+                            CrossPrimeCrtPreserved++;
+                            CrossPrimeCrtGains++;
+                        }
                         CrossPrimePolishRescued++;
                         QueueWorkerHit(repaired, q);
                         return;
@@ -455,6 +460,11 @@ internal static partial class RankGpu
                 {
                     CrossPrimeFourLawPreserved++;
                     CrossPrimeGains++;
+                    if (fromMultiPrimeCrt)
+                    {
+                        CrossPrimeCrtPreserved++;
+                        CrossPrimeCrtGains++;
+                    }
                     CrossPrimePolishRescued++;
                     QueueWorkerHit(polX, q);
                     return;
