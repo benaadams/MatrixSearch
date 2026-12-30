@@ -145,7 +145,7 @@ Left-multiplying $T_4 - P(\theta + \Delta) = R_0 - (P(\theta + \Delta) - P(\thet
 
 (2) Expanding $\Delta L_t^{(b_t)} = \sum_{j=0}^{15} (\Delta L_t^{(b_t)})_ j E_j$ inside $B_{W, t}(\Delta L_t^{(a_t)}, \Delta L_t^{(b_t)})$ yields $G_t(\Delta L_t^{(a_t)})\,\Delta L_t^{(b_t)}$. Finally, for any helper update $\Delta_{S_1}$ supported on one leg per product $h \in S_1$ with $S_1 \cap S_2 = \varnothing$, each product $h \in S_1$ has identical paired legs at $\theta'$ and at $\theta$ $(\theta'_ h = \theta_h)$, so $P(\theta' + \Delta_{S_1}) - P(\theta') = \sum_{h \in S_1} J_h(P(\theta'))\,\Delta_h = \sum_{h \in S_1} J_h(P(\theta))\,\Delta_h \in \mathrm{im}\, J(P(\theta)) \subseteq \ker W^{\mathsf{T}}$, proving $W^{\mathsf{T}}(T_4 - P(\theta' + \Delta_{S_1})) = W^{\mathsf{T}}(T_4 - P(\theta')) = 0$. $\square$
 
-**Corollary 1.1 (Homogeneous cokernel $K_0$-invariance and quiet second-leg lifting).** Let $K_0 = \ker(J(P)^{\mathsf{T}}) \cap R_0^{\perp}$ denote the homogeneous cokernel subspace orthogonal to $R_0$. For any guard matrix $U_0 = [u_1 \;\cdots\; u_s] \in \mathbb{F}^{4096 \times s}$ with columns in $K_0$ $(U_0^{\mathsf{T}} J(P) = 0$ and $U_0^{\mathsf{T}} R_0 = 0)$ and any simultaneous update $\Delta$ on $S_2 \sqcup S_1 \sqcup S_0$ satisfying the hypotheses of Theorem 1:
+**Corollary 1.1 (Homogeneous cokernel $K_0$ invariance and quiet second-leg lifting).** Let $K_0 = \ker(J(P)^{\mathsf{T}}) \cap R_0^{\perp}$ denote the homogeneous cokernel subspace orthogonal to $R_0$. For any guard matrix $U_0 = [u_1 \;\cdots\; u_s] \in \mathbb{F}^{4096 \times s}$ with columns in $K_0$ $(U_0^{\mathsf{T}} J(P) = 0$ and $U_0^{\mathsf{T}} R_0 = 0)$ and any simultaneous update $\Delta$ on $S_2 \sqcup S_1 \sqcup S_0$ satisfying the hypotheses of Theorem 1:
 
 $$
 U_0^{\mathsf{T}}\bigl(T_4 - P(\theta + \Delta)\bigr) = -\sum_{t \in S_2} B_{U_0, t}\bigl(\Delta L_t^{(a_t)},\, \Delta L_t^{(b_t)}\bigr),
@@ -167,7 +167,7 @@ $$
 
 This row vanishes on every column of the parent Jacobian and on $R_0$, and evaluates nontrivially on $R'$. A failure at $r_j=0$ detects new support. Other failures detect inconsistent ratios on the original support. When $r'$ is a nonzero multiple of $r$, all homogeneous tests pass and the parent linear system still cannot cancel $R'$. Even $r'=0$ only certifies compatibility with the full parent linear system. A restricted helper window can have a smaller image.
 
-[The implementation](../../src/RankHomogeneous.cs) pulls separating rows back through the sparse pivots in reverse order. The [nonlinear solver](../../src/BlockRecruit/NonlinearRepair.cs) uses up to six of these rows as feedback and checks the full condition again after CPU helpers. Run `dotnet run --project tools/ChecksDefect -- --lower` to exercise the pivot, proportionality, support and high-error controls.
+[The implementation](../../src/RankHomogeneous.cs) pulls separating rows back through the sparse pivots in reverse order. The [nonlinear solver](../../src/BlockRecruit/NonlinearRepair.cs) pulls back up to $24$ separating cokernel rows across adaptive feedback rounds and runs alternating transpose bilinear elimination ([`TryAlternatingCokernelRefine`](../../src/BlockRecruit/NonlinearDeltas.cs), alternating $\Delta B \leftrightarrow \Delta A$ solves across all $m$ inhomogeneous witnesses and active homogeneous guards) before checking the full condition again after CPU helpers. Run `dotnet run --project tools/ChecksDefect -- --lower` to exercise the pivot, proportionality, support and high-error controls.
 
 ---
 
@@ -218,6 +218,8 @@ Simultaneous four-criterion optimization ([`BlockNeed4Law` / `IsBlockClean4Law`]
 | Rank 45 `orbit/Split` | $\mathbb{F}_ {11}$ | $65$ | $0 / 0 / 0 / 0$ | $54 / 216$ | $4$ |
 | Rank 46 `orbit/Split` | $\mathbb{F}_ 7$ | $39$ | $0 / 0 / 0 / 0$ | $101 / 216$ | $2$ |
 | Rank 46 `orbit/Skew` | $\mathbb{F}_ {11}$ | $42$ | $0 / 0 / 0 / 0$ | $105 / 216$ | $1$ |
+
+Pre-ceiling four-law cross-prime transfer rescue ([`CrossPrimeTransfer.cs`](../../src/LivePrime/CrossPrimeTransfer.cs)) and multi-wave CPU polishing extend these controls to all $21$ `(Rank 40..46, Prime 7/11/13)` slots in [`fixtures/field/lower_frontier40_46.json`](../../fixtures/field/lower_frontier40_46.json) (including `R42 F7 = 121`, `R42 F13 = 91`, `R44 F11 = 81`, `R45 F13 = 78`, and `R46 F13 = 42` four-law errors alongside the `R46 F11 = 8` feasible-error leader).
 
 > [!IMPORTANT]
 > **Scope limitation.** Propositions 1 and 2 constrain **single simultaneous steps** from a fixed parent factorization $P(\theta)$ under the stated per-product leg-edit models (at most one leg per product in Proposition 2; at most two legs on $S_2$ and one leg on $S_1$ in Proposition 1(3)). Multi-step trajectories, unrestricted three-leg replacements, and distinct starting factorizations are not constrained by $\kappa_2(P)$, and the approximate finite-field clean seeds in `fixtures/field/clean_lower40_45.json` are structural search controls rather than exact rank upper bounds over $\mathbb{F}_ p$ or $\mathbb{Q}$.

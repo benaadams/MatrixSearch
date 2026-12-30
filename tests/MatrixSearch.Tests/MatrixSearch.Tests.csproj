@@ -13,6 +13,10 @@
     <None Include="../../fixtures/rank48.json" Link="fixtures/rank48.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/field/clean_lower40_45.json" Link="clean_lower40_45.json"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../fixtures/field/**" Link="fixtures/field/%(RecursiveDir)%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../fixtures/orbits/*" Link="fixtures/orbits/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/checks/nonlinear-controls.json" Link="nonlinear-controls.json"
           CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

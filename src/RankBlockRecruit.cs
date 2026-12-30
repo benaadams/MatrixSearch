@@ -344,8 +344,27 @@ internal static partial class RankGpu
                 foreach (int sj in schemeOrder)
                 {
                     var wanted = scheme[sj];
+                    // Match an existing active product first if one already shares a proportional restricted leg,
+                    // minimizing disruption to neighboring exact blocks before falling back to unmatched active/outside donors.
                     if (activeAssigned < activeList.Count && activeAssigned < 7 - deficit)
                     {
+                        int bestActIdx = activeAssigned;
+                        int bestDiff = int.MaxValue;
+                        for (int ai = activeAssigned; ai < activeList.Count; ai++)
+                        {
+                            int candT = activeList[ai];
+                            int diff = 0;
+                            for (int a = 0; a < 3; a++)
+                                foreach (int c in coords[a])
+                                    if (y[Width * candT + 16 * a + c] != wanted[16 * a + c])
+                                        diff++;
+                            if (diff < bestDiff)
+                            {
+                                bestDiff = diff;
+                                bestActIdx = ai;
+                            }
+                        }
+                        (activeList[activeAssigned], activeList[bestActIdx]) = (activeList[bestActIdx], activeList[activeAssigned]);
                         int t = activeList[activeAssigned++];
                         for (int a = 0; a < 3; a++)
                             foreach (int c in coords[a])
@@ -353,12 +372,18 @@ internal static partial class RankGpu
                         continue;
                     }
 
-                    // Try to match an outside 2-leg or 1-leg donor up to scalar on its active leg.
-                    int chosenDonor = -1, matchAxis = -1, scaleLambda = 1, scaleMu = 1;
+                    // Try to match an outside 2-leg or 1-leg donor up to scalar on its active leg, preferring sparsest off-block legs.
+                    int chosenDonor = -1, matchAxis = -1, scaleLambda = 1, scaleMu = 1, bestDonorOffNnz = int.MaxValue;
                     ulong donorPool = (sub.WorstTwoLegDonors | sub.WorstOneLegDonors) & ~usedDonors;
-                    for (ulong bits = donorPool; bits != 0 && chosenDonor < 0; bits &= bits - 1)
+                    for (ulong bits = donorPool; bits != 0; bits &= bits - 1)
                     {
                         int t = BitOperations.TrailingZeroCount(bits);
+                        int offNnz = 0;
+                        for (int j = 0; j < Width; j++)
+                            if (y[Width * t + j] != 0)
+                                offNnz++;
+                        if (offNnz >= bestDonorOffNnz)
+                            continue;
                         for (int a = 0; a < 3; a++)
                         {
                             var ca = coords[a];
@@ -384,12 +409,11 @@ internal static partial class RankGpu
                                     continue;
                                 chosenDonor = t;
                                 matchAxis = a;
-                                scaleLambda = rng.Next(1, p);
-                                scaleMu = scale * Reciprocal(scaleLambda, p) % p;
+                                scaleLambda = 1;
+                                scaleMu = scale;
+                                bestDonorOffNnz = offNnz;
                                 break;
                             }
-                            if (chosenDonor >= 0)
-                                break;
                         }
                     }
 
@@ -460,7 +484,25 @@ internal static partial class RankGpu
                 }
             }
 
-            RestoreRankSumsOutsideBlock(y, p, blockId, newBlockActive, rng);
+            var softProtect = new List<int>(18) { blockId };
+            {
+                var (pm0, pm1, pm2) = BlockMaskTriples216[blockId];
+                ushort um0 = SubmatrixMasks36[pm0], um1 = SubmatrixMasks36[pm1], um2 = SubmatrixMasks36[pm2];
+                for (int b = 0; b < 216; b++)
+                {
+                    if (b == blockId)
+                        continue;
+                    var (bm0, bm1, bm2) = BlockMaskTriples216[b];
+                    if ((SubmatrixMasks36[bm0] & um0) == 0 &&
+                        (SubmatrixMasks36[bm1] & um1) == 0 &&
+                        (SubmatrixMasks36[bm2] & um2) == 0 &&
+                        BlocksAreExact(baseX, p, [b], baseRes))
+                    {
+                        softProtect.Add(b);
+                    }
+                }
+            }
+            RestoreRankSumsOutsideBlock(y, p, blockId, newBlockActive, rng, [.. softProtect]);
             int[] spillRes = FieldResidual(y, p);
             int winWidth = Math.Min(24, n);
             int[] quotWin = SelectQuotientWindow(y, spillRes, p, winWidth, rng, out _);
@@ -476,10 +518,206 @@ internal static partial class RankGpu
             for (int t = 0; t < n && winSet.Count < winWidth; t++)
                 winSet.Add(t);
 
+            int[] selectedWin = [.. winSet];
+            // Private multi-step off-block spillover cancellation buffer for frozen-core subproblem traps
+            // (e.g. 42 frozen products + 1 deficient <2, 2, 2> block at <= 32 errors): locks the newly completed
+            // target block and coordinate-disjoint exact blocks while running 3 rotated-axis linear/sparse-L0
+            // cancellation sweeps before CUDA Joint and archive evaluation.
+            if (CountNonzero(baseRes) <= 32 && sub.DeficientBlocks <= 16 && ActiveProductsOnBlock(y, blockId) >= 7)
+                y = PolishRecruitedBlockOffBlockBuffer(y, baseRes, p, blockId, newBlockActive, selectedWin, rng);
+
             workX = y;
             recruitedBlockMask = newBlockActive;
-            windowIds = [.. winSet];
+            windowIds = selectedWin;
             return true;
+        }
+
+        private static int CountBlockResidualErrors(ReadOnlySpan<int> residual, int blockId)
+        {
+            if ((uint)blockId >= 216 || residual.Length < 4096)
+                return 0;
+            var bc = BlockCoords216[blockId];
+            int count = 0;
+            for (int i0 = 0; i0 < 4; i0++)
+            {
+                int u0 = bc[0][i0] << 8;
+                for (int i1 = 0; i1 < 4; i1++)
+                {
+                    int u01 = u0 | (bc[1][i1] << 4);
+                    for (int i2 = 0; i2 < 4; i2++)
+                        if (residual[u01 | bc[2][i2]] != 0)
+                            count++;
+                }
+            }
+            return count;
+        }
+
+        private static int[] PolishRecruitedBlockOffBlockBuffer(
+            int[] recruitedX, ReadOnlySpan<int> parentRes, int p, int targetBlock,
+            ulong teamMask, int[] windowIds, Random rng)
+        {
+            if (windowIds.Length == 0 || p is < 2 or > 15)
+                return recruitedX;
+
+            int[] startRes = FieldResidual(recruitedX, p);
+            int initTargetBlockErr = CountBlockResidualErrors(startRes, targetBlock);
+            var protectedList = new List<int>(20);
+            if (initTargetBlockErr == 0)
+                protectedList.Add(targetBlock);
+
+            var (tm0, tm1, tm2) = BlockMaskTriples216[targetBlock];
+            ushort mask0 = SubmatrixMasks36[tm0], mask1 = SubmatrixMasks36[tm1], mask2 = SubmatrixMasks36[tm2];
+            for (int b = 0; b < 216; b++)
+            {
+                if (b == targetBlock)
+                    continue;
+                var (bm0, bm1, bm2) = BlockMaskTriples216[b];
+                if ((SubmatrixMasks36[bm0] & mask0) != 0 ||
+                    (SubmatrixMasks36[bm1] & mask1) != 0 ||
+                    (SubmatrixMasks36[bm2] & mask2) != 0)
+                {
+                    continue;
+                }
+                if ((parentRes.IsEmpty || BlocksAreExact(recruitedX, p, [b], parentRes)) &&
+                    BlocksAreExact(recruitedX, p, [b], startRes))
+                {
+                    protectedList.Add(b);
+                }
+            }
+            int[] protectedBlocks = [.. protectedList];
+
+            // Lock the 12 in-block coordinates of targetBlock on team products (and any outside product already
+            // overlapping two legs of targetBlock on its third leg), while enforcing exactness on targetBlock
+            // and all coordinate-disjoint exact blocks across both linear closure and scalar descent.
+            int[]?[] teamLock = BuildLockedBlockMask48(targetBlock);
+            var tCoords = BlockCoords216[targetBlock];
+            var locks = new int[]?[windowIds.Length][];
+            int[] starts = new int[windowIds.Length];
+            for (int i = 0; i < windowIds.Length; i++)
+            {
+                int prod = windowIds[i];
+                starts[i] = prod * Width;
+                if (((teamMask >> prod) & 1UL) != 0)
+                {
+                    locks[i] = teamLock;
+                    continue;
+                }
+                int activeLegs = 0, zeroLeg = -1;
+                for (int a = 0; a < 3; a++)
+                {
+                    var ca = tCoords[a];
+                    int off = prod * Width + 16 * a;
+                    if (recruitedX[off + ca[0]] != 0 || recruitedX[off + ca[1]] != 0 ||
+                        recruitedX[off + ca[2]] != 0 || recruitedX[off + ca[3]] != 0)
+                    {
+                        activeLegs++;
+                    }
+                    else
+                    {
+                        zeroLeg = a;
+                    }
+                }
+                if (activeLegs >= 3)
+                {
+                    locks[i] = teamLock;
+                }
+                else if (activeLegs == 2 && zeroLeg >= 0)
+                {
+                    var singleLegLock = new int[]?[Width];
+                    foreach (int c in tCoords[zeroLeg])
+                        singleLegLock[16 * zeroLeg + c] = [];
+                    locks[i] = singleLegLock;
+                }
+            }
+
+            bool requireSpan = BlockHasFullLocalSpan(recruitedX, p, targetBlock);
+            bool AcceptWithResidual(int[] cand, ReadOnlySpan<int> candRes)
+            {
+                if (!BlocksAreExact(cand, p, protectedBlocks, candRes))
+                    return false;
+                if (initTargetBlockErr > 0 && CountBlockResidualErrors(candRes, targetBlock) > initTargetBlockErr)
+                    return false;
+                if (ActiveProductsOnBlock(cand, targetBlock) < 7)
+                    return false;
+                if (requireSpan && !BlockHasFullLocalSpan(cand, p, targetBlock))
+                    return false;
+                return FullFeasible(cand, p);
+            }
+
+            bool AcceptEscapeStep(int[] cand) => AcceptWithResidual(cand, FieldResidual(cand, p));
+
+            int[] cur = recruitedX.ToArray();
+            int[] axes = SelectBlockAwareJointAxes(cur, p, windowIds, locks, rng);
+            for (int pass = 0; pass < 4; pass++)
+            {
+                if (TrySolveExactWindowLinearClosure(cur, p, starts, axes, locks, AcceptEscapeStep,
+                    out int[] nextX, out int nextErr))
+                {
+                    cur = nextX;
+                    if (nextErr == 0)
+                        return cur;
+                }
+                for (int i = 0; i < axes.Length; i++)
+                    axes[i] = (axes[i] + 1) % 3;
+            }
+
+            Span<bool> teamInBlock48 = stackalloc bool[Width];
+            teamInBlock48.Clear();
+            for (int c = 0; c < Width; c++)
+                if (teamLock[c] is { Length: 0 })
+                    teamInBlock48[c] = true;
+
+            int[] res = FieldResidual(cur, p);
+            int curErr = res.Length - res.AsSpan().Count(0);
+            Span<int> inv = stackalloc int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
+            Span<int> deltas = stackalloc int[p];
+            var moves = new List<(int De, int ZeroPref, int Pos, int Val)>(256);
+
+            for (int step = 0; step < 192 && curErr > 0; step++)
+            {
+                moves.Clear();
+                for (int pos = 0; pos < cur.Length; pos++)
+                {
+                    int prod = pos / Width, c48 = pos % Width;
+                    if (((teamMask >> prod) & 1UL) != 0 && teamInBlock48[c48])
+                        continue;
+                    int curV = Mod(cur[pos], p);
+                    ScoreCoordinateValues(cur, p, res, pos, inv, deltas);
+                    for (int nv = 0; nv < p; nv++)
+                    {
+                        if (nv == curV)
+                            continue;
+                        if (deltas[nv] < 0)
+                            moves.Add((deltas[nv], nv == 0 ? 0 : 1, pos, nv));
+                    }
+                }
+                if (moves.Count == 0)
+                    break;
+                moves.Sort();
+
+                bool accepted = false;
+                int tryCap = Math.Min(moves.Count, 32);
+                for (int mi = 0; mi < tryCap; mi++)
+                {
+                    var (de, _, pos, nv) = moves[mi];
+                    int prev = cur[pos];
+                    ApplySingleCoordResidualDelta(cur, p, res, pos, prev, nv);
+                    cur[pos] = nv;
+                    if (HasProducts(cur) && AcceptWithResidual(cur, res))
+                    {
+                        curErr += de;
+                        accepted = true;
+                        break;
+                    }
+                    ApplySingleCoordResidualDelta(cur, p, res, pos, nv, prev);
+                    cur[pos] = prev;
+                }
+                if (!accepted)
+                    break;
+            }
+            return cur;
         }
     }
 }

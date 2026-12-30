@@ -627,6 +627,14 @@ internal static partial class LiveRepair
         if (d0 * d1 * d2 > 1800)
             return null;
 
+        int[] core = new int[d0 * d1 * d2];
+        for (int i = 0; i < d0; i++)
+            for (int j = 0; j < d1; j++)
+                for (int l = 0; l < d2; l++)
+                    core[(i * d1 + j) * d2 + l] = goal[(pivots[0][i] << 8) | (pivots[1][j] << 4) | pivots[2][l]];
+        if (IsCoreCompoundDead(core, d0, d1, d2, p, k, seed))
+            return null;
+
         int radius = p / 2;
         int Signed(int v) => v > radius ? v - p : v;
         var model = new CpModel();

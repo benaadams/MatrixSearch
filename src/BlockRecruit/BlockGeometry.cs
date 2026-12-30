@@ -357,16 +357,32 @@ internal static partial class RankGpu
 
         // Restore FullFeasible (>=64 matrix-rank sums, (16,16,16) spans) without zeroing the recruited 2x2x2 block(s)
         // or disturbing any protected exact <2, 2, 2> block coordinates.
-        private static void RestoreRankSumsOutsideBlock(int[] y, int p, int blockId, ulong protectedProducts, Random rng) =>
-            RestoreRankSumsOutsideBlocks(y, p, [blockId], [], protectedProducts, rng);
+        private static void RestoreRankSumsOutsideBlock(int[] y, int p, int blockId, ulong protectedProducts,
+            Random rng, ReadOnlySpan<int> softProtectedBlocks = default) =>
+            RestoreRankSumsOutsideBlocks(y, p, [blockId], [], protectedProducts, rng, softProtectedBlocks);
 
         private static void RestoreRankSumsOutsideBlocks(int[] y, int p, ReadOnlySpan<int> targetBlocks,
-            ReadOnlySpan<int> protectedExactBlocks, ulong protectedProducts, Random rng)
+            ReadOnlySpan<int> protectedExactBlocks, ulong protectedProducts, Random rng,
+            ReadOnlySpan<int> softProtectedBlocks = default)
         {
             int n = y.Length / Width;
             Span<bool> inTarget = stackalloc bool[16];
             Span<bool> inExact = stackalloc bool[16];
             Span<bool> hasCol = stackalloc bool[16];
+            int[] activeSoft = [];
+            if (!softProtectedBlocks.IsEmpty)
+            {
+                int[] curRes = FieldResidual(y, p);
+                var stillExact = new List<int>(softProtectedBlocks.Length);
+                for (int i = 0; i < softProtectedBlocks.Length; i++)
+                {
+                    int sb = softProtectedBlocks[i];
+                    if (BlocksAreExact(y, p, [sb], curRes))
+                        stillExact.Add(sb);
+                }
+                activeSoft = [.. stillExact];
+            }
+
             for (int a = 0; a < 3; a++)
             {
                 inTarget.Clear();
@@ -399,21 +415,27 @@ internal static partial class RankGpu
                     {
                         if (hasCol[col] || inExact[col])
                             continue;
-                        for (int t = n - 1; t >= 0; t--)
+                        bool liftedCol = false;
+                        for (int softPass = 0; softPass < (activeSoft.Length > 0 ? 2 : 1) && !liftedCol; softPass++)
                         {
-                            if (inTarget[col] && ((protectedProducts >> t) & 1UL) != 0)
-                                continue;
-                            int pos = Width * t + 16 * a + col;
-                            int oldV = y[pos];
-                            y[pos] = (oldV + 1) % p;
-                            if (y[pos] == 0)
-                                y[pos] = 1;
-                            if (LegRank(y, a, p) > legRk)
+                            for (int t = n - 1; t >= 0; t--)
                             {
-                                legRk++;
-                                break;
+                                if (inTarget[col] && (softPass == 0 || ((protectedProducts >> t) & 1UL) != 0))
+                                    continue;
+                                int pos = Width * t + 16 * a + col;
+                                int oldV = y[pos];
+                                y[pos] = (oldV + 1) % p;
+                                if (y[pos] == 0)
+                                    y[pos] = 1;
+                                if (LegRank(y, a, p) > legRk &&
+                                    (softPass > 0 || activeSoft.Length == 0 || BlocksAreExact(y, p, activeSoft)))
+                                {
+                                    legRk++;
+                                    liftedCol = true;
+                                    break;
+                                }
+                                y[pos] = oldV;
                             }
-                            y[pos] = oldV;
                         }
                     }
                 }
@@ -424,32 +446,36 @@ internal static partial class RankGpu
 
                 int[] order = Enumerable.Range(0, n).ToArray();
                 rng.Shuffle(order);
-                foreach (int t in order)
+                for (int softPass = 0; softPass < (activeSoft.Length > 0 ? 2 : 1) && sum < 64; softPass++)
                 {
-                    if (sum >= 64)
-                        break;
-                    int off = Width * t + 16 * a;
-                    int rkBefore = MatrixRank4x4(y.AsSpan(off, 16), p);
-                    if (rkBefore >= 2)
-                        continue;
-                    // Pick an off-exact (and off-target for protectedProducts) coordinate that increases 4x4 matrix rank.
-                    for (int c = 0; c < 16; c++)
+                    foreach (int t in order)
                     {
-                        if (inExact[c])
-                            continue;
-                        if (inTarget[c] && ((protectedProducts >> t) & 1UL) != 0)
-                            continue;
-                        if (y[off + c] != 0)
-                            continue;
-                        int val = rng.Next(1, p);
-                        y[off + c] = val;
-                        int rkAfter = MatrixRank4x4(y.AsSpan(off, 16), p);
-                        if (rkAfter > rkBefore)
-                        {
-                            sum += rkAfter - rkBefore;
+                        if (sum >= 64)
                             break;
+                        int off = Width * t + 16 * a;
+                        int rkBefore = MatrixRank4x4(y.AsSpan(off, 16), p);
+                        if (rkBefore >= 2)
+                            continue;
+                        // Prefer off-target coordinates that preserve all soft-protected exact blocks first.
+                        for (int c = 0; c < 16; c++)
+                        {
+                            if (inExact[c])
+                                continue;
+                            if (inTarget[c] && (softPass == 0 || ((protectedProducts >> t) & 1UL) != 0))
+                                continue;
+                            if (y[off + c] != 0)
+                                continue;
+                            int val = rng.Next(1, p);
+                            y[off + c] = val;
+                            int rkAfter = MatrixRank4x4(y.AsSpan(off, 16), p);
+                            if (rkAfter > rkBefore &&
+                                (softPass > 0 || activeSoft.Length == 0 || BlocksAreExact(y, p, activeSoft)))
+                            {
+                                sum += rkAfter - rkBefore;
+                                break;
+                            }
+                            y[off + c] = 0;
                         }
-                        y[off + c] = 0;
                     }
                 }
             }

@@ -12,7 +12,13 @@ internal static partial class RankGpu
                 if (!ReduceWitnesses(mSolve, trial, ref adaptiveTried, out adaptivePivot))
                     return false;
                 DrawSecondLeg(trial, lockedCol48, rng);
+                MaterializeCandidate(cand, cRes, out activeNlMask);
+                return true;
+            }
 
+            private void MaterializeCandidate(int[] cand, int[] cRes, out ulong activeNlMask)
+            {
+                activeNlMask = 0;
                 baseX.CopyTo(cand, 0);
                 res.CopyTo(cRes, 0);
                 for (int sl = 0; sl < k; sl++)
@@ -47,7 +53,133 @@ internal static partial class RankGpu
                         activeNlMask |= 1UL << t;
                     }
                 }
-                return true;
+            }
+
+            // Recomputes required second-leg cover flags and exact invisible-cell cancelling targets for the current
+            // orientation curOri and fixed first-leg deltaA.
+            private void RefreshRequiredSecondLegTargets()
+            {
+                Array.Clear(isReqCbCol, 0, colsB);
+                Array.Clear(exactTargetDb, 0, colsB);
+                for (int sl = 0; sl < k; sl++)
+                {
+                    var uList = assignedInvCells[sl];
+                    if (uList.Count == 0)
+                        continue;
+                    var (t, fAx, _) = chosen[sl];
+                    int ori = curOri[sl];
+                    int aAx = ori == 0 ? (fAx + 1) % 3 : (fAx + 2) % 3;
+                    int bAx = ori == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                    int shF = 8 - 4 * fAx, shA = 8 - 4 * aAx, shB = 8 - 4 * bAx;
+                    int offA = Width * t + 16 * aAx, offF = Width * t + 16 * fAx;
+
+                    for (int ui = 0; ui < uList.Count; ui++)
+                    {
+                        int cell = uList[ui];
+                        int ca = (cell >> shA) & 15, cb = (cell >> shB) & 15, cf = (cell >> shF) & 15;
+                        int col = 16 * sl + cb;
+                        isReqCbCol[col] = true;
+                        if (exactTargetDb[col] == 0)
+                        {
+                            int effA = Mod(baseX[offA + ca] + deltaA[16 * sl + ca], p);
+                            int fv = Mod(baseX[offF + cf], p);
+                            if (effA != 0 && fv != 0)
+                                exactTargetDb[col] = Mod(res[cell], p) * inv[effA * fv % p] % p;
+                        }
+                    }
+                    for (int cb = 0; cb < 16; cb++)
+                        if (isReqCbCol[16 * sl + cb] && exactTargetDb[16 * sl + cb] == 0)
+                            exactTargetDb[16 * sl + cb] = 1;
+                }
+            }
+
+            // Exact alternating bilinear cokernel solver over F_p:
+            // pulls back deduplicated violated full-cokernel HomogeneousQuotient rows into active guards, then
+            // alternates solving for deltaA with deltaB fixed (via precomputed transpose coupling ori ^ 1) and
+            // solving for deltaB with deltaA fixed across ALL m inhomogeneous witnesses + active homogeneous guards
+            // simultaneously, retaining the best eligible intermediate candidate across half-steps.
+            internal bool TryAlternatingCokernelRefine(
+                int trial, ReadOnlySpan<bool> lockedCol48, HomogeneousQuotient quotient,
+                (int Cell, int Weight)[][] witnesses, Random rng,
+                int[] stepCand, int[] stepRes, ref bool adaptiveTried,
+                Func<int[], int[], ulong, bool, (bool Accepted, bool StopEarly)> evaluateHalfStep)
+            {
+                if (m <= 0 || k <= 0)
+                    return false;
+
+                Span<int> initOri = stackalloc int[k];
+                Span<int> initDa = stackalloc int[colsB];
+                Span<int> initDb = stackalloc int[colsB];
+                curOri.AsSpan().CopyTo(initOri);
+                deltaA.AsSpan().CopyTo(initDa);
+                deltaB.AsSpan().CopyTo(initDb);
+
+                Span<int> bestOri = stackalloc int[k];
+                Span<int> bestDa = stackalloc int[colsB];
+                Span<int> bestDb = stackalloc int[colsB];
+
+                List<(int Cell, int Weight)[]> cuts = [];
+                bool anyAccepted = false;
+
+                for (int half = 0; half < 4; half++)
+                {
+                    cuts.Clear();
+                    var curCheck = quotient.Check(stepRes, cuts);
+                    if (curCheck.LinearCompatible && half > 0)
+                        break;
+                    if (AddedGuards < MaxAdaptiveGuards)
+                    {
+                        foreach (var cut in cuts)
+                            AddGuard(cut, lockedCol48);
+                    }
+
+                    // Flip orientation on every slot and swap deltaA <-> deltaB so the previously solved
+                    // second leg becomes the fixed linear operator for solving the opposite leg!
+                    for (int sl = 0; sl < k; sl++)
+                    {
+                        curOri[sl] ^= 1;
+                        int baseSl = 16 * sl;
+                        for (int c = 0; c < 16; c++)
+                            (deltaA[baseSl + c], deltaB[baseSl + c]) = (deltaB[baseSl + c], deltaA[baseSl + c]);
+                    }
+                    RefreshRequiredSecondLegTargets();
+
+                    if (!ReduceWitnesses(m, trial + 17 * (half + 1), ref adaptiveTried, out bool halfAdaptive,
+                        requireConsistentWitnesses: true))
+                    {
+                        break;
+                    }
+                    DrawSecondLeg(trial + 17 * (half + 1), lockedCol48, rng);
+                    MaterializeCandidate(stepCand, stepRes, out ulong stepMask);
+                    if (stepMask == 0 || CountAnnihilatedWitnesses(witnesses, stepRes, p) < m)
+                        break;
+
+                    var (accepted, stopEarly) = evaluateHalfStep(stepCand, stepRes, stepMask, halfAdaptive);
+                    if (accepted)
+                    {
+                        anyAccepted = true;
+                        curOri.AsSpan().CopyTo(bestOri);
+                        deltaA.AsSpan().CopyTo(bestDa);
+                        deltaB.AsSpan().CopyTo(bestDb);
+                    }
+                    if (stopEarly)
+                        break;
+                }
+
+                if (anyAccepted)
+                {
+                    bestOri.CopyTo(curOri);
+                    bestDa.CopyTo(deltaA);
+                    bestDb.CopyTo(deltaB);
+                }
+                else
+                {
+                    initOri.CopyTo(curOri);
+                    initDa.CopyTo(deltaA);
+                    initDb.CopyTo(deltaB);
+                }
+                RefreshRequiredSecondLegTargets();
+                return anyAccepted;
             }
 
             // Update one coordinate at a time so the second edit sees the first

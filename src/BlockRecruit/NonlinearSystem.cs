@@ -16,7 +16,7 @@ internal static partial class RankGpu
             private readonly List<int>[] assignedInvCells;
             private readonly int[] legNnzAll, coupling;
 
-            internal const int MaxFeedbackRounds = 2;
+            internal const int MaxFeedbackRounds = 4;
 
             private readonly int[][] activeCaPerSlotOri, preferredCaPerSlotOri;
             private readonly ushort[] reqCaMaskOri, resHitCbOri;
@@ -24,10 +24,14 @@ internal static partial class RankGpu
             private readonly int[] matG, pivColG, homRowWork, colOrder, colKeys;
             private readonly bool[] isPivCol, isReqCbCol;
             private readonly int[] exactTargetDb, curOri, deltaA, deltaB;
+            private readonly (int Cell, int Weight)[][] allGuards;
+            private readonly HashSet<(ulong H1, ulong H2)> seenGuardKeys = [];
+            private readonly HashSet<(ulong H1, ulong H2)> seenCouplingKeys = [];
             private int rkG, mHom;
 
             internal int MaxAdaptiveGuards => MaxFeedbackRounds * HomogeneousQuotient.MaxFeedback;
             internal int AddedGuards => mHom - initialGuards;
+            internal ReadOnlySpan<(int Cell, int Weight)[]> ActiveGuards => allGuards.AsSpan(0, mHom);
 
             internal NonlinearSystem(int[] baseX, int p, int[] res, NonlinearSupport support, MultiWitnessProfile mw)
             {
@@ -66,6 +70,7 @@ internal static partial class RankGpu
                 deltaB = new int[colsB];
                 colOrder = new int[colsB];
                 colKeys = new int[colsB];
+                allGuards = new (int Cell, int Weight)[initialGuards + MaxAdaptiveGuards][];
                 coupling = ArrayPool<int>.Shared.Rent(2 * k * maxRowsG * 256);
             }
 
@@ -141,7 +146,15 @@ internal static partial class RankGpu
                     preferredOri[sl] = slotSpillCostOri[2 * sl + 1] < slotSpillCostOri[2 * sl] ? 1 : 0;
                 }
                 for (int hi = 0; hi < initialGuards; hi++)
-                    SetGuard(hi, mw.HomogeneousGuards![hi], lockedCol48);
+                {
+                    var g = mw.HomogeneousGuards![hi];
+                    allGuards[hi] = g;
+                    if (TryHashNormalizedGuard(g, out var gKey))
+                        seenGuardKeys.Add(gKey);
+                    SetGuard(hi, g, lockedCol48);
+                    if (TryHashNormalizedCouplingRow(m + hi, out var cKey))
+                        seenCouplingKeys.Add(cKey);
+                }
 
                 static int[] Coordinates(uint mask)
                 {
@@ -153,11 +166,95 @@ internal static partial class RankGpu
                 }
             }
 
+            private bool TryHashNormalizedGuard((int Cell, int Weight)[] guard, out (ulong H1, ulong H2) key)
+            {
+                key = default;
+                int scale = 0;
+                for (int i = 0; i < guard.Length; i++)
+                {
+                    int w = Mod(guard[i].Weight, p);
+                    if (w != 0)
+                    {
+                        scale = inv[w];
+                        break;
+                    }
+                }
+                if (scale == 0)
+                    return false;
+                ulong h1 = 14695981039346656037UL, h2 = 0x9E3779B97F4A7C15UL;
+                for (int i = 0; i < guard.Length; i++)
+                {
+                    int w = Mod(guard[i].Weight, p) * scale % p;
+                    if (w == 0)
+                        continue;
+                    ulong token = ((ulong)(uint)guard[i].Cell << 16) | (uint)w;
+                    h1 = (h1 ^ token) * 1099511628211UL;
+                    h2 ^= token + 0x9E3779B97F4A7C15UL + (h2 << 6) + (h2 >> 2);
+                }
+                key = (h1, h2);
+                return true;
+            }
+
+            private bool TryHashNormalizedCouplingRow(int row, out (ulong H1, ulong H2) key)
+            {
+                key = default;
+                var slice = coupling.AsSpan(row * 2 * k * 256, 2 * k * 256);
+                int scale = 0;
+                for (int i = 0; i < slice.Length; i++)
+                {
+                    int v = Mod(slice[i], p);
+                    if (v != 0)
+                    {
+                        scale = inv[v];
+                        break;
+                    }
+                }
+                if (scale == 0)
+                    return false;
+                ulong h1 = 14695981039346656037UL, h2 = 0xBF58476D1CE4E5B9UL;
+                for (int i = 0; i < slice.Length; i++)
+                {
+                    int v = Mod(slice[i], p) * scale % p;
+                    if (v == 0)
+                        continue;
+                    ulong token = ((ulong)(uint)i << 16) | (uint)v;
+                    h1 = (h1 ^ token) * 1099511628211UL;
+                    h2 ^= token + 0x94D049BB133111EBUL + (h2 << 6) + (h2 >> 2);
+                }
+                key = (h1, h2);
+                return true;
+            }
+
             internal bool AddGuard((int Cell, int Weight)[] guard, ReadOnlySpan<bool> locks)
             {
                 if (AddedGuards >= MaxAdaptiveGuards || guard.Length == 0)
                     return false;
-                SetGuard(mHom++, guard, locks);
+                if (!TryHashNormalizedGuard(guard, out var gKey) || seenGuardKeys.Contains(gKey))
+                    return false;
+                SetGuard(mHom, guard, locks);
+                if (!TryHashNormalizedCouplingRow(m + mHom, out var cKey) || !seenCouplingKeys.Add(cKey))
+                {
+                    coupling.AsSpan((m + mHom) * 2 * k * 256, 2 * k * 256).Clear();
+                    return false;
+                }
+                seenGuardKeys.Add(gKey);
+                allGuards[mHom++] = guard;
+                return true;
+            }
+
+            internal bool AreAllEquationsAnnihilated((int Cell, int Weight)[][] witnesses, ReadOnlySpan<int> candRes)
+            {
+                if (CountAnnihilatedWitnesses(witnesses, candRes, p) < m)
+                    return false;
+                for (int hi = 0; hi < mHom; hi++)
+                {
+                    int dot = 0;
+                    var g = allGuards[hi];
+                    for (int j = 0; j < g.Length; j++)
+                        dot = (dot + g[j].Weight * Mod(candRes[g[j].Cell], p)) % p;
+                    if (dot != 0)
+                        return false;
+                }
                 return true;
             }
 
@@ -263,16 +360,18 @@ internal static partial class RankGpu
                 Array.Sort(colKeys, colOrder);
             }
 
-            private bool ReduceWitnesses(int mSolve, int trial, ref bool adaptiveTried, out bool adaptivePivot)
+            private bool ReduceWitnesses(int mSolve, int trial, ref bool adaptiveTried, out bool adaptivePivot,
+                bool requireConsistentWitnesses = false)
             {
                 adaptivePivot = false;
                 for (int q = 0; q < m; q++)
                     FillEquation(matG.AsSpan(q * strideG, strideG), q, 1);
                 OrderColumns(trial);
 
+                int targetPivots = requireConsistentWitnesses ? m : mSolve;
                 rkG = 0;
                 Array.Clear(isPivCol, 0, colsB);
-                for (int ci = 0; ci < colsB && rkG < mSolve; ci++)
+                for (int ci = 0; ci < colsB && rkG < targetPivots; ci++)
                 {
                     int col = colOrder[ci];
                     int piv = rkG;
@@ -303,9 +402,14 @@ internal static partial class RankGpu
                 }
                 if (rkG == 0)
                     return false;
+                if (requireConsistentWitnesses)
+                {
+                    for (int r = rkG; r < m; r++)
+                        if (matG[r * strideG + colsB] != 0)
+                            return false;
+                }
 
-                // Use any spare pivots for homogeneous guards, starting with constraints
-                // generated from violations on an earlier trial.
+                // Use spare pivots for deduplicated homogeneous guards, starting with adaptive separating cuts.
                 if (mHom > 0)
                 {
                     int reqCbCount = 0;
@@ -313,7 +417,9 @@ internal static partial class RankGpu
                         if (isReqCbCol[c])
                             reqCbCount++;
                     int added = mHom - initialGuards;
-                    int homBudget = Math.Max(0, Math.Min(mHom, colsB - reqCbCount - rkG - 2));
+                    int homBudget = requireConsistentWitnesses
+                        ? Math.Max(0, Math.Min(mHom, colsB - reqCbCount - rkG))
+                        : Math.Max(0, Math.Min(mHom, colsB - reqCbCount - rkG - 2));
                     for (int hi = 0; hi < mHom && homBudget > 0; hi++)
                     {
                         int hq = hi < added ? initialGuards + hi : (hi - added + 3 * trial) % initialGuards;

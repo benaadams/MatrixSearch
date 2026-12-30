@@ -111,6 +111,10 @@ internal static partial class RankGpu
                     if (coverage.ProjectedCompatible)
                         JointMultiProjFinalPass++;
                     JointMultiProjReselections += coverage.ProjectedReselections;
+                    if (coverage.AlternatingCokernelTried)
+                        JointMultiAltCokernelTried++;
+                    if (coverage.AlternatingCokernelQuiet)
+                        JointMultiAltCokernelQuiet++;
                     JointMultiWitnessesBeforeHelper += state.MultiWitnessesBeforeHelper;
                     JointMultiWitnessesCleared += state.MultiWitnessesCleared;
                     if (state.MultiNonlinearStillObstructed)
