@@ -242,31 +242,13 @@ internal static partial class LiveRepair
             bool useQuotient = round % 3 != 2;
             var patch = Window(current, residual, p, focus, errors, size, rng, -1,
                 useQuotient: useQuotient, escalateToCover: remaining >= 600);
-            bool windowCompoundDead = score <= 24 && patch.Terms.Length <= CompoundMaxProducts &&
-                IsWindowCompoundDead(current, residual, p, patch.Terms, rng.Next());
-            if (windowCompoundDead && useQuotient && remaining >= 450)
-            {
-                int maxW = Math.Min(24, current.Length / 48);
-                for (int nextW = Math.Max(patch.Terms.Length + 4, 20); nextW <= maxW && windowCompoundDead; nextW += 4)
-                {
-                    int tryW = Math.Min(maxW, nextW);
-                    var altPatch = Window(current, residual, p, focus, errors, tryW, rng, -1,
-                        useQuotient: true, escalateToCover: true);
-                    bool altDead = altPatch.Terms.Length <= CompoundMaxProducts &&
-                        IsWindowCompoundDead(current, residual, p, altPatch.Terms, rng.Next());
-                    if (!altDead || tryW == maxW)
-                    {
-                        patch = altPatch;
-                        windowCompoundDead = altDead;
-                    }
-                    if (tryW == maxW)
-                        break;
-                }
-            }
             int workers = Math.Min(capacity, remaining >= 900 ? 4 : remaining >= 350 ? 2 : 1);
             long deadline = remaining >= 900
                 ? Math.Min(budget, watch.ElapsedMilliseconds + Math.Max(550, remaining / 2))
                 : budget;
+            (patch, bool windowCompoundDead, _) = ScreenAndEscalateOddWindow(
+                current, residual, p, score, focus, errors, patch, useQuotient,
+                remaining, watch, deadline, rng);
             if (round == 0 && !blockExplore && p >= 7 && remaining >= 900)
             {
                 var round0Scan = Scan216Blocks(current, residual, p);

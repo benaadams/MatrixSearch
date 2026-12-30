@@ -10,6 +10,7 @@ namespace MatrixSearch.Tests;
 /// pre-ceiling cross-prime four-law polish rescue, alternating bilinear cokernel refinement,
 /// and private off-block spillover cancellation on 42-frozen-product subproblem traps.
 /// </summary>
+[Collection("LiveStateWorkers")]
 public sealed class ColdStartFrontierAndCokernelTests
 {
     /// <summary>
@@ -60,9 +61,11 @@ public sealed class ColdStartFrontierAndCokernelTests
         int bestR46F11 = lowerLanes.Where(l => l.Rank == 46 && l.P == 11).Min(l => l.FeasibleErrors);
         int bestR46F13Clean = lowerLanes.Where(l => l.Rank == 46 && l.P == 13 && l.CleanBest.Length == 46 * Width).Min(l => l.CleanBestErrors);
         int bestR43F7 = lowerLanes.Where(l => l.Rank == 43 && l.P == 7).Min(l => l.FeasibleErrors);
+        int bestR42F7 = lowerLanes.Where(l => l.Rank == 42 && l.P == 7).Min(l => l.FeasibleErrors);
         Assert.Equal(8, bestR46F11);
         Assert.True(bestR46F13Clean <= 45);
         Assert.True(bestR43F7 <= 62);
+        Assert.True(bestR42F7 <= 96, $"Expected cold-start R42 F7 feasible champion <= 96 errors, got {bestR42F7}");
     }
 
     /// <summary>
@@ -104,45 +107,73 @@ public sealed class ColdStartFrontierAndCokernelTests
     }
 
     /// <summary>
-    /// Alternating bilinear cokernel refinement exercises transpose (B &lt;-&gt; A) linear solves on
-    /// projected-compatible multi-product supports while preserving FullFeasible and exact residual accounting.
+    /// Alternating bilinear cokernel refinement enforces witness/guard consistency, deduplicates separating
+    /// guards, retains the best eligible intermediate half-step, and never credits ordinary repairs in
+    /// AlternatingCokernelQuiet telemetry.
     /// </summary>
     [Fact]
     public void AlternatingBilinearCokernelRefinementPreservesInvariantsAndClearsWitnesses()
     {
-        int[] baseX = LoadCleanSeed(46, 7);
-        var rng = new Random(20261231);
-        bool ok = LiveState.TryMultiProductNonlinearRepair(
-            baseX, 7, null, [], rng,
-            out int[] escapedX, out ulong nlMask, out int[] helperIds, out int[] helperAxes,
-            out _, out int witnessesCleared, out _, out _, out _, out var metrics,
-            strictSingleLegHelpers: true, allowPartialCover: false);
+        foreach (var (rank, seed) in new[] { (46, 20261231), (45, 20261231), (45, 20261241) })
+        {
+            int[] baseX = LoadCleanSeed(rank, 7);
+            var rng = new Random(seed);
+            bool ok = LiveState.TryMultiProductNonlinearRepair(
+                baseX, 7, null, [], rng,
+                out int[] escapedX, out ulong nlMask, out int[] helperIds, out int[] helperAxes,
+                out int beforeHelpersCleared, out int witnessesCleared, out _, out var baseWits, out _, out var metrics,
+                strictSingleLegHelpers: true, allowPartialCover: false);
 
-        Assert.True(ok);
-        Assert.NotEqual(0UL, nlMask);
-        Assert.Equal(helperIds.Length, helperAxes.Length);
-        Assert.True(LiveState.FullFeasible(escapedX, 7));
-        var sub = LiveState.Evaluate216(escapedX, 7);
-        Assert.Equal(0, sub.DeficientBlocks + sub.SpanDeficientBlocks + sub.PairedDeficientBlocks + sub.LocalRankSumDeficientBlocks);
-        Assert.True(metrics.ProjectedCompatible);
-        Assert.True(metrics.AlternatingCokernelTried || metrics.FullCheck.Quiet);
-        Assert.True(witnessesCleared > 0);
+            Assert.True(ok);
+            Assert.NotEqual(0UL, nlMask);
+            Assert.Equal(helperIds.Length, helperAxes.Length);
+            Assert.True(LiveState.FullFeasible(escapedX, 7));
+            var sub = LiveState.Evaluate216(escapedX, 7);
+            Assert.Equal(0, sub.DeficientBlocks + sub.SpanDeficientBlocks + sub.PairedDeficientBlocks + sub.LocalRankSumDeficientBlocks);
+            Assert.True(metrics.ProjectedCompatible);
+            Assert.True(witnessesCleared > 0);
+            Assert.Equal(beforeHelpersCleared, witnessesCleared);
+            if (!metrics.AlternatingCokernelTried)
+                Assert.False(metrics.AlternatingCokernelQuiet);
+            if (rank == 45 && seed == 20261241)
+            {
+                // Retaining the best intermediate half-step avoids regressing to the 262-error / 583-violation final step:
+                int postErr = CountFieldErrors(escapedX, 7);
+                Assert.True(postErr <= 253, $"Expected R45 F7 seed 20261241 post-repair errors <= 253, got {postErr}");
+            }
+            _ = baseWits;
+        }
+
+        // Ordinary repair control where alternating refinement is not invoked must never set AlternatingCokernelQuiet:
+        int[] r48Mod7 = LoadExactRank48Mod7WithOnePerturbation();
+        var ctrlRng = new Random(0);
+        LiveState.TryMultiProductNonlinearRepair(
+            r48Mod7, 7, null, [], ctrlRng,
+            out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out var ctrlMetrics,
+            strictSingleLegHelpers: true, allowPartialCover: true);
+        if (!ctrlMetrics.AlternatingCokernelTried)
+            Assert.False(ctrlMetrics.AlternatingCokernelQuiet);
     }
 
     /// <summary>
     /// Recruiting outside donors into the 8-error R46 F11 42-frozen-product leader runs private off-block
-    /// spillover cancellation while preserving &gt;= 7 active products on the recruited target block and FullFeasible.
+    /// spillover cancellation while preserving zero errors on the completed target block and all previously
+    /// exact coordinate-disjoint &lt;2, 2, 2&gt; blocks (including seeds 174 and 4242).
     /// </summary>
-    [Fact]
-    public void FrozenCoreBlockRecruitmentCancelsOffBlockSpilloverWhilePreservingTargetAndExactBlocks()
+    [Theory]
+    [InlineData(174)]
+    [InlineData(4242)]
+    public void FrozenCoreBlockRecruitmentCancelsOffBlockSpilloverWhilePreservingTargetAndExactBlocks(int seed)
     {
         int[] r46Eight = LoadNonlinearControl(46, 11, "FeasibleBest");
-        Assert.Equal(8, CountFieldErrors(r46Eight, 11));
-        var beforeSub = LiveState.Evaluate216(r46Eight, 11);
+        int[] beforeRes = FieldResidual(r46Eight, 11);
+        Assert.Equal(8, beforeRes.Count(v => v != 0));
+        var beforeSub = LiveState.Evaluate216(r46Eight, 11, null, beforeRes);
         Assert.True(beforeSub.DeficientBlocks > 0);
 
         bool ok = LiveState.TryCreateBlockRecruitProposal(
-            r46Eight, 11, null, seed: 4242, strassenMode: true,
+            r46Eight, 11, null, seed: seed, strassenMode: true,
             out int[] recruitedX, out int targetBlock, out _, out ulong teamMask, out int[] winIds);
 
         Assert.True(ok);
@@ -150,8 +181,56 @@ public sealed class ColdStartFrontierAndCokernelTests
         Assert.NotEmpty(winIds);
         Assert.True(LiveState.ActiveProductsOnBlock(recruitedX, targetBlock) >= 7);
         Assert.True(LiveState.FullFeasible(recruitedX, 11));
-        int afterErr = CountFieldErrors(recruitedX, 11);
-        Assert.InRange(afterErr, 0, LiveState.BlockErrorCeiling(46));
+
+        int[] afterRes = FieldResidual(recruitedX, 11);
+        // Completed Strassen target block must retain zero in-block errors after spillover polishing:
+        Assert.True(LiveState.BlocksAreExact(recruitedX, 11, [targetBlock], afterRes),
+            $"Seed {seed}: target block {targetBlock} lost exactness during spillover polishing.");
+
+        // Every previously exact block that is coordinate-disjoint from targetBlock (including 52, 58, 64, 70 on seed 4242)
+        // must remain exact after spillover polishing:
+        var (tm0, tm1, tm2) = LiveState.BlockMaskTriples216[targetBlock];
+        ushort m0 = LiveState.SubmatrixMasks36[tm0], m1 = LiveState.SubmatrixMasks36[tm1], m2 = LiveState.SubmatrixMasks36[tm2];
+        int checkedDisjointExact = 0;
+        for (int b = 0; b < 216; b++)
+        {
+            var (bm0, bm1, bm2) = LiveState.BlockMaskTriples216[b];
+            if ((LiveState.SubmatrixMasks36[bm0] & m0) != 0 ||
+                (LiveState.SubmatrixMasks36[bm1] & m1) != 0 ||
+                (LiveState.SubmatrixMasks36[bm2] & m2) != 0)
+            {
+                continue;
+            }
+            if (LiveState.BlocksAreExact(r46Eight, 11, [b], beforeRes))
+            {
+                checkedDisjointExact++;
+                Assert.True(LiveState.BlocksAreExact(recruitedX, 11, [b], afterRes),
+                    $"Seed {seed}: coordinate-disjoint exact block {b} was broken during spillover polishing.");
+            }
+        }
+        Assert.True(checkedDisjointExact >= 4);
+    }
+
+    private static int[] LoadExactRank48Mod7WithOnePerturbation()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
+        var terms = doc.RootElement.GetProperty("Terms");
+        int[] x = Enumerable.Range(0, terms.GetArrayLength()).SelectMany(t =>
+        {
+            var term = terms[t];
+            return term.GetProperty("U").EnumerateArray().Select(ParseMod7)
+                .Concat(term.GetProperty("V").EnumerateArray().Select(ParseMod7))
+                .Concat(term.GetProperty("W").EnumerateArray().Select(ParseMod7));
+        }).ToArray();
+        x[0] = (x[0] + 1) % 7;
+        return x;
+
+        static int ParseMod7(JsonElement el)
+        {
+            string[] parts = el.GetString()!.Split('/');
+            int num = Mod(int.Parse(parts[0]), 7);
+            return parts.Length == 1 ? num : num * Reciprocal(Mod(int.Parse(parts[1]), 7), 7) % 7;
+        }
     }
 
     private static int[] LoadCleanSeed(int rank, int p)

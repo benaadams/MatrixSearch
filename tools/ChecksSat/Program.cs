@@ -225,6 +225,37 @@ int Check(int[] x, int p, int seed, int budget)
 }
 
 Check(binary, 2, 17, 1200);
+{
+    // Verify LiveRepair compound screen gating and odd-width (17 -> 21 -> 24) escalation clamp:
+    int[] x44 = Sparse(7)[..(44 * 48)];
+    int[] res44 = RankGpu.FieldResidual(x44, 7);
+    int[] err44 = Enumerable.Range(0, 4096).Where(u => res44[u] != 0).ToArray();
+    var widenWatch = Stopwatch.StartNew();
+    var widenRng = new Random(2026);
+
+    // 1. Odd starting width 17 where 17 and 21 are dead must clamp next width to 24 and adopt width 24:
+    var patch17 = LiveRepair.Window(x44, res44, 7, err44[0], err44, 17, widenRng, -1, useQuotient: false);
+    Require(patch17.Terms.Length == 17, $"Expected 17-term patch, got {patch17.Terms.Length}");
+    var widened = LiveRepair.ScreenAndEscalateOddWindow(
+        x44, res44, 7, score: 20, err44[0], err44, patch17,
+        useQuotient: true, remaining: 1200, widenWatch, deadline: 1500, widenRng,
+        screenOverride: cand => cand.Terms.Length < 24);
+    Require(widened.Patch.Terms.Length == 24, $"Expected width-24 escape from 17->21->24, got {widened.Patch.Terms.Length}");
+    Require(widened.ScreenCalls == 2, $"Expected 2 screen calls (17 and 21, skipping redundant 24), got {widened.ScreenCalls}");
+
+    // 2. Width 24 (> 13, >= maxW) and low-budget width 16 (remaining < 450) must perform zero compound screens:
+    var patch24 = LiveRepair.Window(x44, res44, 7, err44[0], err44, 24, widenRng, -1, useQuotient: false);
+    var atMax = LiveRepair.ScreenAndEscalateOddWindow(
+        x44, res44, 7, score: 20, err44[0], err44, patch24,
+        useQuotient: true, remaining: 1200, widenWatch, deadline: 1500, widenRng);
+    Require(atMax.ScreenCalls == 0, $"Expected 0 screen calls at width 24, got {atMax.ScreenCalls}");
+
+    var patch16 = LiveRepair.Window(x44, res44, 7, err44[0], err44, 16, widenRng, -1, useQuotient: false);
+    var lowRem = LiveRepair.ScreenAndEscalateOddWindow(
+        x44, res44, 7, score: 20, err44[0], err44, patch16,
+        useQuotient: true, remaining: 100, widenWatch, deadline: 150, widenRng);
+    Require(lowRem.ScreenCalls == 0, $"Expected 0 screen calls when widening/Tucker cannot run, got {lowRem.ScreenCalls}");
+}
 int pid = client.WorkerId;
 binary[0] ^= 1;
 Check(binary, 2, 18, 600);

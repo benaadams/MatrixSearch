@@ -200,9 +200,10 @@ internal static partial class RankGpu
             NonlinearScore best = default;
             HomogeneousQuotient? quotient = null;
             bool adaptiveTried = false, adaptiveKept = false;
-            bool altCokernelTried = false, altCokernelQuiet = false;
+            bool altCokernelTried = false, bestFromAlt = false, bestAltQuietBeforeHelpers = false;
             int[] altCand = new int[baseX.Length];
             int[] altRes = new int[4096];
+            int[]? lockedExactArr = lockedExactBlocks.IsEmpty ? null : lockedExactBlocks.ToArray();
             int feedbackRounds = 0;
 
             for (int trial = 0; trial < 14; trial++)
@@ -252,61 +253,66 @@ internal static partial class RankGpu
                 CountInvisibleAndColdFast(cand, p, cRes, out int invNow, out int coldNow);
 
                 // When the selected support is projected-compatible in the quotient yet one-shot DrawFirstLeg + DrawSecondLeg
-                // still violates full-cokernel compatibility, run alternating (B <-> A) bilinear cokernel elimination.
+                // still violates full-cokernel compatibility, run alternating (B <-> A) bilinear cokernel elimination
+                // while retaining the best eligible intermediate half-step.
+                bool trialFromAlt = false;
                 if (!check.LinearCompatible && support.FinalProjectedCompatible && trial < 8)
                 {
                     cand.CopyTo(altCand, 0);
                     cRes.CopyTo(altRes, 0);
                     altCokernelTried = true;
-                    if (system.TryAlternatingCokernelRefine(trial, lockedCol48, quotient, rng, altCand, altRes,
-                        out ulong altNlMask, ref adaptiveTried, out bool altAdaptive))
-                    {
-                        int altErr = altRes.Length - altRes.AsSpan().Count(0);
-                        bool altFeas = altErr == 0 || (altErr <= errCap && altNlMask != 0 && FullFeasible(altCand, p));
-                        if (altFeas && altErr != 0)
+                    var bestHalfSc = new NonlinearScore(cErr, invNow, coldNow, cleared, candComplete, actualContrib, exactCleared, check);
+                    int evalCap = errCap;
+                    system.TryAlternatingCokernelRefine(
+                        trial, lockedCol48, quotient, mw.Witnesses, rng, altCand, altRes, ref adaptiveTried,
+                        (stepCand, stepRes, stepMask, stepAdaptive) =>
                         {
-                            Evaluate216FastGate(altCand, p, evalBasis, out int adOut, out int asOut);
-                            if (adOut > initSub.DeficientBlocks || asOut > initSub.SpanDeficientBlocks)
-                                altFeas = false;
-                            if (altFeas && checkFullSub)
+                            int altErr = stepRes.Length - stepRes.AsSpan().Count(0);
+                            bool altFeas = altErr == 0 || (altErr <= evalCap && stepMask != 0 && FullFeasible(stepCand, p));
+                            if (altFeas && altErr != 0)
                             {
-                                var aSub = Evaluate216(altCand, p, evalBasis);
-                                if (aSub.PairedDeficientBlocks > initSub.PairedDeficientBlocks ||
-                                    (initClean && aSub.LocalRankSumDeficientBlocks > 0))
+                                Evaluate216FastGate(stepCand, p, evalBasis, out int adOut, out int asOut);
+                                if (adOut > initSub.DeficientBlocks || asOut > initSub.SpanDeficientBlocks)
+                                    altFeas = false;
+                                if (altFeas && checkFullSub)
+                                {
+                                    var aSub = Evaluate216(stepCand, p, evalBasis);
+                                    if (aSub.PairedDeficientBlocks > initSub.PairedDeficientBlocks ||
+                                        (initClean && aSub.LocalRankSumDeficientBlocks > 0))
+                                        altFeas = false;
+                                }
+                                if (altFeas && lockedExactArr != null && !BlocksAreExact(stepCand, p, lockedExactArr, stepRes))
                                     altFeas = false;
                             }
-                            if (altFeas && lockedExactBlocks.Length > 0 && !BlocksAreExact(altCand, p, lockedExactBlocks, altRes))
-                                altFeas = false;
-                        }
-                        if (altFeas)
-                        {
-                            var altCheck = quotient.Check(altRes);
-                            CountOriginalInvisibleCoverage(altCand, p, altRes, invCells, out int altContrib, out int altExact);
+                            if (!altFeas)
+                                return (false, false);
+
+                            var altCheck = quotient.Check(stepRes);
+                            CountOriginalInvisibleCoverage(stepCand, p, stepRes, invCells, out int altContrib, out int altExact);
                             bool altComplete = initCover.ColdErrors == 0 && invCount == initCover.InvisibleErrors &&
                                 altContrib == initCover.InvisibleErrors;
-                            int altCleared = CountAnnihilatedWitnesses(mw.Witnesses, altRes, p);
-                            CountInvisibleAndColdFast(altCand, p, altRes, out int altInvNow, out int altColdNow);
-                            var curSc = new NonlinearScore(cErr, invNow, coldNow, cleared, candComplete, actualContrib, exactCleared, check);
+                            int altCleared = CountAnnihilatedWitnesses(mw.Witnesses, stepRes, p);
+                            CountInvisibleAndColdFast(stepCand, p, stepRes, out int altInvNow, out int altColdNow);
                             var altSc = new NonlinearScore(altErr, altInvNow, altColdNow, altCleared, altComplete, altContrib, altExact, altCheck);
-                            if (altSc.Improves(curSc, primaryMSolve))
-                            {
-                                altCand.CopyTo(cand, 0);
-                                altRes.CopyTo(cRes, 0);
-                                cErr = altErr;
-                                activeNlMask = altNlMask;
-                                adaptivePivot |= altAdaptive;
-                                check = altCheck;
-                                actualContrib = altContrib;
-                                exactCleared = altExact;
-                                candComplete = altComplete;
-                                cleared = altCleared;
-                                invNow = altInvNow;
-                                coldNow = altColdNow;
-                                if (altCheck.Quiet)
-                                    altCokernelQuiet = true;
-                            }
-                        }
-                    }
+                            if (!altSc.Improves(bestHalfSc, primaryMSolve))
+                                return (false, altErr == 0 || altCheck.Quiet);
+
+                            bestHalfSc = altSc;
+                            stepCand.CopyTo(cand, 0);
+                            stepRes.CopyTo(cRes, 0);
+                            cErr = altErr;
+                            activeNlMask = stepMask;
+                            adaptivePivot |= stepAdaptive;
+                            check = altCheck;
+                            actualContrib = altContrib;
+                            exactCleared = altExact;
+                            candComplete = altComplete;
+                            cleared = altCleared;
+                            invNow = altInvNow;
+                            coldNow = altColdNow;
+                            trialFromAlt = true;
+                            return (true, altErr == 0 || altCheck.Quiet);
+                        });
                 }
 
                 var score = new NonlinearScore(cErr, invNow, coldNow, cleared, candComplete, actualContrib, exactCleared, check);
@@ -320,6 +326,8 @@ internal static partial class RankGpu
                 bestUsedMask = activeNlMask;
                 best = score;
                 adaptiveKept = adaptivePivot;
+                bestFromAlt = trialFromAlt;
+                bestAltQuietBeforeHelpers = trialFromAlt && check.Quiet;
                 if (cErr == 0 || (check.Quiet && candComplete && cleared >= mSolve && invNow == 0 && cErr <= initErr + 4))
                     break;
 
@@ -368,10 +376,12 @@ internal static partial class RankGpu
             int finalHomQuiet = CountAnnihilatedWitnesses(homWits, bestRes, p);
             bool finalComplete = initCover.ColdErrors == 0 && invCount == initCover.InvisibleErrors &&
                 finalActualContrib == initCover.InvisibleErrors;
+            var finalFullCheck = quotient!.Check(bestRes);
             coverageMetrics = new(initCover.InvisibleErrors, initCover.ColdErrors, selectedSupportCovered,
-                finalActualContrib, finalExactCleared, finalHomQuiet, quotient!.Check(bestRes), adaptiveTried, adaptiveKept,
+                finalActualContrib, finalExactCleared, finalHomQuiet, finalFullCheck, adaptiveTried, adaptiveKept,
                 support.ProjectedTested, support.InitialProjectedCompatible, support.FinalProjectedCompatible,
-                support.ProjectedReselections, altCokernelTried, altCokernelQuiet || quotient.Check(bestRes).Quiet);
+                support.ProjectedReselections, altCokernelTried,
+                bestFromAlt && (bestAltQuietBeforeHelpers || finalFullCheck.Quiet));
             if (!allowPartialCover && !finalComplete)
             {
                 escapedX = baseX;

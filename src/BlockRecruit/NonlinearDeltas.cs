@@ -94,33 +94,38 @@ internal static partial class RankGpu
             }
 
             // Exact alternating bilinear cokernel solver over F_p:
-            // pulls back violated full-cokernel HomogeneousQuotient rows into active guards, then alternates
-            // solving for deltaA with deltaB fixed (via precomputed transpose coupling ori ^ 1) and solving for
-            // deltaB with deltaA fixed across ALL m inhomogeneous witnesses + active homogeneous guards simultaneously.
+            // pulls back deduplicated violated full-cokernel HomogeneousQuotient rows into active guards, then
+            // alternates solving for deltaA with deltaB fixed (via precomputed transpose coupling ori ^ 1) and
+            // solving for deltaB with deltaA fixed across ALL m inhomogeneous witnesses + active homogeneous guards
+            // simultaneously, retaining the best eligible intermediate candidate across half-steps.
             internal bool TryAlternatingCokernelRefine(
-                int trial, ReadOnlySpan<bool> lockedCol48, HomogeneousQuotient quotient, Random rng,
-                int[] cand, int[] cRes, out ulong activeNlMask, ref bool adaptiveTried, out bool adaptivePivot)
+                int trial, ReadOnlySpan<bool> lockedCol48, HomogeneousQuotient quotient,
+                (int Cell, int Weight)[][] witnesses, Random rng,
+                int[] stepCand, int[] stepRes, ref bool adaptiveTried,
+                Func<int[], int[], ulong, bool, (bool Accepted, bool StopEarly)> evaluateHalfStep)
             {
-                activeNlMask = 0;
-                adaptivePivot = false;
                 if (m <= 0 || k <= 0)
                     return false;
 
-                Span<int> savedOri = stackalloc int[k];
-                Span<int> savedDa = stackalloc int[colsB];
-                Span<int> savedDb = stackalloc int[colsB];
-                curOri.AsSpan().CopyTo(savedOri);
-                deltaA.AsSpan().CopyTo(savedDa);
-                deltaB.AsSpan().CopyTo(savedDb);
+                Span<int> initOri = stackalloc int[k];
+                Span<int> initDa = stackalloc int[colsB];
+                Span<int> initDb = stackalloc int[colsB];
+                curOri.AsSpan().CopyTo(initOri);
+                deltaA.AsSpan().CopyTo(initDa);
+                deltaB.AsSpan().CopyTo(initDb);
+
+                Span<int> bestOri = stackalloc int[k];
+                Span<int> bestDa = stackalloc int[colsB];
+                Span<int> bestDb = stackalloc int[colsB];
 
                 List<(int Cell, int Weight)[]> cuts = [];
-                bool anyRefined = false;
+                bool anyAccepted = false;
 
                 for (int half = 0; half < 4; half++)
                 {
                     cuts.Clear();
-                    var curCheck = quotient.Check(cRes, cuts);
-                    if (curCheck.LinearCompatible)
+                    var curCheck = quotient.Check(stepRes, cuts);
+                    if (curCheck.LinearCompatible && half > 0)
                         break;
                     if (AddedGuards < MaxAdaptiveGuards)
                     {
@@ -139,33 +144,42 @@ internal static partial class RankGpu
                     }
                     RefreshRequiredSecondLegTargets();
 
-                    if (!ReduceWitnesses(m, trial + 17 * (half + 1), ref adaptiveTried, out bool halfAdaptive))
+                    if (!ReduceWitnesses(m, trial + 17 * (half + 1), ref adaptiveTried, out bool halfAdaptive,
+                        requireConsistentWitnesses: true))
                     {
-                        savedOri.CopyTo(curOri);
-                        savedDa.CopyTo(deltaA);
-                        savedDb.CopyTo(deltaB);
-                        RefreshRequiredSecondLegTargets();
-                        return false;
+                        break;
                     }
-                    adaptivePivot |= halfAdaptive;
                     DrawSecondLeg(trial + 17 * (half + 1), lockedCol48, rng);
-                    MaterializeCandidate(cand, cRes, out activeNlMask);
-                    if (activeNlMask == 0)
-                    {
-                        savedOri.CopyTo(curOri);
-                        savedDa.CopyTo(deltaA);
-                        savedDb.CopyTo(deltaB);
-                        RefreshRequiredSecondLegTargets();
-                        return false;
-                    }
+                    MaterializeCandidate(stepCand, stepRes, out ulong stepMask);
+                    if (stepMask == 0 || CountAnnihilatedWitnesses(witnesses, stepRes, p) < m)
+                        break;
 
-                    anyRefined = true;
-                    curOri.AsSpan().CopyTo(savedOri);
-                    deltaA.AsSpan().CopyTo(savedDa);
-                    deltaB.AsSpan().CopyTo(savedDb);
+                    var (accepted, stopEarly) = evaluateHalfStep(stepCand, stepRes, stepMask, halfAdaptive);
+                    if (accepted)
+                    {
+                        anyAccepted = true;
+                        curOri.AsSpan().CopyTo(bestOri);
+                        deltaA.AsSpan().CopyTo(bestDa);
+                        deltaB.AsSpan().CopyTo(bestDb);
+                    }
+                    if (stopEarly)
+                        break;
                 }
 
-                return anyRefined;
+                if (anyAccepted)
+                {
+                    bestOri.CopyTo(curOri);
+                    bestDa.CopyTo(deltaA);
+                    bestDb.CopyTo(deltaB);
+                }
+                else
+                {
+                    initOri.CopyTo(curOri);
+                    initDa.CopyTo(deltaA);
+                    initDb.CopyTo(deltaB);
+                }
+                RefreshRequiredSecondLegTargets();
+                return anyAccepted;
             }
 
             // Update one coordinate at a time so the second edit sees the first

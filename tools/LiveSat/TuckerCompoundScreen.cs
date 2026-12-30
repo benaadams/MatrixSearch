@@ -14,6 +14,50 @@ internal static partial class LiveRepair
 
     internal const int CompoundMaxProducts = 27;
 
+    internal static (Patch Patch, bool WindowCompoundDead, int ScreenCalls) ScreenAndEscalateOddWindow(
+        int[] current, int[] residual, int p, int score, int focus, int[] errors,
+        Patch patch, bool useQuotient, long remaining, System.Diagnostics.Stopwatch watch, long deadline,
+        Random rng, Func<Patch, bool>? screenOverride = null)
+    {
+        int maxW = Math.Min(24, current.Length / 48);
+        int screenCalls = 0;
+        bool EvalDead(Patch candidate)
+        {
+            if (candidate.Terms.Length > CompoundMaxProducts)
+                return false;
+            screenCalls++;
+            return screenOverride != null
+                ? screenOverride(candidate)
+                : IsWindowCompoundDead(current, residual, p, candidate.Terms, rng.Next());
+        }
+
+        long remToDeadline = deadline - watch.ElapsedMilliseconds;
+        bool canWiden = score <= 24 && useQuotient && remaining >= 450 && patch.Terms.Length < maxW;
+        bool canTucker = score <= 24 && patch.Terms.Length <= 13 && remToDeadline >= 250;
+        bool windowCompoundDead = (canWiden || canTucker) && EvalDead(patch);
+        if (windowCompoundDead && canWiden)
+        {
+            int curW = patch.Terms.Length;
+            while (curW < maxW && windowCompoundDead)
+            {
+                int tryW = Math.Min(maxW, Math.Max(curW + 4, 20));
+                var altPatch = Window(current, residual, p, focus, errors, tryW, rng, -1,
+                    useQuotient: true, escalateToCover: true);
+                bool canWidenFurther = tryW < maxW && altPatch.Terms.Length < maxW;
+                bool canAltTucker = altPatch.Terms.Length <= 13 && deadline - watch.ElapsedMilliseconds >= 250;
+                bool altDead = (canWidenFurther || canAltTucker) && EvalDead(altPatch);
+                if (!altDead || !canWidenFurther)
+                {
+                    patch = altPatch;
+                    windowCompoundDead = altDead;
+                    break;
+                }
+                curW = Math.Max(tryW, altPatch.Terms.Length);
+            }
+        }
+        return (patch, windowCompoundDead, screenCalls);
+    }
+
     private readonly record struct CoreExtBlock(int RowIdx, int SliceIdx, int ColIdx, bool Neg);
 
     private static readonly CoreExtBlock[] Ext3Blocks = BuildExtBlocks(3, 1);

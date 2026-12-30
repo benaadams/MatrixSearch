@@ -399,7 +399,8 @@ internal static partial class RankGpu
                 return;
             var pending = PrimeLanes
                 .Where(l => (!Skip47 || l.Rank <= 46) && l.Rank >= 40 &&
-                    l.FeasibleBest.Length != l.Rank * Width && l.Best.Length == l.Rank * Width)
+                    l.Best.Length == l.Rank * Width &&
+                    (l.FeasibleBest.Length != l.Rank * Width || !FullFeasible(l.Best, l.P)))
                 .ToArray();
             if (pending.Length == 0)
                 return;
