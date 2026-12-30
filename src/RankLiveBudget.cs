@@ -40,6 +40,41 @@ internal static partial class RankGpu
                 return 40 + position / 14;
 
             double perSlot = PrimeMs.Sum() / Math.Max(1, PrimeSlots);
+            if (PrimeSlots >= 100 && perSlot > 0)
+            {
+                int plannedTotal = 0;
+                for (int i = 0; i < 7; i++)
+                    plannedTotal += planned[i];
+                double totalPrime = PrimeMs.Sum() + perSlot * plannedTotal;
+                int totalWeight = 0;
+                for (int i = 0; i < 7; i++)
+                    totalWeight += Weights[i];
+                // Prevent non-Prime engines (FixedMs, SymmetryMs, JointMs) from starving any rank
+                // below 45% of its target share inside Prime itself (e.g. >= 12.6% for rank 46),
+                // while capping per-wave catch-up to that rank's target wave share so historical
+                // deficits on resumed checkpoints never monopolize an entire 16-slot wave.
+                double underfedBest = double.PositiveInfinity;
+                int underfedRank = -1;
+                for (int i = 0; i < 7; i++)
+                {
+                    if ((available & (1 << i)) == 0)
+                        continue;
+                    if (planned[i] * totalWeight >= Weights[i] * 16)
+                        continue;
+                    double primeSpent = PrimeMs[i] + perSlot * planned[i];
+                    if (primeSpent * totalWeight >= 0.45 * Weights[i] * totalPrime)
+                        continue;
+                    double ratio = primeSpent / Weights[i];
+                    if (ratio < underfedBest)
+                    {
+                        underfedBest = ratio;
+                        underfedRank = i;
+                    }
+                }
+                if (underfedRank >= 0)
+                    return 40 + underfedRank;
+            }
+
             double earliest = double.PositiveInfinity;
             int next = -1;
             for (int i = 0; i < 7; i++)

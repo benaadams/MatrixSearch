@@ -18,6 +18,7 @@ internal static partial class RankGpu
             bool PerturbAnchor,
             bool AnchorKnownFeasible,
             bool CleanGuard,
+            bool AtCrossFloor,
             bool IsContinuation,
             long ExpectedGeneration);
 
@@ -65,15 +66,19 @@ internal static partial class RankGpu
                 int axis = (int)((visit + visit / 6) % 3);
                 int[] anchor = lane.Current;
                 bool anchorKnownFeasible = false;
-                bool fresh = false, useAnchor = false, perturb = false, cleanGuard = false;
+                bool fresh = false, useAnchor = false, perturb = false, cleanGuard = false, atCrossFloor = false;
                 long nextReseeds = lane.Reseeds;
 
                 if (!burst)
                 {
                     long cycle = visit / 6;
                     bool cleanAboveCeil = lane.HasActiveProtectedClean && lane.CleanBestErrors > BlockErrorCeiling(r);
+                    bool feasibleAtCrossFloor = lane.FeasibleBest.Length == r * Width &&
+                        lane.FeasibleCrossFloor > 0 &&
+                        lane.FeasibleErrors <= lane.FeasibleCrossFloor + 2;
                     switch (cycle % 8)
                     {
+                        case 1 when feasibleAtCrossFloor && lane.CrossBest.Length == r * Width && 64 - lane.CrossBestMinRank < lane.FeasibleCrossFloor:
                         case 2 or 3 when lane.CrossBest.Length == r * Width:
                             anchor = lane.CrossBest;
                             anchorKnownFeasible = true;
@@ -139,6 +144,7 @@ internal static partial class RankGpu
                     }
                     if (cleanGuard && (useAnchor || perturb))
                         cleanAnchoredInSession.Add(lane);
+                    atCrossFloor = feasibleAtCrossFloor && ReferenceEquals(anchor, lane.FeasibleBest);
                 }
 
                 bool isContinuation = !burst && !fresh && !useAnchor && !perturb;
@@ -158,6 +164,7 @@ internal static partial class RankGpu
                     perturb,
                     anchorKnownFeasible && useAnchor && !perturb,
                     cleanGuard,
+                    atCrossFloor,
                     isContinuation,
                     lane.CurrentGeneration);
             }
@@ -207,9 +214,50 @@ internal static partial class RankGpu
                             var rng = new Random(sl.StepSeed);
                             long cycle = sl.Visit / 6;
                             x = sl.AnchorFactors.ToArray();
+                            int[]? resA = null;
+                            if (sl.AtCrossFloor)
+                            {
+                                // When FeasibleBest sits within two errors of 64 - min_a rk(Psi_a(P)), no error
+                                // drop is possible without raising cross-flattening rank. Lift 1-2 rank-one 4x4
+                                // factors on (bLeg, cLeg) to rank two along unsolved target multiplication monomials.
+                                resA = FieldResidual(x, p);
+                                Span<int> missingTargets = stackalloc int[64];
+                                int missingCount = 0;
+                                for (int i = 0; i < 4; i++)
+                                    for (int j = 0; j < 4; j++)
+                                        for (int l = 0; l < 4; l++)
+                                        {
+                                            int tc = ((4 * i + j) << 8) | ((4 * j + l) << 4) | (4 * l + i);
+                                            if (resA[tc] != 0)
+                                                missingTargets[missingCount++] = tc;
+                                        }
+                                if (missingCount > 0)
+                                {
+                                    int bLeg = (sl.Axis + 1) % 3, cLeg = (sl.Axis + 2) % 3;
+                                    int shB = 8 - 4 * bLeg, shC = 8 - 4 * cLeg;
+                                    int lifts = 1 + (int)(cycle & 1);
+                                    for (int q = 0; q < lifts; q++)
+                                    {
+                                        int tc = missingTargets[rng.Next(missingCount)];
+                                        int ib = (tc >> shB) & 15, ic = (tc >> shC) & 15;
+                                        int t = FindCrossLiftProduct(x, r, bLeg, cLeg, ib, ic, rng);
+                                        int offB = Width * t + 16 * bLeg, offC = Width * t + 16 * cLeg;
+                                        if (x[offB + ib] == 0)
+                                            x[offB + ib] = rng.Next(1, p);
+                                        if (x[offC + ic] == 0)
+                                            x[offC + ic] = rng.Next(1, p);
+                                        int jb = (((ib >> 2) + 1 + rng.Next(3)) & 3) * 4 + (((ib & 3) + 1 + rng.Next(3)) & 3);
+                                        int jc = (((ic >> 2) + 1 + rng.Next(3)) & 3) * 4 + (((ic & 3) + 1 + rng.Next(3)) & 3);
+                                        if (x[offB + jb] == 0)
+                                            x[offB + jb] = rng.Next(1, p);
+                                        if (x[offC + jc] == 0)
+                                            x[offC + jc] = rng.Next(1, p);
+                                    }
+                                }
+                            }
                             if ((cycle & 1) == 0 && sl.BaselineSupport.Length > 0)
                             {
-                                int[] resA = FieldResidual(x, p);
+                                resA ??= FieldResidual(x, p);
                                 var activeInh = sl.BaselineSupport.Where(u => resA[u] != 0).ToArray();
                                 if (activeInh.Length > 0)
                                 {
@@ -254,6 +302,19 @@ internal static partial class RankGpu
                 totalTerms += preps[s].Terms.Length;
             }
             return new PreparedPrimeBatch(plan, inputs, preps, totalOff, totalTerms);
+
+            static int FindCrossLiftProduct(int[] factors, int rank, int bLeg, int cLeg, int ib, int ic, Random rng)
+            {
+                int start = rng.Next(rank);
+                for (int k = 0; k < rank; k++)
+                {
+                    int t = (start + k) % rank;
+                    int offB = Width * t + 16 * bLeg, offC = Width * t + 16 * cLeg;
+                    if ((factors[offB + ib] != 0) ^ (factors[offC + ic] != 0))
+                        return t;
+                }
+                return start;
+            }
         }
 
         internal void StagePrimeBatch(int slot, int rank, int seed, int batchCount = 16, int trials = 2048)

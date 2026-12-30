@@ -38,7 +38,9 @@ internal static partial class RankGpu
             Span<int> deltas = stackalloc int[p];
             int[] lockedHelperAxis = new int[helperWindowIds.Length];
             Array.Fill(lockedHelperAxis, -1);
-            for (int step = 0; step < 8 && bestErr > 0; step++)
+            var rejected = new HashSet<int>();
+            int maxSteps = Math.Clamp(helperWindowIds.Length * 2, 16, 36);
+            for (int step = 0; step < maxSteps && bestErr > 0; step++)
             {
                 int bestHi = -1, bestId = -1, bestVal = -1, bestDe = 0;
                 for (int hi = 0; hi < helperWindowIds.Length; hi++)
@@ -52,8 +54,9 @@ internal static partial class RankGpu
                     {
                         if (lockedCol48[h])
                             continue;
-                        int curV = Mod(bestCand[baseT + h], p);
-                        ScoreCoordinateValues(bestCand, p, bestRes, baseT + h, inv, deltas);
+                        int coordId = baseT + h;
+                        int curV = Mod(bestCand[coordId], p);
+                        ScoreCoordinateValues(bestCand, p, bestRes, coordId, inv, deltas);
                         for (int nv = 0; nv < p; nv++)
                         {
                             if (nv == curV)
@@ -61,11 +64,11 @@ internal static partial class RankGpu
                             if (initClean && nv == 0 && curV != 0)
                                 continue;
                             int de = deltas[nv];
-                            if (de < bestDe)
+                            if (de < bestDe && !rejected.Contains((coordId << 4) | nv))
                             {
                                 bestDe = de;
                                 bestHi = hi;
-                                bestId = baseT + h;
+                                bestId = coordId;
                                 bestVal = nv;
                             }
                         }
@@ -92,8 +95,13 @@ internal static partial class RankGpu
                 if (!okProj)
                 {
                     bestCand[bestId] = prevV;
-                    break;
+                    rejected.Add((bestId << 4) | bestVal);
+                    if (rejected.Count >= 16)
+                        break;
+                    step--;
+                    continue;
                 }
+                rejected.Clear();
                 ApplySingleCoordResidualDelta(bestCand, p, bestRes, bestId, prevV, bestVal);
                 bestErr += bestDe;
                 if (strictSingleLegHelpers && lockedHelperAxis[bestHi] < 0)

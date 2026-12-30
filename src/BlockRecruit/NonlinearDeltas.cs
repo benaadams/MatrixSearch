@@ -182,7 +182,7 @@ internal static partial class RankGpu
                                 rowMask4 |= 1 << (c >> 2);
                                 colMask4 |= 1 << (c & 3);
                             }
-                        int bestC1 = caOpts[0], bestDa = 1, bestSp = int.MaxValue, bestBal = int.MaxValue;
+                        int bestC1 = caOpts[0], bestDa = 1, bestSp = int.MaxValue, bestHits = -1, bestBal = int.MaxValue;
                         int sampleCnt = Math.Min(caOpts.Length, 6);
                         for (int si = 0; si < sampleCnt; si++)
                         {
@@ -194,10 +194,12 @@ internal static partial class RankGpu
                             bool inCol = ((colMask4 >> (candC & 3)) & 1) != 0;
                             int boxPen = inRow && inCol ? 0 : (inRow || inCol ? 2 : 4);
                             int sp = (curVal == 0 ? 0 : 4) + boxPen + ScoreFirstLegLinearSpill(t, aAx, bAx, fAx, candC, da);
+                            int hits = witnessCaHitsOri[16 * ko + candC];
                             int bal = Math.Min(nextVal, p - nextVal);
-                            if (sp < bestSp || (sp == bestSp && bal < bestBal))
+                            if (sp < bestSp || (sp == bestSp && (hits > bestHits || (hits == bestHits && bal < bestBal))))
                             {
                                 bestSp = sp;
+                                bestHits = hits;
                                 bestBal = bal;
                                 bestC1 = candC;
                                 bestDa = da;

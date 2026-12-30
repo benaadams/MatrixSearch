@@ -12,9 +12,10 @@ internal static partial class RankGpu
         private static readonly double[] Baseline = [15, 11, 1.5, 1.5, .5, 1.5, 5, 31, 18, 15];
         private static readonly double[] Floors = [9, 6, .5, .5, .25, .5, 0, 18, 10, 9];
         // Separate ordinary rank-46 defect pools (engine 1) from multi-rank 40-46
-        // joint and block-recruitment repair (engine 9) so joint gains reward joint directly.
-        private static readonly double[] LowerBaseline = [0, 4, 1, 1, .5, 1.5, 2, 52, 20, 18];
-        private static readonly double[] LowerFloors = [0, 2, .5, .5, .25, .5, 0, 28, 12, 11];
+        // joint and block-recruitment repair (engine 9) so joint gains reward joint directly,
+        // and trim rank-46-only continuous baselines so FixedMs does not crowd out rank-46 Prime.
+        private static readonly double[] LowerBaseline = [0, 2.5, .5, .5, .5, .75, 1.25, 58, 16, 20];
+        private static readonly double[] LowerFloors = [0, 1.5, .25, .25, .25, .25, 0, 34, 10, 13];
         public int? FirstRound { get; set; }
         public long Windows { get; set; }
         public long ScaledUntilWindow { get; set; }

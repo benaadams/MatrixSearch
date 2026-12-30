@@ -164,6 +164,7 @@ internal static partial class RankGpu
             int primaryMSolve = initClean
                 ? Math.Min(m, Math.Max(4, Math.Min(mw.NormalWeight, pivotBudget)))
                 : Math.Min(m, Math.Max(Math.Max(4, reqCoverSlots), Math.Min(mw.NormalWeight, pivotBudget)));
+            int sparseMSolve = Math.Min(m, Math.Max(Math.Max(2, reqCoverSlots), primaryMSolve / 2));
             bool checkFullSub = initClean || initSub.PairedDeficientBlocks <= 8;
             int[]? bestCand = null;
             int[]? bestRes = null;
@@ -171,11 +172,16 @@ internal static partial class RankGpu
             NonlinearScore best = default;
             HomogeneousQuotient? quotient = null;
             bool adaptiveTried = false, adaptiveKept = false;
-            bool addedGuards = false;
+            int feedbackRounds = 0;
 
             for (int trial = 0; trial < 14; trial++)
             {
-                int mSolve = trial >= 10 && bestCand == null ? Math.Min(m, Math.Max(2, reqCoverSlots)) : primaryMSolve;
+                bool useSparsePivots = trial is 7 or 11;
+                int mSolve = trial >= 10 && bestCand == null
+                    ? Math.Min(m, Math.Max(2, reqCoverSlots))
+                    : useSparsePivots
+                        ? sparseMSolve
+                        : primaryMSolve;
                 int errCap = (!allowPartialCover && trial >= 10 && !best.FullCover)
                     ? 4096
                     : initErr + 64 * Math.Max(mSolve, k) + 128;
@@ -215,7 +221,7 @@ internal static partial class RankGpu
                 CountInvisibleAndColdFast(cand, p, cRes, out int invNow, out int coldNow);
 
                 var score = new NonlinearScore(cErr, invNow, coldNow, cleared, candComplete, actualContrib, exactCleared, check);
-                if (bestCand != null && !score.Improves(best, mSolve))
+                if (bestCand != null && !score.Improves(best, primaryMSolve))
                     continue;
 
                 bestCand ??= new int[cand.Length];
@@ -228,15 +234,19 @@ internal static partial class RankGpu
                 if (cErr == 0 || (check.Quiet && candComplete && cleared >= mSolve && invNow == 0 && cErr <= initErr + 4))
                     break;
 
-                // Add a single batch of violated constraints. Later trials use the same
-                // products and solve these rows first within the spare pivot budget.
-                if (!check.Quiet && !addedGuards && trial < 13)
+                // Add a first batch of violated cokernel cuts unconditionally, and a second batch only
+                // when RatioMismatch dominates NewSpill so extra guard pivots do not inflate NewSpill.
+                if (!check.Quiet && feedbackRounds < NonlinearSystem.MaxFeedbackRounds &&
+                    (feedbackRounds == 0 || check.NewSpill <= check.RatioMismatch) &&
+                    system.AddedGuards < system.MaxAdaptiveGuards && trial < 13)
                 {
                     List<(int Cell, int Weight)[]> cuts = [];
                     quotient.Check(cRes, cuts);
+                    bool anyAdded = false;
                     foreach (var cut in cuts)
-                        system.AddGuard(cut, lockedCol48);
-                    addedGuards = cuts.Count > 0;
+                        anyAdded |= system.AddGuard(cut, lockedCol48);
+                    if (anyAdded)
+                        feedbackRounds++;
                 }
             }
 
