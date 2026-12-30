@@ -51,6 +51,8 @@ internal static partial class RankGpu
         public long JointMultiProjInitialPass { get; set; }
         public long JointMultiProjFinalPass { get; set; }
         public long JointMultiProjReselections { get; set; }
+        public long JointMultiAltCokernelTried { get; set; }
+        public long JointMultiAltCokernelQuiet { get; set; }
         public long JointMultiWitnessesBeforeHelper { get; set; }
         public long JointMultiWitnessesCleared { get; set; }
         public long JointMultiWitnessesAfterGpu { get; set; }

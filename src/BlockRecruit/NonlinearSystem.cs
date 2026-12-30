@@ -16,7 +16,7 @@ internal static partial class RankGpu
             private readonly List<int>[] assignedInvCells;
             private readonly int[] legNnzAll, coupling;
 
-            internal const int MaxFeedbackRounds = 2;
+            internal const int MaxFeedbackRounds = 4;
 
             private readonly int[][] activeCaPerSlotOri, preferredCaPerSlotOri;
             private readonly ushort[] reqCaMaskOri, resHitCbOri;

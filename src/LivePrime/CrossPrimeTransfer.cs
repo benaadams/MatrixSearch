@@ -5,6 +5,7 @@ internal static partial class RankGpu
         public long CrossPrimeTransfersTried { get; set; }
         public long CrossPrimeFourLawPreserved { get; set; }
         public long CrossPrimeGains { get; set; }
+        public long CrossPrimePolishRescued { get; set; }
 
         internal static int BalancedResidueMagnitude(int v, int p)
         {
@@ -393,17 +394,83 @@ internal static partial class RankGpu
                 QueueWorkerHit(xfer, q);
                 return;
             }
-            if (qErr > CleanErrorCeiling(rank))
+            int cleanCeil = CleanErrorCeiling(rank);
+            if (qErr > 1200)
                 return;
 
             Evaluate216FastGate(xfer, q, null, out int dFast, out int sFast);
-            if (dFast != 0 || sFast != 0)
-                return;
-            var qSub = Evaluate216(xfer, q, null, qRes);
-            if (qSub.DeficientBlocks != 0 || qSub.SpanDeficientBlocks != 0 ||
-                qSub.PairedDeficientBlocks != 0 || qSub.LocalRankSumDeficientBlocks != 0)
+            var qSub = dFast == 0 && sFast == 0
+                ? Evaluate216(xfer, q, null, qRes)
+                : Evaluate216(xfer, q, null, qRes);
+            int totalDef = qSub.DeficientBlocks + qSub.SpanDeficientBlocks +
+                qSub.PairedDeficientBlocks + qSub.LocalRankSumDeficientBlocks;
+            if (totalDef is > 0 and <= 12)
             {
+                var repairRng = new Random(unchecked(rank * 131 + q * 37 + qErr));
+                int[] repaired = xfer;
+                bool fixedOk = qSub.DeficientBlocks == 0 && qSub.SpanDeficientBlocks == 0
+                    ? TryOpenPairedAndRankSumDeficits(xfer, q, null, [], includeRankSums: true,
+                        maxOpenSteps: 16, maxPolishSteps: 24, repairRng, out repaired, out _)
+                    : TrySimultaneousFourLawGrowAndSwap(xfer, q, null,
+                        maxGrowSteps: 28, maxSwapSteps: 20, repairRng, out repaired, out _);
+                if (fixedOk && FullFeasible(repaired, q))
+                {
+                    int[] repRes = FieldResidual(repaired, q);
+                    int repErr = repRes.Length - repRes.AsSpan().Count(0);
+                    if (repErr == 0)
+                    {
+                        CrossPrimeFourLawPreserved++;
+                        CrossPrimeGains++;
+                        CrossPrimePolishRescued++;
+                        QueueWorkerHit(repaired, q);
+                        return;
+                    }
+                    var repSub = Evaluate216(repaired, q, null, repRes);
+                    if (repSub.DeficientBlocks == 0 && repSub.SpanDeficientBlocks == 0 &&
+                        repSub.PairedDeficientBlocks == 0 && repSub.LocalRankSumDeficientBlocks == 0)
+                    {
+                        xfer = repaired;
+                        qRes = repRes;
+                        qErr = repErr;
+                        qSub = repSub;
+                        totalDef = 0;
+                    }
+                }
+            }
+            if (totalDef != 0)
                 return;
+
+            // Projective cross-prime transfers of approximate rational basins often preserve all four local
+            // <2, 2, 2> laws (0/0/0/0) immediately while starting at 200-800 residual errors before scalar
+            // adaptation in F_q; one bounded four-law-preserving descent brings viable basins below CleanErrorCeiling.
+            if (qErr > cleanCeil)
+            {
+                int polSeed = unchecked(rank * 997 + q * 31 + qErr);
+                if (!PolishCleanRecordCpu(xfer, q, null, polSeed, out int[] polX, out int polErr,
+                    maxDescentSteps: 56, maxPlateauSteps: 16))
+                {
+                    return;
+                }
+                if (polErr == 0)
+                {
+                    CrossPrimeFourLawPreserved++;
+                    CrossPrimeGains++;
+                    CrossPrimePolishRescued++;
+                    QueueWorkerHit(polX, q);
+                    return;
+                }
+                if (polErr > cleanCeil)
+                    return;
+                xfer = polX;
+                qRes = FieldResidual(xfer, q);
+                qErr = polErr;
+                qSub = Evaluate216(xfer, q, null, qRes);
+                if (qSub.DeficientBlocks != 0 || qSub.SpanDeficientBlocks != 0 ||
+                    qSub.PairedDeficientBlocks != 0 || qSub.LocalRankSumDeficientBlocks != 0)
+                {
+                    return;
+                }
+                CrossPrimePolishRescued++;
             }
 
             CrossPrimeFourLawPreserved++;

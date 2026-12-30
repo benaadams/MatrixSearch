@@ -289,6 +289,146 @@ internal static partial class RankGpu
             }
         }
 
+        private void ImportLowerFrontierSeeds()
+        {
+            if (!Skip47)
+                return;
+            const string frontierPath = "fixtures/field/lower_frontier40_46.json";
+            if (!File.Exists(frontierPath))
+                return;
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(frontierPath));
+            if (!doc.RootElement.TryGetProperty("FrontierLanes", out var lanesEl))
+                return;
+
+            foreach (var row in lanesEl.EnumerateArray())
+            {
+                int p = row.GetProperty("P").GetInt32();
+                int r = row.GetProperty("Rank").GetInt32();
+                string origin = row.GetProperty("Origin").GetString() ?? "clean/frontier";
+                if (r is < 40 or > 46)
+                    continue;
+                string groupTag = origin.Contains('/', StringComparison.Ordinal)
+                    ? origin[(origin.LastIndexOf('/') + 1)..]
+                    : origin;
+
+                if (row.TryGetProperty("CleanBest", out var cleanEl) && cleanEl.ValueKind == JsonValueKind.Array)
+                {
+                    int[] f = cleanEl.Deserialize<int[]>() ?? [];
+                    if (f.Length != r * Width || !FullFeasible(f, p))
+                        throw new InvalidDataException($"Invalid frontier clean seed {origin} R{r} mod {p}");
+                    int[] res = FieldResidual(f, p);
+                    int err = res.Count(v => v != 0);
+                    var sub = Evaluate216(f, p, null, res);
+                    if (sub.DeficientBlocks != 0 || sub.SpanDeficientBlocks != 0 ||
+                        sub.PairedDeficientBlocks != 0 || sub.LocalRankSumDeficientBlocks != 0)
+                        throw new InvalidDataException($"Frontier clean seed {origin} R{r} mod {p} fails four-law verification");
+
+                    var lane = PrimeLanes
+                        .Where(l => l.P == p && l.Rank == r && l.Origin != "trace" &&
+                            (l.BasisInv.Length != 48 || IsIdentityFrame48(l.BasisInv)))
+                        .OrderBy(l => l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2)
+                        .ThenBy(l => l.CleanBest.Length == r * Width ? l.CleanBestErrors : 4097)
+                        .FirstOrDefault();
+                    if (lane == null)
+                    {
+                        string cleanOrigin = $"clean/{groupTag}";
+                        AddPrime(p, cleanOrigin, f, err);
+                        lane = PrimeLanes.Find(l => l.P == p && l.Rank == r && l.Origin == cleanOrigin)!;
+                    }
+                    lane.OwnerState = this;
+                    lane.EnsureSessionBaselines();
+                    if (lane.CleanBest.Length != r * Width || err < lane.CleanBestErrors)
+                    {
+                        UpdateProtectedCleanArchive(lane, f, err, res, in sub, isRefresh: true, out bool seeded);
+                        if (seeded && lane.CleanExploreBudget == 0)
+                            lane.CleanExploreBudget = 16;
+                        if (err <= BlockErrorCeiling(r))
+                            UpdateFeasibleChampions(lane, f, err, out _, residual: res, precheckedFeasible: true, precomputedSub216: sub, isRefresh: true);
+                    }
+
+                    if (row.TryGetProperty("CleanAlt", out var altEl) && altEl.ValueKind == JsonValueKind.Array)
+                    {
+                        int[] altF = altEl.Deserialize<int[]>() ?? [];
+                        if (altF.Length == r * Width && FullFeasible(altF, p))
+                        {
+                            int[] altRes = FieldResidual(altF, p);
+                            int altErr = altRes.Count(v => v != 0);
+                            var altSub = Evaluate216(altF, p, null, altRes);
+                            if (altSub.DeficientBlocks == 0 && altSub.SpanDeficientBlocks == 0 &&
+                                altSub.PairedDeficientBlocks == 0 && altSub.LocalRankSumDeficientBlocks == 0)
+                            {
+                                UpdateProtectedCleanArchive(lane, altF, altErr, altRes, in altSub, isRefresh: true, out _);
+                            }
+                        }
+                    }
+                }
+
+                if (row.TryGetProperty("FeasibleBest", out var feasEl) && feasEl.ValueKind == JsonValueKind.Array)
+                {
+                    int[] feasF = feasEl.Deserialize<int[]>() ?? [];
+                    string feasOrig = row.TryGetProperty("FeasibleOrigin", out var foEl)
+                        ? (foEl.GetString() ?? origin)
+                        : origin;
+                    if (feasF.Length == r * Width && FullFeasible(feasF, p))
+                    {
+                        int[] feasRes = FieldResidual(feasF, p);
+                        int feasErr = feasRes.Count(v => v != 0);
+                        var fLane = PrimeLanes
+                            .Where(l => l.P == p && l.Rank == r && l.Origin != "trace" &&
+                                (l.BasisInv.Length != 48 || IsIdentityFrame48(l.BasisInv)))
+                            .OrderBy(l => l.Origin == feasOrig ? 0 : 1)
+                            .ThenBy(l => l.FeasibleErrors)
+                            .FirstOrDefault();
+                        if (fLane == null)
+                        {
+                            AddPrime(p, feasOrig, feasF, feasErr);
+                            fLane = PrimeLanes.Find(l => l.P == p && l.Rank == r && l.Origin == feasOrig)!;
+                        }
+                        fLane.OwnerState = this;
+                        fLane.EnsureSessionBaselines();
+                        if (feasErr < fLane.FeasibleErrors)
+                            UpdateFeasibleChampions(fLane, feasF, feasErr, out _, residual: feasRes, precheckedFeasible: true, isRefresh: true);
+                    }
+                }
+            }
+        }
+
+        private void SeedColdStartFeasibleLanes()
+        {
+            if (PrimeLanes.Any(l => l.Visits > 0))
+                return;
+            var pending = PrimeLanes
+                .Where(l => (!Skip47 || l.Rank <= 46) && l.Rank >= 40 &&
+                    l.FeasibleBest.Length != l.Rank * Width && l.Best.Length == l.Rank * Width)
+                .ToArray();
+            if (pending.Length == 0)
+                return;
+
+            var repaired = new (int[] Fx, int Ferr, int Absorbed)[pending.Length];
+            Parallel.For(0, pending.Length, i =>
+            {
+                var lane = pending[i];
+                var (fx, ferr, abs) = AbsorbAndRefill(lane.Best, lane.P);
+                if (ferr > 0)
+                    CanonicalizeProductGaugeHeight(fx, lane.P);
+                repaired[i] = (fx, ferr, abs);
+            });
+
+            for (int i = 0; i < pending.Length; i++)
+            {
+                var lane = pending[i];
+                var (fx, ferr, abs) = repaired[i];
+                lane.Absorptions += abs;
+                if (ferr == 0)
+                {
+                    QueueWorkerHit(fx, lane.P);
+                    continue;
+                }
+                if (FullFeasible(fx, lane.P))
+                    UpdateFeasibleChampions(lane, fx, ferr, out _, isRefresh: true);
+            }
+        }
+
         internal void InitializePrimes()
         {
             InitializeIndependent();
@@ -308,6 +448,7 @@ internal static partial class RankGpu
                     UpdateFeasibleChampions(lane, lane.Best, lane.Errors, out _);
             }
             ImportCleanLowerSeeds();
+            ImportLowerFrontierSeeds();
             RunInitialCrossPrimeCleanTransfer();
             if (Skip47)
             {
@@ -317,22 +458,24 @@ internal static partial class RankGpu
                         EnqueueCleanCpuPolish(lane, lane.CleanBest, lane.CleanBestErrors);
                 }
             }
-            if (PrimeLanes.Any(l => l.Origin == "allgpu" && l.Rank == (Skip47 ? 46 : 47)))
-                return;
-            foreach (int p in new[] { 7, 11, 13 })
-                foreach (string name in new[] { "allgpu", "sparse", "groups/D4", "groups/S3xC2", "groups/A4" })
-                {
-                    using var file = File.OpenRead($"fixtures/field/{name}/p{p}.json");
-                    using var doc = JsonDocument.Parse(file);
-                    var row = doc.RootElement;
-                    int[] x = row.GetProperty("factors").Deserialize<int[]>()!;
-                    if (row.GetProperty("prime").GetInt32() != p || x.Length != 47 * Width)
-                        throw new InvalidDataException("Incompatible prime controls");
-                    if (!Skip47)
-                        AddPrime(p, name, x, row.GetProperty("errors").GetInt32());
-                    var y = x[..(46 * Width)];
-                    AddPrime(p, name, y, CountFieldErrors(y, p));
-                }
+            if (!PrimeLanes.Any(l => l.Origin == "allgpu" && l.Rank == (Skip47 ? 46 : 47)))
+            {
+                foreach (int p in new[] { 7, 11, 13 })
+                    foreach (string name in new[] { "allgpu", "sparse", "groups/D4", "groups/S3xC2", "groups/A4" })
+                    {
+                        using var file = File.OpenRead($"fixtures/field/{name}/p{p}.json");
+                        using var doc = JsonDocument.Parse(file);
+                        var row = doc.RootElement;
+                        int[] x = row.GetProperty("factors").Deserialize<int[]>()!;
+                        if (row.GetProperty("prime").GetInt32() != p || x.Length != 47 * Width)
+                            throw new InvalidDataException("Incompatible prime controls");
+                        if (!Skip47)
+                            AddPrime(p, name, x, row.GetProperty("errors").GetInt32());
+                        var y = x[..(46 * Width)];
+                        AddPrime(p, name, y, CountFieldErrors(y, p));
+                    }
+            }
+            SeedColdStartFeasibleLanes();
         }
     }
 }
