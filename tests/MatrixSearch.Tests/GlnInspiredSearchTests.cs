@@ -5,6 +5,7 @@ using static RankGpu;
 namespace MatrixSearch.Tests;
 
 /// <summary>Verifies gauge-canonical projective height preferences, cross-prime WeightedSamples transfer, Witt-jet lifting, and fractional Puiseux degenerations.</summary>
+[Collection("LiveStateWorkers")]
 public sealed class GlnInspiredSearchTests
 {
     /// <summary>Two-torus gauge height canonicalization preserves all 4,096 tensor coordinates and never excludes lower-error high-residue candidates.</summary>
@@ -372,6 +373,7 @@ public sealed class GlnInspiredSearchTests
         Assert.Null(preFreeze.RememberAndTryMultiPrimeCrtLift(b7, 7));
         preFreeze.Attempted = [LiveState.ComputeModularEndpointKey(b7, 7)];
         var postFreeze = preFreeze.Freeze();
+        postFreeze.PendingWorkerHits.Clear();
         Assert.NotEmpty(postFreeze.RecentModularEndpoints);
         Assert.Contains(LiveState.ComputeModularEndpointKey(b7, 7), postFreeze.Attempted);
         postFreeze.PendingWorkerHits.Enqueue(new(11, b11));
@@ -383,6 +385,7 @@ public sealed class GlnInspiredSearchTests
         // Legacy checkpoint case: Attempted survived while RecentModularEndpoints was empty;
         // re-encountering b7 must still record b7 and combine with a newly arrived b11 peer:
         var legacyResumed = postFreeze.Freeze();
+        legacyResumed.PendingWorkerHits.Clear();
         legacyResumed.RecentModularEndpoints.Clear();
         Assert.Null(legacyResumed.RememberAndTryMultiPrimeCrtLift(b11, 11));
         legacyResumed.PendingWorkerHits.Enqueue(new(7, b7));

@@ -4,7 +4,12 @@ using static RankGpu;
 
 namespace MatrixSearch.Tests;
 
+/// <summary>Serializes tests that publish into or drain process-wide static ExactFlat worker queues.</summary>
+[CollectionDefinition("LiveStateWorkers", DisableParallelization = true)]
+public sealed class LiveStateWorkersCollection;
+
 /// <summary>Exact re-decomposition of drop sets over F_p.</summary>
+[Collection("LiveStateWorkers")]
 public sealed class ExactFlatTests
 {
     /// <summary>

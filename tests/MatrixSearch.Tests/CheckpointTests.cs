@@ -5,6 +5,7 @@ using Xunit;
 namespace MatrixSearch.Tests;
 
 /// <summary>Verifies checkpoint capture, publication and fallback on a temporary filesystem.</summary>
+[Collection("LiveStateWorkers")]
 public sealed class CheckpointTests
 {
     /// <summary>The digest covers the original bytes including the preamble, spaces and final newline.</summary>
