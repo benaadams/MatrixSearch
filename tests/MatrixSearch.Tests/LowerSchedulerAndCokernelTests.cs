@@ -499,4 +499,52 @@ public sealed class LowerSchedulerAndCokernelTests
         Assert.True(sawCleanStruct, "Expected CleanStructBest selection at CleanExploreBudget == 0");
         Assert.True(sawCleanAlt, "Expected CleanAlt selection at CleanExploreBudget == 0");
     }
+
+    /// <summary>
+    /// Residual mode-flattening ranks r_a(E) = rk_{16x256}((T_4 - P)_{(a)}) are strictly invariant
+    /// across all eight ShearPanel8 basis changes even when raw coordinate error counts fluctuate,
+    /// and ShearPanel8-guided clean block recruitment preserves working-frame four-law validity.
+    /// </summary>
+    [Fact]
+    public void ResidualModeRanksAreBasisInvariantAndShearGuidedRecruitPreservesWorkingClean()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/clean_lower40_45.json")));
+        var laneJson = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 44 && l.GetProperty("P").GetInt32() == 7);
+        int[] baseClean = laneJson.GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        const int p = 7;
+
+        int[] baseRes = FieldResidual(baseClean, p);
+        int baseErr = baseRes.Count(v => v != 0);
+        int baseMaxRk = LiveState.ComputeResidualMaxModeRank(baseRes, p, out int baseSumRk);
+        Assert.InRange(baseMaxRk, 1, 16);
+
+        bool sawDifferentRawErrors = false;
+        int[] sheared = new int[baseClean.Length];
+        foreach (var (ax, i, j, sign) in LiveState.ShearPanel8)
+        {
+            LiveState.ApplyElementaryShear(baseClean, sheared, p, ax, i, j, sign);
+            int[] shRes = FieldResidual(sheared, p);
+            int shErr = shRes.Count(v => v != 0);
+            if (shErr != baseErr)
+                sawDifferentRawErrors = true;
+            int shMaxRk = LiveState.ComputeResidualMaxModeRank(shRes, p, out int shSumRk);
+            Assert.Equal(baseMaxRk, shMaxRk);
+            Assert.Equal(baseSumRk, shSumRk);
+        }
+        Assert.True(sawDifferentRawErrors, "Expected ShearPanel8 basis change to alter raw coordinate error count");
+
+        bool recruited = LiveState.TryCreateBlockRecruitProposal(
+            baseClean, p, basisInv48: null, seed: 3, strassenMode: false,
+            out int[] workX, out _, out bool unapplied, out _, out int[] windowIds);
+        Assert.True(recruited);
+        Assert.False(unapplied);
+        Assert.NotEmpty(windowIds);
+        Assert.True(LiveState.FullFeasible(workX, p));
+        var sub = LiveState.Evaluate216(workX, p);
+        Assert.Equal(0, sub.DeficientBlocks);
+        Assert.Equal(0, sub.SpanDeficientBlocks);
+        Assert.Equal(0, sub.PairedDeficientBlocks);
+        Assert.Equal(0, sub.LocalRankSumDeficientBlocks);
+    }
 }

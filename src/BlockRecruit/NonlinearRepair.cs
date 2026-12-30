@@ -152,6 +152,32 @@ internal static partial class RankGpu
                 coverageMetrics = new(initCover.InvisibleErrors, initCover.ColdErrors, selectedSupportCovered, 0, 0);
                 return false;
             }
+            if (!support.FinalProjectedCompatible)
+            {
+                bool origInitCompat = support.InitialProjectedCompatible;
+                int totalResel = support.ProjectedReselections;
+                for (int retry = 0; retry < 2 && !support.FinalProjectedCompatible; retry++)
+                {
+                    var altSupport = SelectNonlinearSupport(baseX, p, evalBasis, lockedCol48, mw, initCover, invCells,
+                        initClean, allowPartialCover, rng, res, out int altCovered);
+                    if (altSupport == null)
+                        continue;
+                    totalResel += altSupport.ProjectedReselections + 1;
+                    if (altSupport.FinalProjectedCompatible || altCovered > selectedSupportCovered)
+                    {
+                        support = altSupport with
+                        {
+                            InitialProjectedCompatible = origInitCompat,
+                            ProjectedReselections = totalResel
+                        };
+                        selectedSupportCovered = altCovered;
+                    }
+                    else
+                    {
+                        support = support with { ProjectedReselections = totalResel };
+                    }
+                }
+            }
             int k = support.Slots.Count, reqCoverSlots = support.RequiredCount;
             var homWits = mw.HomogeneousGuards ?? [];
             using var system = new NonlinearSystem(baseX, p, res, support, mw);

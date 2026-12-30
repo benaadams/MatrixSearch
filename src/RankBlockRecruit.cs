@@ -17,7 +17,75 @@ internal static partial class RankGpu
             bool spanOnlyMode = sub.DeficientBlocks == 0 || sub.MinActive >= 7;
             if (spanOnlyMode && sub.SpanDeficientBlocks == 0 && sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0)
             {
-                bool cleanOrig = basisInv48 is { Length: 48 } && !IsIdentityFrame48(basisInv48) && (seed & 3) == 0;
+                bool idBasis = basisInv48 is not { Length: 48 } || IsIdentityFrame48(basisInv48);
+                // When the candidate passes all four local <2, 2, 2> laws in the working frame, use ShearPanel8
+                // on alternate recruitment turns to expose defective blocks in a failing elementary basis frame
+                // and repair them while holding the original working frame's four laws protected via shearedBasis.
+                if (idBasis && (seed & 1) == 1)
+                {
+                    Span<int> inv = stackalloc int[p];
+                    for (int v = 1; v < p; v++)
+                        inv[v] = Reciprocal(v, p);
+                    int[] shearedX = new int[sourceX.Length];
+                    int startSh = ((seed >> 1) & int.MaxValue) % ShearPanel8.Length;
+                    for (int si = 0; si < ShearPanel8.Length; si++)
+                    {
+                        var sh = ShearPanel8[(startSh + si) % ShearPanel8.Length];
+                        ApplyElementaryShear(sourceX, shearedX, p, sh.Axis, sh.I, sh.J, sh.Sign);
+                        int badShearBlock = -1;
+                        for (int b = 0; b < 216; b++)
+                        {
+                            if (!IsBlockClean4Law(shearedX, p, b, inv))
+                            {
+                                badShearBlock = b;
+                                break;
+                            }
+                        }
+                        if (badShearBlock < 0)
+                            continue;
+
+                        int[] shearedBasis = ComposeShearBasisInv48(null, p, sh.Axis, sh.I, sh.J, sh.Sign);
+                        if (TryOpenPairedAndRankSumDeficits(shearedX, p, shearedBasis, [], includeRankSums: true,
+                            maxOpenSteps: 14, maxPolishSteps: 24, rng, out int[] fixedSheared, out ulong shearEdited))
+                        {
+                            int[] restored = new int[sourceX.Length];
+                            ApplyElementaryShear(fixedSheared, restored, p, sh.Axis, sh.I, sh.J, -sh.Sign);
+                            bool workingStillClean = FullFeasible(restored, p);
+                            for (int b = 0; workingStillClean && b < 216; b++)
+                                if (!IsBlockClean4Law(restored, p, b, inv))
+                                    workingStillClean = false;
+                            if (workingStillClean)
+                            {
+                                if (TryCompensatedCleanSwapPolish(restored, p, null, maxSteps: 16, rng, out int[] shearPolished))
+                                    restored = shearPolished;
+                                int nSh = restored.Length / Width;
+                                int wSh = Math.Min(24, nSh);
+                                int[] shRes = FieldResidual(restored, p);
+                                int[] shQuot = SelectQuotientWindow(restored, shRes, p, wSh, rng, out _);
+                                var shWin = new HashSet<int>(wSh);
+                                for (ulong bm = shearEdited; bm != 0 && shWin.Count < Math.Min(12, wSh); bm &= bm - 1)
+                                    shWin.Add(BitOperations.TrailingZeroCount(bm));
+                                foreach (int t in shQuot)
+                                {
+                                    if (shWin.Count >= wSh)
+                                        break;
+                                    shWin.Add(t);
+                                }
+                                for (int t = 0; t < nSh && shWin.Count < wSh; t++)
+                                    shWin.Add(t);
+                                workX = restored;
+                                blockId = badShearBlock;
+                                unappliedFrame = false;
+                                recruitedBlockMask = 0;
+                                windowIds = [.. shWin];
+                                return windowIds.Length > 0;
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                bool cleanOrig = !idBasis && (seed & 3) == 0;
                 int[] cleanBase = cleanOrig ? UnapplyBasisFrame(sourceX, basisInv48!, p) : sourceX.ToArray();
                 int[]? cleanBasis = cleanOrig ? null : basisInv48;
                 if (TryCompensatedCleanSwapPolish(cleanBase, p, cleanBasis, maxSteps: 24, rng, out int[] cleanPolished))

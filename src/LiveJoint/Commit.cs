@@ -87,7 +87,15 @@ internal static partial class RankGpu
                     JointMultiHomogeneousQuiet += coverage.HomogeneousQuiet;
                     JointMultiFullTested++;
                     if (coverage.FullCheck.Quiet)
+                    {
                         JointMultiFullQuiet++;
+                        JointGains++;
+                        if (job.PrimeLane != null)
+                        {
+                            job.PrimeLane.RecentJointGains++;
+                            job.PrimeLane.StagnantJointStreak = 0;
+                        }
+                    }
                     if (coverage.FullCheck.NewSpill > 0)
                         JointMultiNewSpill++;
                     if (coverage.FullCheck.RatioMismatch > 0)
