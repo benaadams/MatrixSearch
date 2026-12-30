@@ -64,6 +64,33 @@ internal static partial class RankGpu
 
     internal static bool HasProducts(int[] values)
     {
+        ref int r = ref MemoryMarshal.GetArrayDataReference(values);
+        nuint len = (nuint)values.Length;
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var zero = Vector512<int>.Zero;
+            for (nuint offset = 0; offset + 16 <= len; offset += 16)
+                if (Vector512.LoadUnsafe(ref r, offset) == zero)
+                    return false;
+            return true;
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var zero = Vector256<int>.Zero;
+            for (nuint offset = 0; offset + 16 <= len; offset += 16)
+                if ((Vector256.LoadUnsafe(ref r, offset) | Vector256.LoadUnsafe(ref r, offset + 8)) == zero)
+                    return false;
+            return true;
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var zero = Vector128<int>.Zero;
+            for (nuint offset = 0; offset + 16 <= len; offset += 16)
+                if ((Vector128.LoadUnsafe(ref r, offset) | Vector128.LoadUnsafe(ref r, offset + 4) |
+                     Vector128.LoadUnsafe(ref r, offset + 8) | Vector128.LoadUnsafe(ref r, offset + 12)) == zero)
+                    return false;
+            return true;
+        }
         for (int offset = 0; offset < values.Length; offset += 16)
             if (!values.AsSpan(offset, 16).ContainsAnyExcept(0))
                 return false;
