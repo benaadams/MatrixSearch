@@ -185,7 +185,7 @@ internal static partial class RankGpu
         internal static double UpdateFeasibleChampions(PrimeLane lane, int[] y, int errors, out bool anyRecord,
             int[]? residual = null, bool? precheckedFeasible = null, int[]? precomputedCfRanks = null,
             int? precomputedRepBound = null, SubproblemSummary? precomputedSub216 = null, bool isRefresh = false,
-            PrecomputedCleanInfo? precomputedClean = null)
+            PrecomputedCleanInfo? precomputedClean = null, bool allowCrossPrimeTransfer = true)
         {
             anyRecord = false;
             int blockCeil = BlockErrorCeiling(lane.Rank);
@@ -207,7 +207,7 @@ internal static partial class RankGpu
                 Phases.Named("champ.evaluate216", tClean);
                 long tC = Phases.Mark();
                 double cleanRew = UpdateProtectedCleanArchive(lane, y, errors, cleanRes, in cleanSub, isRefresh, out bool cRec,
-                    precomputedClean: precomputedClean);
+                    allowCrossPrimeTransfer: allowCrossPrimeTransfer, precomputedClean: precomputedClean);
                 Phases.Named("champ.cleanArchive", tC);
                 if (cRec)
                 {
@@ -233,7 +233,7 @@ internal static partial class RankGpu
             {
                 long tC = Phases.Mark();
                 cleanRewardBelow = UpdateProtectedCleanArchive(lane, y, errors, res, in sub216, isRefresh, out bool cBelow,
-                    precomputedClean: precomputedClean);
+                    allowCrossPrimeTransfer: allowCrossPrimeTransfer, precomputedClean: precomputedClean);
                 Phases.Named("champ.cleanArchive", tC);
                 if (cBelow)
                     anyRecord = true;

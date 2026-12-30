@@ -250,7 +250,7 @@ internal static partial class RankGpu
                     {
                         guideFlats = flats;
                         int effectiveMaxSets = bound <= 16 ? Math.Max(screenMaxSets, 512) : screenMaxSets;
-                        if (canScreen && bound < 26 && TryEnumerateFlatSubsets(flats, bound, effectiveMaxSets, out var subsets))
+                        if (canScreen && bound <= FlatMaxProducts && TryEnumerateFlatSubsets(flats, bound, effectiveMaxSets, out var subsets))
                         {
                             errCount ??= res.Count(v => v != 0);
                             entry ??= LiveDefect.Inspect(LiveDefect.Pack(x), errCount, [], p);

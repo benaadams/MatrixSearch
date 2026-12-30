@@ -35,9 +35,18 @@ internal static partial class RankGpu
 
     internal static int Reciprocal(int value, int p)
     {
-        for (int i = 1; i < p; i++)
-            if (value * i % p == 1)
-                return i;
+        if (p > 1)
+        {
+            int t = 0, newT = 1, r = p, newR = Mod(value, p);
+            while (newR != 0)
+            {
+                int q = r / newR;
+                (t, newT) = (newT, t - q * newT);
+                (r, newR) = (newR, r - q * newR);
+            }
+            if (r == 1)
+                return t < 0 ? t + p : t;
+        }
         throw new ArgumentException("No inverse in this field");
     }
 

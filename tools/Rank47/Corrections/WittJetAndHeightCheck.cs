@@ -671,3 +671,229 @@ int[] EvalJacobianActionMod(ReadOnlySpan<int> x, ReadOnlySpan<int> h, int m)
         $"Expected coupled alias > 1e-2 and decoupled jet error < 1e-13, got {coupledAlias:E4} vs {decoupledErr:E4}");
     Console.WriteLine($"[4] Verified decoupled Puiseux jet (u = r^(1/2), pole = 2, jetDeg = 3) eliminates fractional aliasing ({coupledAlias:E4} -> {decoupledErr:E4}).");
 }
+
+// =========================================================================
+// 5. SHARED-PIVOT MULTI-PRIME CRT + 2D GAUSS LATTICE WEIGHT RECONSTRUCTION
+// =========================================================================
+{
+    static int Gcd(int a, int b)
+    {
+        a = Math.Abs(a);
+        b = Math.Abs(b);
+        while (b != 0)
+            (a, b) = (b, a % b);
+        return a == 0 ? 1 : a;
+    }
+
+    static int CoprimeInv(int a, int m)
+    {
+        int t = 0, newT = 1, r = m, newR = Mod(a, m);
+        while (newR != 0)
+        {
+            int q = r / newR;
+            (t, newT) = (newT, t - q * newT);
+            (r, newR) = (newR, r - q * newR);
+        }
+        Check(r == 1, $"Non-invertible residue {a} mod {m}");
+        return t < 0 ? t + m : t;
+    }
+
+    static int CrtCombine(ReadOnlySpan<int> res, ReadOnlySpan<int> primes)
+    {
+        int m = 1;
+        for (int i = 0; i < primes.Length; i++)
+            m *= primes[i];
+        long acc = 0;
+        for (int i = 0; i < primes.Length; i++)
+        {
+            int pi = primes[i], mi = m / pi;
+            acc += (long)Mod(res[i], pi) * mi * CoprimeInv(mi % pi, pi);
+        }
+        int r = (int)(acc % m);
+        return r < 0 ? r + m : r;
+    }
+
+    static bool GaussReconstructModM(int gamma, int m, out int bestNum, out int bestDen)
+    {
+        bestNum = 0;
+        bestDen = 1;
+        long bestCost = long.MaxValue;
+        int g0 = Mod(gamma, m);
+        int rPrev = m, rCur = g0, tPrev = 0, tCur = 1;
+        while (rCur != 0)
+        {
+            int d = Math.Abs(tCur);
+            int num = tCur < 0 ? -rCur : rCur;
+            if (d > 0 && num != 0 && Gcd(d, m) == 1 && Gcd(num, d) == 1 &&
+                2L * num * num < m && 2L * d * d < m)
+            {
+                long cost = 2L * d + 3L * Math.Abs(num);
+                if (cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestNum = num;
+                    bestDen = d;
+                }
+            }
+            int q = rPrev / rCur;
+            (rPrev, rCur) = (rCur, rPrev - q * rCur);
+            (tPrev, tCur) = (tCur, tPrev - q * tCur);
+        }
+        return bestCost < long.MaxValue;
+    }
+
+    int m1001 = 7 * 11 * 13;
+    int gMod1001 = CrtCombine(
+        [Mod(-17 * ModInv(19 % 7, 7), 7), Mod(-17 * ModInv(19 % 11, 11), 11), Mod(-17 * ModInv(19 % 13, 13), 13)],
+        [7, 11, 13]);
+    Check(GaussReconstructModM(gMod1001, m1001, out int gn, out int gd) && gn == -17 && gd == 19,
+        $"Expected -17/19 from 2D Gauss lattice reduction mod 1001, got {gn}/{gd}");
+
+    // Verify shared-pivot InChart CRT across {7, 11, 13} recovers an SL_4(Z)-sheared (|s| = 3),
+    // independently 2-torus-scrambled rational rank-48 formula across all 4,096 Q coordinates:
+    using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
+    var terms = doc.RootElement.GetProperty("Terms");
+    var sheared = new (int Num, int Den, int[] L0, int[] L1, int[] L2)[48];
+    for (int t = 0; t < 48; t++)
+    {
+        static (int Num, int Den, int[] Leg) ParseLeg(JsonElement arr)
+        {
+            int[] ns = new int[16], ds = new int[16];
+            int lcm = 1, i = 0;
+            foreach (var e in arr.EnumerateArray())
+            {
+                string[] p = e.GetString()!.Split('/');
+                ns[i] = int.Parse(p[0]);
+                ds[i] = p.Length == 1 ? 1 : int.Parse(p[1]);
+                lcm = lcm / Gcd(lcm, ds[i]) * ds[i];
+                i++;
+            }
+            int[] v = new int[16];
+            int gAll = 0;
+            for (int c = 0; c < 16; c++)
+            {
+                v[c] = ns[c] * (lcm / ds[c]);
+                if (v[c] != 0)
+                    gAll = gAll == 0 ? Math.Abs(v[c]) : Gcd(gAll, Math.Abs(v[c]));
+            }
+            for (int c = 0; c < 16; c++)
+                v[c] /= gAll;
+            int g = Gcd(gAll, lcm);
+            return (gAll / g, lcm / g, v);
+        }
+
+        var (n0, d0, l0) = ParseLeg(terms[t].GetProperty("U"));
+        var (n1, d1, l1) = ParseLeg(terms[t].GetProperty("V"));
+        var (n2, d2, l2) = ParseLeg(terms[t].GetProperty("W"));
+        for (int col = 0; col < 4; col++)
+            l0[col] += 3 * l0[4 + col];
+        for (int row = 0; row < 4; row++)
+            l2[4 * row + 1] -= 3 * l2[4 * row];
+        int wn = n0 * n1 * n2, wd = d0 * d1 * d2, gw = Gcd(Math.Abs(wn), wd);
+        sheared[t] = (wn / gw, wd / gw, l0, l1, l2);
+    }
+
+    var rng = new Random(1001);
+    int[][] mods = new int[3][];
+    int[] ps = [7, 11, 13];
+    for (int pi = 0; pi < 3; pi++)
+    {
+        int p = ps[pi];
+        mods[pi] = new int[48 * 48];
+        for (int t = 0; t < 48; t++)
+        {
+            var it = sheared[t];
+            int g = Mod(it.Num, p) * ModInv(it.Den % p, p) % p;
+            int s0 = 1 + rng.Next(p - 1), s1 = 1 + rng.Next(p - 1);
+            int s2 = g * ModInv(s0 * s1 % p, p) % p;
+            for (int c = 0; c < 16; c++)
+            {
+                mods[pi][48 * t + c] = Mod(it.L0[c], p) * s0 % p;
+                mods[pi][48 * t + 16 + c] = Mod(it.L1[c], p) * s1 % p;
+                mods[pi][48 * t + 32 + c] = Mod(it.L2[c], p) * s2 % p;
+            }
+        }
+    }
+
+    // Reconstruct every product over Q from its 3 scrambled reductions via shared-pivot InChart CRT mod 1001:
+    long[] qEvalNum = new long[4096];
+    const int ScaleDen = 16; // common denominator of rank48 weights divides 16 => product scale 16
+    for (int t = 0; t < 48; t++)
+    {
+        int[][] recLegs = new int[3][];
+        int[] pivs = new int[3], qs = new int[3];
+        for (int a = 0; a < 3; a++)
+        {
+            int piv = Enumerable.Range(0, 16).First(c => mods[0][48 * t + 16 * a + c] != 0 &&
+                mods[1][48 * t + 16 * a + c] != 0 && mods[2][48 * t + 16 * a + c] != 0);
+            pivs[a] = piv;
+            int[] ratios = new int[16];
+            for (int c = 0; c < 16; c++)
+            {
+                ratios[c] = CrtCombine(
+                    [
+                        mods[0][48 * t + 16 * a + c] * ModInv(mods[0][48 * t + 16 * a + piv], 7) % 7,
+                        mods[1][48 * t + 16 * a + c] * ModInv(mods[1][48 * t + 16 * a + piv], 11) % 11,
+                        mods[2][48 * t + 16 * a + c] * ModInv(mods[2][48 * t + 16 * a + piv], 13) % 13,
+                    ],
+                    ps);
+            }
+            int bestQ = 1;
+            long bestSc = long.MaxValue;
+            int[] bestL = new int[16];
+            for (int q = 1; q <= 32; q++)
+            {
+                if (q % 7 == 0 || q % 11 == 0 || q % 13 == 0)
+                    continue;
+                int maxA = 0, l1 = 0, gAll = 0;
+                int[] cur = new int[16];
+                for (int c = 0; c < 16; c++)
+                {
+                    int v = q * ratios[c] % m1001;
+                    if (2 * v > m1001)
+                        v -= m1001;
+                    cur[c] = v;
+                    int av = Math.Abs(v);
+                    if (av > maxA)
+                        maxA = av;
+                    l1 += av;
+                    if (av != 0)
+                        gAll = gAll == 0 ? av : Gcd(gAll, av);
+                }
+                if (gAll != 1)
+                    continue;
+                long sc = ((long)maxA << 16) + l1;
+                if (sc < bestSc)
+                {
+                    bestSc = sc;
+                    bestQ = q;
+                    bestL = cur;
+                }
+            }
+            qs[a] = bestQ;
+            recLegs[a] = bestL;
+        }
+        int gHat = CrtCombine(
+            [
+                mods[0][48 * t + pivs[0]] * mods[0][48 * t + 16 + pivs[1]] % 7 * mods[0][48 * t + 32 + pivs[2]] % 7,
+                mods[1][48 * t + pivs[0]] * mods[1][48 * t + 16 + pivs[1]] % 11 * mods[1][48 * t + 32 + pivs[2]] % 11,
+                mods[2][48 * t + pivs[0]] * mods[2][48 * t + 16 + pivs[1]] % 13 * mods[2][48 * t + 32 + pivs[2]] % 13,
+            ],
+            ps);
+        int qProd = qs[0] * qs[1] % m1001 * qs[2] % m1001;
+        int gTrue = (int)((long)gHat * CoprimeInv(qProd, m1001) % m1001);
+        Check(GaussReconstructModM(gTrue, m1001, out int wn, out int wd) && ScaleDen % wd == 0,
+            $"Failed rational weight CRT reconstruction on term {t}");
+        long wScaled = (long)wn * (ScaleDen / wd);
+        for (int a = 0; a < 16; a++)
+            if (recLegs[0][a] != 0)
+                for (int b = 0; b < 16; b++)
+                    if (recLegs[1][b] != 0)
+                        for (int c = 0; c < 16; c++)
+                            if (recLegs[2][c] != 0)
+                                qEvalNum[(a << 8) | (b << 4) | c] += wScaled * recLegs[0][a] * recLegs[1][b] * recLegs[2][c];
+    }
+    for (int u = 0; u < 4096; u++)
+        Check(qEvalNum[u] == (long)ScaleDen * target4096[u], $"Zero-Hensel 3-prime CRT Q-lift mismatch at {u}");
+    Console.WriteLine("[5] Verified shared-pivot InChart 3-prime CRT + 2D Gauss lattice reconstruction recovers SL_4(Z)-sheared, 2-torus-scrambled rank48.json across all 4,096 Q coordinates in 0 Hensel steps.");
+}

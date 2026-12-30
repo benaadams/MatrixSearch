@@ -288,17 +288,20 @@ internal static partial class RankGpu
             if (FieldResidual(x, p).Any(v => v != 0))
                 throw new InvalidDataException("Bad modular endpoint");
             ModularHits++;
-            int[] keySource = x;
-            if (p > 2 && p != 4 && x.Length % Width == 0)
-            {
-                keySource = x.ToArray();
-                CanonicalizeProductGaugeHeight(keySource, p);
-            }
-            string key = $"{p}-{string.Concat(keySource.Chunk(48).Select(t => Convert.ToHexString(t.Select(v => (byte)v).ToArray())).Order(StringComparer.Ordinal))}";
+            string key = ComputeModularEndpointKey(x, p);
             if (Attempted.Contains(key))
+            {
+                if (p > 2 && p != 4 && x.Length % Width == 0 && !HasStoredModularEndpoint(x.Length / Width, p, key) &&
+                    RememberAndTryMultiPrimeCrtLift(x, p, key) is { } resumedCrtProof)
+                {
+                    Lifts++;
+                    return resumedCrtProof;
+                }
                 return null;
+            }
             Attempted = Attempted.TakeLast(31).Append(key).ToArray();
-            Program.Save(Path.Combine(directory, $"field-{p}-{ModularHits}.json"), new { p, x });
+            if (!string.IsNullOrEmpty(directory))
+                Program.Save(Path.Combine(directory, $"field-{p}-{ModularHits}.json"), new { p, x });
             if (p == 2 && !RankBinary.Liftable(x, 4, out _, out _))
             {
                 Mod4Obstructed++;
@@ -306,6 +309,8 @@ internal static partial class RankGpu
                 return null;
             }
             Lifts++;
+            if (p > 2 && p != 4 && RememberAndTryMultiPrimeCrtLift(x, p, key) is { } crtProof)
+                return crtProof;
             var proof = LiftField(x, p == 4 ? 2 : p, out _, fromMod4: p == 4, publish: Publish);
             if (proof != null && !Exact(proof))
                 throw new InvalidDataException("Bad lift");
