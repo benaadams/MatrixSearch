@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
@@ -249,36 +250,93 @@ internal static partial class RankGpu
             repair = null;
             int k = BitOperations.PopCount(set);
             int n = x.Length / Width;
-            int[] goal = FieldResidual(x, p);
+            int[] goalArr = ArrayPool<int>.Shared.Rent(4096);
+            Span<int> goal = goalArr.AsSpan(0, 4096);
+            FieldResidual(x, p, goal);
             for (ulong it = set; it != 0; it &= it - 1)
                 FlatAddTerm(goal, x, BitOperations.TrailingZeroCount(it), p);
             int kept = n - k;
-            if (!goal.AsSpan().ContainsAnyExcept(0))
+            if (!goal.ContainsAnyExcept(0))
             {
+                ArrayPool<int>.Shared.Return(goalArr);
                 repair = new int[kept * Width];
                 FlatKeepProducts(x, set, repair, 0);
                 return FlatVerdict.Live;
             }
             FlatField prime = FlatField.Prime(p);
-            int[][] basis = new int[3][];
-            int[][] pivotColumns = new int[3][];
-            int[] dims = new int[3];
-            Span<int> pivots = stackalloc int[16];
-            for (int a = 0; a < 3; a++)
+            int[] basisFlat = ArrayPool<int>.Shared.Rent(3 * 256);
+            InlineBuf48<int> pivotColumnsFlat = default;
+            InlineBuf4<int> dims = default;
+            InlineBuf16<int> pivots = default;
+
+            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
             {
-                // Rows are the 256 fibres of mode a and columns its 16 coordinates: the row space is
-                // the mode span in reduced form, so the core coordinate of a leg is its pivot entry.
-                var span = new int[256 * 16];
-                for (int h = 0; h < 256; h++)
-                    for (int i = 0; i < 16; i++)
-                        span[h * 16 + i] = goal[Index47(a, i, h)];
-                dims[a] = FlatRref(prime, span, 256, 16, pivots);
-                basis[a] = span[..(dims[a] * 16)];
-                pivotColumns[a] = pivots[..dims[a]].ToArray();
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                byte[] spanBytesArr = ArrayPool<byte>.Shared.Rent(256 * 16);
+                Span<byte> spanBytes = spanBytesArr.AsSpan(0, 256 * 16);
+                for (int a = 0; a < 3; a++)
+                {
+                    if (a == 0)
+                    {
+                        for (int h = 0; h < 256; h++)
+                        {
+                            int dst = h << 4;
+                            for (int i = 0; i < 16; i++)
+                                spanBytes[dst + i] = (byte)goal[(i << 8) | h];
+                        }
+                    }
+                    else if (a == 1)
+                    {
+                        for (int h = 0; h < 256; h++)
+                        {
+                            int dst = h << 4;
+                            int hi = (h & 15) << 8;
+                            int lo = h >> 4;
+                            for (int i = 0; i < 16; i++)
+                                spanBytes[dst + i] = (byte)goal[hi | (i << 4) | lo];
+                        }
+                    }
+                    else
+                    {
+                        PrimeFieldSimd.NarrowCanonicalIntsToBytes(goal, spanBytes);
+                    }
+                    int dim = PrimeFieldSimd.RrefBytesBy16(spanBytes, 256, tbl, pivots);
+                    dims[a] = dim;
+                    int bBase = a << 8;
+                    int bCount = dim << 4;
+                    for (int idx = 0; idx < bCount; idx++)
+                        basisFlat[bBase + idx] = spanBytes[idx];
+                    int pBase = a << 4;
+                    for (int idx = 0; idx < dim; idx++)
+                        pivotColumnsFlat[pBase + idx] = pivots[idx];
+                }
+                ArrayPool<byte>.Shared.Return(spanBytesArr);
             }
-            int kStar = dims.Max();
+            else
+            {
+                int[] spanArr = ArrayPool<int>.Shared.Rent(256 * 16);
+                for (int a = 0; a < 3; a++)
+                {
+                    for (int h = 0; h < 256; h++)
+                        for (int i = 0; i < 16; i++)
+                            spanArr[h * 16 + i] = goal[Index47(a, i, h)];
+                    int dim = FlatRref(prime, spanArr, 256, 16, pivots);
+                    dims[a] = dim;
+                    Array.Copy(spanArr, 0, basisFlat, a << 8, dim << 4);
+                    int pBase = a << 4;
+                    for (int idx = 0; idx < dim; idx++)
+                        pivotColumnsFlat[pBase + idx] = pivots[idx];
+                }
+                ArrayPool<int>.Shared.Return(spanArr);
+            }
+
+            int kStar = Math.Max(dims[0], Math.Max(dims[1], dims[2]));
             if (kStar > k)
+            {
+                ArrayPool<int>.Shared.Return(basisFlat);
+                ArrayPool<int>.Shared.Return(goalArr);
                 return FlatVerdict.Dead;
+            }
             // Each mode whose other two spans have dimension k* is contracted in turn until one run is
             // decisive. The draws of a run depend on the drop set alone, so a verdict replays.
             var random = new Random(unchecked((int)FlatKey(HashFactors64(x), set, p)));
@@ -303,11 +361,13 @@ internal static partial class RankGpu
                     continue;
                 int width = dims[mode];
                 var core = new int[width * kStar * kStar];
+                int pModeBase = mode << 4, pFirstBase = first << 4, pSecondBase = second << 4;
+                int sMode = 8 - 4 * mode, sFirst = 8 - 4 * first, sSecond = 8 - 4 * second;
                 for (int i = 0; i < width; i++)
                     for (int j = 0; j < kStar; j++)
                         for (int l = 0; l < kStar; l++)
-                            core[(i * kStar + j) * kStar + l] = goal[(pivotColumns[mode][i] << (8 - 4 * mode)) +
-                                (pivotColumns[first][j] << (8 - 4 * first)) + (pivotColumns[second][l] << (8 - 4 * second))];
+                            core[(i * kStar + j) * kStar + l] = goal[(pivotColumnsFlat[pModeBase + i] << sMode) +
+                                (pivotColumnsFlat[pFirstBase + j] << sFirst) + (pivotColumnsFlat[pSecondBase + l] << sSecond)];
                 products.Clear();
                 outcome = FlatSolve(prime, core, width, kStar, kStar, null, random, extension == null ? FlatDraws : FlatPrimeDraws, products);
                 if (outcome == FlatOutcome.NoContraction && extension != null)
@@ -326,7 +386,11 @@ internal static partial class RankGpu
             // With k* < k the tensor may still have rank k* + 1 .. k with dependent legs.
             FlatVerdict unresolved = kStar < k ? FlatVerdict.Undecided : FlatVerdict.Dead;
             if (outcome == FlatOutcome.ExceedsRank && unresolved == FlatVerdict.Dead)
+            {
+                ArrayPool<int>.Shared.Return(basisFlat);
+                ArrayPool<int>.Shared.Return(goalArr);
                 return FlatVerdict.Dead;
+            }
             if (outcome != FlatOutcome.Solved)
             {
                 // When fewer than two modes reach k*, k* < k (including 17 <= k <= 27), or a
@@ -338,7 +402,9 @@ internal static partial class RankGpu
                     for (int j = 0; j < dims[1]; j++)
                         for (int l = 0; l < dims[2]; l++)
                             fullCore[(i * dims[1] + j) * dims[2] + l] =
-                                goal[(pivotColumns[0][i] << 8) + (pivotColumns[1][j] << 4) + pivotColumns[2][l]];
+                                goal[(pivotColumnsFlat[i] << 8) + (pivotColumnsFlat[16 + j] << 4) + pivotColumnsFlat[32 + l]];
+                ArrayPool<int>.Shared.Return(basisFlat);
+                ArrayPool<int>.Shared.Return(goalArr);
                 int coreSeed = unchecked((int)FlatKey(HashFactors64(x), set, p));
                 if (FlatCertifyCoreCompoundDead(fullCore, dims[0], dims[1], dims[2], p, k, coreSeed))
                     return FlatVerdict.Dead;
@@ -351,14 +417,21 @@ internal static partial class RankGpu
             }
             var candidate = new int[(kept + products.Count) * Width];
             FlatKeepProducts(x, set, candidate, 0);
+            var basisM0 = basisFlat.AsSpan(m0 << 8, 256);
+            var basisB = basisFlat.AsSpan(b << 8, 256);
+            var basisC = basisFlat.AsSpan(c << 8, 256);
             for (int s = 0; s < products.Count; s++)
             {
                 var product = products[s];
-                FlatExpandLeg(product, 0, d0, basis[m0], candidate.AsSpan((kept + s) * Width + 16 * m0, 16), p);
-                FlatExpandLeg(product, d0, kStar, basis[b], candidate.AsSpan((kept + s) * Width + 16 * b, 16), p);
-                FlatExpandLeg(product, d0 + kStar, kStar, basis[c], candidate.AsSpan((kept + s) * Width + 16 * c, 16), p);
+                FlatExpandLeg(product, 0, d0, basisM0, candidate.AsSpan((kept + s) * Width + 16 * m0, 16), p);
+                FlatExpandLeg(product, d0, kStar, basisB, candidate.AsSpan((kept + s) * Width + 16 * b, 16), p);
+                FlatExpandLeg(product, d0 + kStar, kStar, basisC, candidate.AsSpan((kept + s) * Width + 16 * c, 16), p);
             }
-            if (FieldResidual(candidate, p).AsSpan().ContainsAnyExcept(0))
+            ArrayPool<int>.Shared.Return(basisFlat);
+            FieldResidual(candidate, p, goal);
+            bool anyErr = goal.ContainsAnyExcept(0);
+            ArrayPool<int>.Shared.Return(goalArr);
+            if (anyErr)
                 return unresolved;
             repair = candidate;
             return FlatVerdict.Live;
@@ -685,13 +758,14 @@ internal static partial class RankGpu
         private static bool FlatRightInverse(FlatField f, int[] matrix, int t, int d2, out int matrixRank, int[] right)
         {
             int cols = d2 + t;
-            var aug = new int[t * cols];
+            int[] aug = ArrayPool<int>.Shared.Rent(t * cols);
+            Array.Clear(aug, 0, t * cols);
             for (int i = 0; i < t; i++)
             {
                 Array.Copy(matrix, i * d2, aug, i * cols, d2);
                 aug[i * cols + d2 + i] = 1;
             }
-            Span<int> pivots = stackalloc int[16];
+            InlineBuf16<int> pivots = default;
             int totalRank = FlatRref(f, aug, t, cols, pivots);
             matrixRank = 0;
             while (matrixRank < totalRank && pivots[matrixRank] < d2)
@@ -699,10 +773,14 @@ internal static partial class RankGpu
             // The identity block makes the augmented matrix full rank; T itself is full rank only when
             // every pivot sits in one of its columns.
             if (matrixRank < t)
+            {
+                ArrayPool<int>.Shared.Return(aug);
                 return false;
+            }
             Array.Clear(right);
             for (int s = 0; s < t; s++)
                 Array.Copy(aug, s * cols + d2, right, pivots[s] * t, t);
+            ArrayPool<int>.Shared.Return(aug);
             return true;
         }
 
@@ -815,28 +893,29 @@ internal static partial class RankGpu
         {
             int size = f.Size;
             int[] sub = f.Differences;
-            var found = new List<int>(t);
-            var shifted = new int[t * t];
-            Span<int> pivots = stackalloc int[16];
+            InlineBuf16<int> found = default;
+            int foundCount = 0;
+            int[] shifted = ArrayPool<int>.Shared.Rent(t * t);
+            InlineBuf16<int> pivots = default;
             int covered = 0;
             for (int lambda = 0; lambda < size; lambda++)
             {
+                Array.Copy(m, 0, shifted, 0, t * t);
                 for (int i = 0; i < t; i++)
-                {
-                    Array.Copy(m, i * t, shifted, i * t, t);
                     shifted[i * t + i] = sub[shifted[i * t + i] * size + lambda];
-                }
                 int nullity = t - FlatRref(f, shifted, t, t, pivots);
                 if (nullity == 0)
                     continue;
-                found.Add(lambda);
+                found[foundCount++] = lambda;
                 covered += nullity;
                 if (covered == t)
                 {
-                    roots = [.. found];
+                    ArrayPool<int>.Shared.Return(shifted);
+                    roots = ((ReadOnlySpan<int>)found)[..foundCount].ToArray();
                     return true;
                 }
             }
+            ArrayPool<int>.Shared.Return(shifted);
             roots = [];
             return false;
         }
@@ -911,8 +990,13 @@ internal static partial class RankGpu
 
         private static int FlatRank(FlatField f, int[] m, int rows, int cols)
         {
-            Span<int> pivots = stackalloc int[16];
-            return FlatRref(f, (int[])m.Clone(), rows, cols, pivots);
+            InlineBuf16<int> pivots = default;
+            int len = rows * cols;
+            int[] copy = ArrayPool<int>.Shared.Rent(len);
+            Array.Copy(m, 0, copy, 0, len);
+            int rk = FlatRref(f, copy, rows, cols, pivots);
+            ArrayPool<int>.Shared.Return(copy);
+            return rk;
         }
 
         // For a block of mode-0 rank 1: its mode-0 direction, scaled so that its first nonzero entry
@@ -955,7 +1039,7 @@ internal static partial class RankGpu
             return result;
         }
 
-        private static void FlatExpandLeg(int[] product, int offset, int count, int[] basis, Span<int> leg, int p)
+        private static void FlatExpandLeg(int[] product, int offset, int count, ReadOnlySpan<int> basis, Span<int> leg, int p)
         {
             leg.Clear();
             for (int r = 0; r < count; r++)
@@ -968,22 +1052,64 @@ internal static partial class RankGpu
             }
         }
 
-        private static void FlatAddTerm(int[] sum, int[] x, int t, int p)
+        private static void FlatAddTerm(Span<int> sum, int[] x, int t, int p)
         {
+            ReadOnlySpan<int> xSpan = x;
+            int baseT = Width * t;
+            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            {
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                byte[] mulMod = tbl.MulMod;
+                byte[] modP = tbl.ModP;
+                var aLeg = xSpan.Slice(baseT, 16);
+                var bLeg = xSpan.Slice(baseT + 16, 16);
+                var cLeg = xSpan.Slice(baseT + 32, 16);
+                uint maskA = PrimeFieldSimd.NonZeroMask16(aLeg);
+                if (maskA == 0)
+                    return;
+                uint maskB = PrimeFieldSimd.NonZeroMask16(bLeg);
+                if (maskB == 0)
+                    return;
+                uint maskC = PrimeFieldSimd.NonZeroMask16(cLeg);
+                if (maskC == 0)
+                    return;
+                for (uint ma = maskA; ma != 0; ma &= ma - 1)
+                {
+                    int i = BitOperations.TrailingZeroCount(ma);
+                    int aRow = aLeg[i] << 4;
+                    int iBase = i << 8;
+                    for (uint mb = maskB; mb != 0; mb &= mb - 1)
+                    {
+                        int j = BitOperations.TrailingZeroCount(mb);
+                        int ab = mulMod[aRow | bLeg[j]];
+                        if (ab == 0)
+                            continue;
+                        int abRow = ab << 4;
+                        int ijBase = iBase | (j << 4);
+                        for (uint mc = maskC; mc != 0; mc &= mc - 1)
+                        {
+                            int l = BitOperations.TrailingZeroCount(mc);
+                            int idx = ijBase | l;
+                            sum[idx] = modP[sum[idx] + mulMod[abRow | cLeg[l]]];
+                        }
+                    }
+                }
+                return;
+            }
             for (int i = 0; i < 16; i++)
             {
-                int a = x[Width * t + i];
+                int a = x[baseT + i];
                 if (a == 0)
                     continue;
                 for (int j = 0; j < 16; j++)
                 {
-                    int b = x[Width * t + 16 + j];
+                    int b = x[baseT + 16 + j];
                     if (b == 0)
                         continue;
                     int ab = a * b % p;
                     for (int l = 0; l < 16; l++)
                     {
-                        int c = x[Width * t + 32 + l];
+                        int c = x[baseT + 32 + l];
                         if (c != 0)
                             sum[256 * i + 16 * j + l] = (sum[256 * i + 16 * j + l] + ab * c) % p;
                     }
@@ -1004,21 +1130,31 @@ internal static partial class RankGpu
                     piv++;
                 if (piv == rows)
                     continue;
+                int rankOff = rank * cols;
                 if (piv != rank)
+                {
+                    int pivOff = piv * cols;
                     for (int j = col; j < cols; j++)
-                        (m[rank * cols + j], m[piv * cols + j]) = (m[piv * cols + j], m[rank * cols + j]);
-                int scale = inv[m[rank * cols + col]];
-                for (int j = col; j < cols; j++)
-                    m[rank * cols + j] = mul[m[rank * cols + j] * size + scale];
+                        (m[rankOff + j], m[pivOff + j]) = (m[pivOff + j], m[rankOff + j]);
+                }
+                int scale = inv[m[rankOff + col]];
+                if (scale != 1)
+                {
+                    int scaleRow = scale * size;
+                    for (int j = col; j < cols; j++)
+                        m[rankOff + j] = mul[scaleRow + m[rankOff + j]];
+                }
                 for (int i = 0; i < rows; i++)
                 {
                     if (i == rank)
                         continue;
-                    int factor = m[i * cols + col];
+                    int iOff = i * cols;
+                    int factor = m[iOff + col];
                     if (factor == 0)
                         continue;
+                    int factorRow = factor * size;
                     for (int j = col; j < cols; j++)
-                        m[i * cols + j] = sub[m[i * cols + j] * size + mul[factor * size + m[rank * cols + j]]];
+                        m[iOff + j] = sub[m[iOff + j] * size + mul[factorRow + m[rankOff + j]]];
                 }
                 pivots[rank++] = col;
             }

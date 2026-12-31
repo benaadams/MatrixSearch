@@ -1,5 +1,9 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 internal static partial class LiveRepair
 {
@@ -198,11 +202,12 @@ internal static partial class LiveRepair
         if (k < 2)
             return false;
         int limit = k * (k - 1) / 2;
-        int[] dims = [d0, d1, d2];
 
         for (int a = 0; a < 3; a++)
         {
-            int da = dims[a], dbFull = dims[(a + 1) % 3], dcFull = dims[(a + 2) % 3];
+            int da = a == 0 ? d0 : (a == 1 ? d1 : d2);
+            int dbFull = a == 0 ? d1 : (a == 1 ? d2 : d0);
+            int dcFull = a == 0 ? d2 : (a == 1 ? d0 : d1);
             int symRows = da * (da + 1) / 2;
             if (symRows <= limit || dbFull < 2 || dcFull < 2)
                 continue;
@@ -212,47 +217,65 @@ internal static partial class LiveRepair
             if (cols <= limit)
                 continue;
 
-            ulong[] mat = ArrayPool<ulong>.Shared.Rent(symRows * cols);
-            try
+            int viewLen = da * db * dc;
+            int[] viewArr = ArrayPool<int>.Shared.Rent(viewLen);
+            var view = viewArr.AsSpan(0, viewLen);
+            for (int i = 0; i < da; i++)
+                for (int j = 0; j < db; j++)
+                {
+                    int dstBase = (i * db + j) * dc;
+                    for (int l = 0; l < dc; l++)
+                        view[dstBase + l] = CoreEntry(core, d1, d2, a, i, j, l);
+                }
+
+            bool exceeded;
+            if (p >= 2 && p <= 15 && inv is not null)
             {
-                var span = mat.AsSpan(0, symRows * cols);
+                int stride = (cols + 31) & ~31;
+                ushort[] mat = ArrayPool<ushort>.Shared.Rent(symRows * stride);
+                var span = mat.AsSpan(0, symRows * stride);
+                int pSq = p * p;
+                int pSq2 = pSq << 1;
+                uint up = (uint)p;
+                uint um = 65536u / up;
                 int row = 0;
                 for (int i = 0; i < da; i++)
                 {
+                    int iBase = i * db * dc;
                     for (int ip = i; ip < da; ip++)
                     {
-                        int rowOff = row * cols;
+                        int ipBase = ip * db * dc;
+                        int rowOff = row * stride;
                         int colB = 0;
                         for (int j1 = 0; j1 < db; j1++)
                         {
+                            int r1 = iBase + j1 * dc, q1 = ipBase + j1 * dc;
                             for (int j2 = j1 + 1; j2 < db; j2++)
                             {
+                                int r2 = iBase + j2 * dc, q2 = ipBase + j2 * dc;
                                 int colBase = rowOff + colB * nc;
                                 int colC = 0;
                                 for (int l1 = 0; l1 < dc; l1++)
                                 {
-                                    long a11 = CoreEntry(core, d1, d2, a, i, j1, l1);
-                                    long a21 = CoreEntry(core, d1, d2, a, i, j2, l1);
+                                    int a11 = view[r1 + l1], a21 = view[r2 + l1];
                                     if (i == ip)
                                     {
                                         for (int l2 = l1 + 1; l2 < dc; l2++)
                                         {
-                                            long a12 = CoreEntry(core, d1, d2, a, i, j1, l2);
-                                            long a22 = CoreEntry(core, d1, d2, a, i, j2, l2);
-                                            span[colBase + colC++] = (ulong)ModP(a11 * a22 - a12 * a21, p);
+                                            uint raw = (uint)(a11 * view[r2 + l2] + pSq - view[r1 + l2] * a21);
+                                            uint rem = raw - ((raw * um) >> 16) * up;
+                                            span[colBase + colC++] = (ushort)(rem >= up ? rem - up : rem);
                                         }
                                     }
                                     else
                                     {
-                                        long b11 = CoreEntry(core, d1, d2, a, ip, j1, l1);
-                                        long b21 = CoreEntry(core, d1, d2, a, ip, j2, l1);
+                                        int b11 = view[q1 + l1], b21 = view[q2 + l1];
                                         for (int l2 = l1 + 1; l2 < dc; l2++)
                                         {
-                                            long a12 = CoreEntry(core, d1, d2, a, i, j1, l2);
-                                            long a22 = CoreEntry(core, d1, d2, a, i, j2, l2);
-                                            long b12 = CoreEntry(core, d1, d2, a, ip, j1, l2);
-                                            long b22 = CoreEntry(core, d1, d2, a, ip, j2, l2);
-                                            span[colBase + colC++] = (ulong)ModP(a11 * b22 - a12 * b21 + b11 * a22 - b12 * a21, p);
+                                            uint raw = (uint)(a11 * view[q2 + l2] + b11 * view[r2 + l2] + pSq2
+                                                - view[r1 + l2] * b21 - view[q1 + l2] * a21);
+                                            uint rem = raw - ((raw * um) >> 16) * up;
+                                            span[colBase + colC++] = (ushort)(rem >= up ? rem - up : rem);
                                         }
                                     }
                                 }
@@ -262,13 +285,116 @@ internal static partial class LiveRepair
                         row++;
                     }
                 }
-                if (ExceedsUlongRank(span, symRows, cols, p, limit, inv))
-                    return true;
+                exceeded = ExceedsUShortRank(span, symRows, cols, stride, p, limit, inv);
+                ArrayPool<ushort>.Shared.Return(mat);
             }
-            finally
+            else if (p <= 257 && inv is not null)
             {
+                int stride = (cols + 15) & ~15;
+                uint[] mat = ArrayPool<uint>.Shared.Rent(symRows * stride);
+                var span = mat.AsSpan(0, symRows * stride);
+                uint up = (uint)p;
+                ulong um = (1UL << 32) / up;
+                uint pSq = up * up, pSq2 = pSq << 1;
+                int row = 0;
+                for (int i = 0; i < da; i++)
+                {
+                    int iBase = i * db * dc;
+                    for (int ip = i; ip < da; ip++)
+                    {
+                        int ipBase = ip * db * dc;
+                        int rowOff = row * stride;
+                        int colB = 0;
+                        for (int j1 = 0; j1 < db; j1++)
+                        {
+                            int r1 = iBase + j1 * dc, q1 = ipBase + j1 * dc;
+                            for (int j2 = j1 + 1; j2 < db; j2++)
+                            {
+                                int r2 = iBase + j2 * dc, q2 = ipBase + j2 * dc;
+                                int colBase = rowOff + colB * nc;
+                                int colC = 0;
+                                for (int l1 = 0; l1 < dc; l1++)
+                                {
+                                    uint a11 = (uint)view[r1 + l1], a21 = (uint)view[r2 + l1];
+                                    if (i == ip)
+                                    {
+                                        for (int l2 = l1 + 1; l2 < dc; l2++)
+                                        {
+                                            uint raw = a11 * (uint)view[r2 + l2] + pSq - (uint)view[r1 + l2] * a21;
+                                            uint rem = raw - (uint)(((ulong)raw * um) >> 32) * up;
+                                            span[colBase + colC++] = rem >= up ? rem - up : rem;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        uint b11 = (uint)view[q1 + l1], b21 = (uint)view[q2 + l1];
+                                        for (int l2 = l1 + 1; l2 < dc; l2++)
+                                        {
+                                            uint raw = a11 * (uint)view[q2 + l2] + b11 * (uint)view[r2 + l2] + pSq2
+                                                - (uint)view[r1 + l2] * b21 - (uint)view[q1 + l2] * a21;
+                                            uint rem = raw - (uint)(((ulong)raw * um) >> 32) * up;
+                                            span[colBase + colC++] = rem >= up ? rem - up : rem;
+                                        }
+                                    }
+                                }
+                                colB++;
+                            }
+                        }
+                        row++;
+                    }
+                }
+                exceeded = ExceedsUInt32Rank(span, symRows, cols, stride, p, limit, inv);
+                ArrayPool<uint>.Shared.Return(mat);
+            }
+            else
+            {
+                ulong[] mat = ArrayPool<ulong>.Shared.Rent(symRows * cols);
+                var span = mat.AsSpan(0, symRows * cols);
+                int row = 0;
+                for (int i = 0; i < da; i++)
+                {
+                    int iBase = i * db * dc;
+                    for (int ip = i; ip < da; ip++)
+                    {
+                        int ipBase = ip * db * dc;
+                        int rowOff = row * cols;
+                        int colB = 0;
+                        for (int j1 = 0; j1 < db; j1++)
+                        {
+                            int r1 = iBase + j1 * dc, q1 = ipBase + j1 * dc;
+                            for (int j2 = j1 + 1; j2 < db; j2++)
+                            {
+                                int r2 = iBase + j2 * dc, q2 = ipBase + j2 * dc;
+                                int colBase = rowOff + colB * nc;
+                                int colC = 0;
+                                for (int l1 = 0; l1 < dc; l1++)
+                                {
+                                    long a11 = view[r1 + l1], a21 = view[r2 + l1];
+                                    if (i == ip)
+                                    {
+                                        for (int l2 = l1 + 1; l2 < dc; l2++)
+                                            span[colBase + colC++] = (ulong)ModP(a11 * view[r2 + l2] - (long)view[r1 + l2] * a21, p);
+                                    }
+                                    else
+                                    {
+                                        long b11 = view[q1 + l1], b21 = view[q2 + l1];
+                                        for (int l2 = l1 + 1; l2 < dc; l2++)
+                                            span[colBase + colC++] = (ulong)ModP(a11 * view[q2 + l2] - (long)view[r1 + l2] * b21
+                                                + b11 * view[r2 + l2] - (long)view[q1 + l2] * a21, p);
+                                    }
+                                }
+                                colB++;
+                            }
+                        }
+                        row++;
+                    }
+                }
+                exceeded = ExceedsUlongRank(span, symRows, cols, p, limit, inv);
                 ArrayPool<ulong>.Shared.Return(mat);
             }
+            ArrayPool<int>.Shared.Return(viewArr);
+            if (exceeded)
+                return true;
         }
         return false;
     }
@@ -276,87 +402,48 @@ internal static partial class LiveRepair
     private static bool TryExteriorCoreCut(int[] core, int d0, int d1, int d2, int p, int k,
         int m, int perTermRank, CoreExtBlock[] blocks, int nBlocks, int trials, int[]? inv, Random rng)
     {
-        int[] dims = [d0, d1, d2];
         int limit = perTermRank * k;
-        bool any = false;
-        for (int a = 0; a < 3; a++)
-            if (dims[a] >= m && nBlocks * Math.Min(dims[(a + 1) % 3], dims[(a + 2) % 3]) > limit)
-                any = true;
+        bool any = (d0 >= m && nBlocks * Math.Min(d1, d2) > limit)
+            || (d1 >= m && nBlocks * Math.Min(d2, d0) > limit)
+            || (d2 >= m && nBlocks * Math.Min(d0, d1) > limit);
         if (!any)
             return false;
 
         int maxDim = nBlocks * 16;
-        ulong[] buf = ArrayPool<ulong>.Shared.Rent(maxDim * maxDim);
-        int[] perm = new int[16];
-        int[] proj = new int[m * 16];
-        long[] slices = new long[m * 256];
-        ulong[] signed = new ulong[2 * m * 256];
-        try
+        Span<int> perm = stackalloc int[16];
+        Span<int> proj = stackalloc int[m * 16];
+        long[] slices = ArrayPool<long>.Shared.Rent(m * 256);
+
+        if (p >= 2 && p <= 15 && inv is not null)
         {
-            for (int a = 0; a < 3; a++)
+            int maxStride = (maxDim + 31) & ~31;
+            ushort[] buf = ArrayPool<ushort>.Shared.Rent(maxDim * maxStride);
+            ushort[] signed = ArrayPool<ushort>.Shared.Rent(2 * m * 256);
+            bool result = false;
+            for (int a = 0; a < 3 && !result; a++)
             {
-                int da = dims[a], db = dims[(a + 1) % 3], dc = dims[(a + 2) % 3];
+                int da = a == 0 ? d0 : (a == 1 ? d1 : d2);
+                int db = a == 0 ? d1 : (a == 1 ? d2 : d0);
+                int dc = a == 0 ? d2 : (a == 1 ? d0 : d1);
                 if (da < m)
                     continue;
                 int rows = nBlocks * db, cols = nBlocks * dc;
                 if (Math.Min(rows, cols) <= limit)
                     continue;
-
+                int stride = (cols + 31) & ~31;
                 int actualTrials = da == m ? 1 : trials;
                 int slArea = db * dc, slLen = m * slArea;
                 for (int tr = 0; tr < actualTrials; tr++)
                 {
-                    Array.Clear(proj, 0, m * da);
-                    if (da == m)
-                    {
-                        for (int s = 0; s < m; s++)
-                            proj[s * da + s] = 1;
-                    }
-                    else
-                    {
-                        for (int i = 0; i < da; i++)
-                            perm[i] = i;
-                        if (tr > 0)
-                            rng.Shuffle(perm.AsSpan(0, da));
-                        for (int s = 0; s < m; s++)
-                        {
-                            proj[s * da + perm[s]] = 1;
-                            for (int rem = m; rem < da; rem++)
-                                proj[s * da + perm[rem]] = rng.Next(p);
-                        }
-                    }
-
-                    Array.Clear(slices, 0, slLen);
-                    for (int i0 = 0; i0 < d0; i0++)
-                        for (int i1 = 0; i1 < d1; i1++)
-                        {
-                            int base01 = (i0 * d1 + i1) * d2;
-                            for (int i2 = 0; i2 < d2; i2++)
-                            {
-                                int val = core[base01 + i2];
-                                if (val == 0)
-                                    continue;
-                                int ca = a == 0 ? i0 : (a == 1 ? i1 : i2);
-                                int cb = a == 0 ? i1 : (a == 1 ? i2 : i0);
-                                int cc = a == 0 ? i2 : (a == 1 ? i0 : i1);
-                                int bc = cb * dc + cc;
-                                for (int s = 0; s < m; s++)
-                                {
-                                    int w = proj[s * da + ca];
-                                    if (w != 0)
-                                        slices[s * slArea + bc] += (long)w * val;
-                                }
-                            }
-                        }
-
+                    FillSatExteriorProjection(proj, perm, m, da, p, tr, rng);
+                    ProjectSatCoreSlices(core, d0, d1, d2, a, da, dc, m, slArea, proj, slices);
                     for (int h = 0; h < slLen; h++)
                     {
                         int v = ModP(slices[h], p);
-                        signed[h] = (ulong)v;
-                        signed[slLen + h] = (ulong)(v == 0 ? 0 : p - v);
+                        signed[h] = (ushort)v;
+                        signed[slLen + h] = (ushort)(v == 0 ? 0 : p - v);
                     }
-
-                    var mat = buf.AsSpan(0, rows * cols);
+                    var mat = buf.AsSpan(0, rows * stride);
                     mat.Clear();
                     for (int bi = 0; bi < blocks.Length; bi++)
                     {
@@ -364,18 +451,167 @@ internal static partial class LiveRepair
                         int srcBase = (blk.Neg ? slLen : 0) + blk.SliceIdx * slArea;
                         int rBase = blk.RowIdx * db, cBase = blk.ColIdx * dc;
                         for (int jb = 0; jb < db; jb++)
-                            signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * cols + cBase, dc));
+                            signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * stride + cBase, dc));
                     }
-                    if (ExceedsUlongRank(mat, rows, cols, p, limit, inv))
-                        return true;
+                    if (ExceedsUShortRank(mat, rows, cols, stride, p, limit, inv))
+                    {
+                        result = true;
+                        break;
+                    }
                 }
             }
-            return false;
+            ArrayPool<ushort>.Shared.Return(signed);
+            ArrayPool<ushort>.Shared.Return(buf);
+            ArrayPool<long>.Shared.Return(slices);
+            return result;
         }
-        finally
+
+        if (p <= 257 && inv is not null)
         {
-            ArrayPool<ulong>.Shared.Return(buf);
+            int maxStride = (maxDim + 15) & ~15;
+            uint[] buf = ArrayPool<uint>.Shared.Rent(maxDim * maxStride);
+            uint[] signed = ArrayPool<uint>.Shared.Rent(2 * m * 256);
+            bool result = false;
+            for (int a = 0; a < 3 && !result; a++)
+            {
+                int da = a == 0 ? d0 : (a == 1 ? d1 : d2);
+                int db = a == 0 ? d1 : (a == 1 ? d2 : d0);
+                int dc = a == 0 ? d2 : (a == 1 ? d0 : d1);
+                if (da < m)
+                    continue;
+                int rows = nBlocks * db, cols = nBlocks * dc;
+                if (Math.Min(rows, cols) <= limit)
+                    continue;
+                int stride = (cols + 15) & ~15;
+                int actualTrials = da == m ? 1 : trials;
+                int slArea = db * dc, slLen = m * slArea;
+                for (int tr = 0; tr < actualTrials; tr++)
+                {
+                    FillSatExteriorProjection(proj, perm, m, da, p, tr, rng);
+                    ProjectSatCoreSlices(core, d0, d1, d2, a, da, dc, m, slArea, proj, slices);
+                    for (int h = 0; h < slLen; h++)
+                    {
+                        int v = ModP(slices[h], p);
+                        signed[h] = (uint)v;
+                        signed[slLen + h] = (uint)(v == 0 ? 0 : p - v);
+                    }
+                    var mat = buf.AsSpan(0, rows * stride);
+                    mat.Clear();
+                    for (int bi = 0; bi < blocks.Length; bi++)
+                    {
+                        var blk = blocks[bi];
+                        int srcBase = (blk.Neg ? slLen : 0) + blk.SliceIdx * slArea;
+                        int rBase = blk.RowIdx * db, cBase = blk.ColIdx * dc;
+                        for (int jb = 0; jb < db; jb++)
+                            signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * stride + cBase, dc));
+                    }
+                    if (ExceedsUInt32Rank(mat, rows, cols, stride, p, limit, inv))
+                    {
+                        result = true;
+                        break;
+                    }
+                }
+            }
+            ArrayPool<uint>.Shared.Return(signed);
+            ArrayPool<uint>.Shared.Return(buf);
+            ArrayPool<long>.Shared.Return(slices);
+            return result;
         }
+
+        ulong[] bufU64 = ArrayPool<ulong>.Shared.Rent(maxDim * maxDim);
+        ulong[] signedU64 = ArrayPool<ulong>.Shared.Rent(2 * m * 256);
+        bool resU64 = false;
+        for (int a = 0; a < 3 && !resU64; a++)
+        {
+            int da = a == 0 ? d0 : (a == 1 ? d1 : d2);
+            int db = a == 0 ? d1 : (a == 1 ? d2 : d0);
+            int dc = a == 0 ? d2 : (a == 1 ? d0 : d1);
+            if (da < m)
+                continue;
+            int rows = nBlocks * db, cols = nBlocks * dc;
+            if (Math.Min(rows, cols) <= limit)
+                continue;
+            int actualTrials = da == m ? 1 : trials;
+            int slArea = db * dc, slLen = m * slArea;
+            for (int tr = 0; tr < actualTrials; tr++)
+            {
+                FillSatExteriorProjection(proj, perm, m, da, p, tr, rng);
+                ProjectSatCoreSlices(core, d0, d1, d2, a, da, dc, m, slArea, proj, slices);
+                for (int h = 0; h < slLen; h++)
+                {
+                    int v = ModP(slices[h], p);
+                    signedU64[h] = (ulong)v;
+                    signedU64[slLen + h] = (ulong)(v == 0 ? 0 : p - v);
+                }
+                var mat = bufU64.AsSpan(0, rows * cols);
+                mat.Clear();
+                for (int bi = 0; bi < blocks.Length; bi++)
+                {
+                    var blk = blocks[bi];
+                    int srcBase = (blk.Neg ? slLen : 0) + blk.SliceIdx * slArea;
+                    int rBase = blk.RowIdx * db, cBase = blk.ColIdx * dc;
+                    for (int jb = 0; jb < db; jb++)
+                        signedU64.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * cols + cBase, dc));
+                }
+                if (ExceedsUlongRank(mat, rows, cols, p, limit, inv))
+                {
+                    resU64 = true;
+                    break;
+                }
+            }
+        }
+        ArrayPool<ulong>.Shared.Return(signedU64);
+        ArrayPool<ulong>.Shared.Return(bufU64);
+        ArrayPool<long>.Shared.Return(slices);
+        return resU64;
+    }
+
+    private static void FillSatExteriorProjection(Span<int> proj, Span<int> perm, int m, int da, int p, int tr, Random rng)
+    {
+        proj[..(m * da)].Clear();
+        if (da == m)
+        {
+            for (int s = 0; s < m; s++)
+                proj[s * da + s] = 1;
+            return;
+        }
+        for (int i = 0; i < da; i++)
+            perm[i] = i;
+        if (tr > 0)
+            rng.Shuffle(perm[..da]);
+        for (int s = 0; s < m; s++)
+        {
+            proj[s * da + perm[s]] = 1;
+            for (int rem = m; rem < da; rem++)
+                proj[s * da + perm[rem]] = rng.Next(p);
+        }
+    }
+
+    private static void ProjectSatCoreSlices(int[] core, int d0, int d1, int d2, int a, int da, int dc,
+        int m, int slArea, ReadOnlySpan<int> proj, long[] slices)
+    {
+        Array.Clear(slices, 0, m * slArea);
+        for (int i0 = 0; i0 < d0; i0++)
+            for (int i1 = 0; i1 < d1; i1++)
+            {
+                int base01 = (i0 * d1 + i1) * d2;
+                for (int i2 = 0; i2 < d2; i2++)
+                {
+                    int val = core[base01 + i2];
+                    if (val == 0)
+                        continue;
+                    int ca = a == 0 ? i0 : (a == 1 ? i1 : i2);
+                    int cb = a == 0 ? i1 : (a == 1 ? i2 : i0);
+                    int cc = a == 0 ? i2 : (a == 1 ? i0 : i1);
+                    int bc = cb * dc + cc;
+                    for (int s = 0; s < m; s++)
+                    {
+                        int w = proj[s * da + ca];
+                        if (w != 0)
+                            slices[s * slArea + bc] += (long)w * val;
+                    }
+                }
+            }
     }
 
     private static bool TryPeelRankOneCoreSlice(int[] core, int d0, int d1, int d2, int p, int k, int seed, int[]? inv)
@@ -527,6 +763,493 @@ internal static partial class LiveRepair
             pivots[rk++] = col;
         }
         return rk;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<ushort> MulHiUShort512(Vector512<ushort> a, Vector512<ushort> b) =>
+        Avx512BW.MultiplyHigh(a, b);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ushort> MulHiUShort256(Vector256<ushort> a, Vector256<ushort> b) =>
+        Avx2.MultiplyHigh(a, b);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> MulHiUShort128(Vector128<ushort> a, Vector128<ushort> b)
+    {
+        if (Sse2.IsSupported)
+            return Sse2.MultiplyHigh(a, b);
+        var (aLo, aHi) = Vector128.Widen(a);
+        var (bLo, bHi) = Vector128.Widen(b);
+        return Vector128.Narrow(aLo * bLo >>> 16, aHi * bHi >>> 16);
+    }
+
+    [InlineArray(4)]
+    private struct SatBuf4<T>
+    {
+        private T _e0;
+    }
+
+    private static bool ExceedsUShortRank(Span<ushort> mat, int rows, int cols, int stride, int p, int limit, int[] inv)
+    {
+        if (Math.Min(rows, cols) <= limit)
+            return false;
+        uint up = (uint)p;
+        ushort magic = (ushort)(65536 / p);
+        uint um = magic;
+        int rank = 0;
+
+        for (int col = 0; col < cols; col++)
+        {
+            if (rank + (cols - col) <= limit)
+                return false;
+            if ((rank & 255) == 255)
+            {
+                int len = cols - col;
+                for (int r = rank; r < rows; r++)
+                {
+                    var row = mat.Slice(r * stride + col, len);
+                    int k = 0;
+                    if (Avx512BW.IsSupported && len >= 32)
+                    {
+                        var pVec = Vector512.Create((ushort)p);
+                        var mVec = Vector512.Create(magic);
+                        for (; k + 32 <= len; k += 32)
+                        {
+                            var v = Vector512.Create<ushort>(row[k..]);
+                            var rem = v - MulHiUShort512(v, mVec) * pVec;
+                            Vector512.Min(rem, rem - pVec).CopyTo(row[k..]);
+                        }
+                    }
+                    else if (Avx2.IsSupported && len >= 16)
+                    {
+                        var pVec = Vector256.Create((ushort)p);
+                        var mVec = Vector256.Create(magic);
+                        for (; k + 16 <= len; k += 16)
+                        {
+                            var v = Vector256.Create<ushort>(row[k..]);
+                            var rem = v - MulHiUShort256(v, mVec) * pVec;
+                            Vector256.Min(rem, rem - pVec).CopyTo(row[k..]);
+                        }
+                    }
+                    else if (Vector128.IsHardwareAccelerated && len >= 8)
+                    {
+                        var pVec = Vector128.Create((ushort)p);
+                        var mVec = Vector128.Create(magic);
+                        for (; k + 8 <= len; k += 8)
+                        {
+                            var v = Vector128.Create<ushort>(row[k..]);
+                            var rem = v - MulHiUShort128(v, mVec) * pVec;
+                            Vector128.Min(rem, rem - pVec).CopyTo(row[k..]);
+                        }
+                    }
+                    for (; k < len; k++)
+                    {
+                        uint v = row[k];
+                        uint rem = v - ((v * um) >> 16) * up;
+                        row[k] = (ushort)(rem >= up ? rem - up : rem);
+                    }
+                }
+            }
+
+            int piv = -1;
+            for (int r = rank; r < rows; r++)
+            {
+                int idx = r * stride + col;
+                uint v = mat[idx];
+                if (v >= up)
+                {
+                    v -= ((v * um) >> 16) * up;
+                    if (v >= up)
+                        v -= up;
+                    mat[idx] = (ushort)v;
+                }
+                if (v != 0 && piv < 0)
+                    piv = r;
+            }
+            if (piv < 0)
+                continue;
+            if (rank >= limit)
+                return true;
+
+            var pivRow = mat.Slice(rank * stride, cols);
+            if (piv != rank)
+            {
+                var srcRow = mat.Slice(piv * stride, cols);
+                for (int k = col; k < cols; k++)
+                    (srcRow[k], pivRow[k]) = (pivRow[k], srcRow[k]);
+            }
+            uint invPiv = (uint)inv[pivRow[col]];
+            pivRow[col] = 1;
+            int tailStart = col + 1;
+            int tailLen = cols - tailStart;
+            if (tailLen > 0)
+            {
+                var pivTail = pivRow.Slice(tailStart, tailLen);
+                for (int k = 0; k < pivTail.Length; k++)
+                {
+                    uint v = pivTail[k];
+                    if (v >= up)
+                    {
+                        v -= ((v * um) >> 16) * up;
+                        if (v >= up)
+                            v -= up;
+                    }
+                    uint prod = v * invPiv;
+                    uint rem = prod - ((prod * um) >> 16) * up;
+                    pivTail[k] = (ushort)(rem >= up ? rem - up : rem);
+                }
+
+                SatBuf4<int> bRows = default;
+                SatBuf4<ushort> bScales = default;
+                int bCount = 0;
+                for (int r = rank + 1; r < rows; r++)
+                {
+                    uint rc = mat[r * stride + col];
+                    if (rc == 0)
+                        continue;
+                    bRows[bCount] = r * stride + tailStart;
+                    bScales[bCount] = (ushort)(up - rc);
+                    bCount++;
+                    if (bCount == 4)
+                    {
+                        AddScaledUShort4Sat(pivTail,
+                            mat.Slice(bRows[0], tailLen), bScales[0],
+                            mat.Slice(bRows[1], tailLen), bScales[1],
+                            mat.Slice(bRows[2], tailLen), bScales[2],
+                            mat.Slice(bRows[3], tailLen), bScales[3]);
+                        bCount = 0;
+                    }
+                }
+                for (int b = 0; b < bCount; b++)
+                    AddScaledUShort1Sat(pivTail, mat.Slice(bRows[b], tailLen), bScales[b]);
+            }
+            rank++;
+        }
+        return false;
+    }
+
+    private static void AddScaledUShort4Sat(ReadOnlySpan<ushort> piv,
+        Span<ushort> r0, ushort s0, Span<ushort> r1, ushort s1,
+        Span<ushort> r2, ushort s2, Span<ushort> r3, ushort s3)
+    {
+        int len = piv.Length, k = 0;
+        if (Avx512BW.IsSupported && len >= 32)
+        {
+            int vecLen = len >> 5;
+            var vp = MemoryMarshal.Cast<ushort, Vector512<ushort>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r0)[..vecLen];
+            var v1 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r1)[..vecLen];
+            var v2 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r2)[..vecLen];
+            var v3 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r3)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            var vs1 = Vector512.Create(s1);
+            var vs2 = Vector512.Create(s2);
+            var vs3 = Vector512.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k = vecLen << 5;
+        }
+        if (Avx2.IsSupported && k + 16 <= len)
+        {
+            int vecLen = (len - k) >> 4;
+            var vp = MemoryMarshal.Cast<ushort, Vector256<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r3[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            var vs1 = Vector256.Create(s1);
+            var vs2 = Vector256.Create(s2);
+            var vs3 = Vector256.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 4;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<ushort, Vector128<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r3[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            var vs1 = Vector128.Create(s1);
+            var vs2 = Vector128.Create(s2);
+            var vs3 = Vector128.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 3;
+        }
+        for (; k < len; k++)
+        {
+            uint pv = piv[k];
+            r0[k] = (ushort)(r0[k] + pv * s0);
+            r1[k] = (ushort)(r1[k] + pv * s1);
+            r2[k] = (ushort)(r2[k] + pv * s2);
+            r3[k] = (ushort)(r3[k] + pv * s3);
+        }
+    }
+
+    private static void AddScaledUShort1Sat(ReadOnlySpan<ushort> piv, Span<ushort> r0, ushort s0)
+    {
+        int len = piv.Length, k = 0;
+        if (Avx512BW.IsSupported && len >= 32)
+        {
+            int vecLen = len >> 5;
+            var vp = MemoryMarshal.Cast<ushort, Vector512<ushort>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r0)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k = vecLen << 5;
+        }
+        if (Avx2.IsSupported && k + 16 <= len)
+        {
+            int vecLen = (len - k) >> 4;
+            var vp = MemoryMarshal.Cast<ushort, Vector256<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r0[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 4;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<ushort, Vector128<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r0[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 3;
+        }
+        for (; k < len; k++)
+            r0[k] = (ushort)(r0[k] + piv[k] * s0);
+    }
+
+    private static bool ExceedsUInt32Rank(Span<uint> mat, int rows, int cols, int stride, int p, int limit, int[] inv)
+    {
+        if (Math.Min(rows, cols) <= limit)
+            return false;
+        uint up = (uint)p;
+        ulong um = (1UL << 32) / up;
+        int rank = 0;
+        for (int col = 0; col < cols; col++)
+        {
+            if (rank + (cols - col) <= limit)
+                return false;
+            int piv = -1;
+            for (int r = rank; r < rows; r++)
+            {
+                int idx = r * stride + col;
+                uint v = mat[idx];
+                if (v >= up)
+                {
+                    v -= (uint)(((ulong)v * um) >> 32) * up;
+                    if (v >= up)
+                        v -= up;
+                    mat[idx] = v;
+                }
+                if (v != 0 && piv < 0)
+                    piv = r;
+            }
+            if (piv < 0)
+                continue;
+            if (rank >= limit)
+                return true;
+
+            var pivRow = mat.Slice(rank * stride, cols);
+            if (piv != rank)
+            {
+                var srcRow = mat.Slice(piv * stride, cols);
+                for (int k = col; k < cols; k++)
+                    (srcRow[k], pivRow[k]) = (pivRow[k], srcRow[k]);
+            }
+            uint invPiv = (uint)inv[(int)pivRow[col]];
+            pivRow[col] = 1;
+            int tailStart = col + 1;
+            int tailLen = cols - tailStart;
+            if (tailLen > 0)
+            {
+                var pivTail = pivRow.Slice(tailStart, tailLen);
+                for (int k = 0; k < pivTail.Length; k++)
+                {
+                    uint v = pivTail[k];
+                    if (v >= up)
+                    {
+                        v -= (uint)(((ulong)v * um) >> 32) * up;
+                        if (v >= up)
+                            v -= up;
+                    }
+                    uint prod = v * invPiv;
+                    uint rem = prod - (uint)(((ulong)prod * um) >> 32) * up;
+                    pivTail[k] = rem >= up ? rem - up : rem;
+                }
+
+                SatBuf4<int> bRows = default;
+                SatBuf4<uint> bScales = default;
+                int bCount = 0;
+                for (int r = rank + 1; r < rows; r++)
+                {
+                    uint rc = mat[r * stride + col];
+                    if (rc == 0)
+                        continue;
+                    bRows[bCount] = r * stride + tailStart;
+                    bScales[bCount] = up - rc;
+                    bCount++;
+                    if (bCount == 4)
+                    {
+                        AddScaledUInt32_4Sat(pivTail,
+                            mat.Slice(bRows[0], tailLen), bScales[0],
+                            mat.Slice(bRows[1], tailLen), bScales[1],
+                            mat.Slice(bRows[2], tailLen), bScales[2],
+                            mat.Slice(bRows[3], tailLen), bScales[3]);
+                        bCount = 0;
+                    }
+                }
+                for (int b = 0; b < bCount; b++)
+                    AddScaledUInt32_1Sat(pivTail, mat.Slice(bRows[b], tailLen), bScales[b]);
+            }
+            rank++;
+        }
+        return false;
+    }
+
+    private static void AddScaledUInt32_4Sat(ReadOnlySpan<uint> piv,
+        Span<uint> r0, uint s0, Span<uint> r1, uint s1,
+        Span<uint> r2, uint s2, Span<uint> r3, uint s3)
+    {
+        int len = piv.Length, k = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            int vecLen = len >> 4;
+            var vp = MemoryMarshal.Cast<uint, Vector512<uint>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector512<uint>>(r0)[..vecLen];
+            var v1 = MemoryMarshal.Cast<uint, Vector512<uint>>(r1)[..vecLen];
+            var v2 = MemoryMarshal.Cast<uint, Vector512<uint>>(r2)[..vecLen];
+            var v3 = MemoryMarshal.Cast<uint, Vector512<uint>>(r3)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            var vs1 = Vector512.Create(s1);
+            var vs2 = Vector512.Create(s2);
+            var vs3 = Vector512.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k = vecLen << 4;
+        }
+        if (Vector256.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<uint, Vector256<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector256<uint>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<uint, Vector256<uint>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<uint, Vector256<uint>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<uint, Vector256<uint>>(r3[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            var vs1 = Vector256.Create(s1);
+            var vs2 = Vector256.Create(s2);
+            var vs3 = Vector256.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 3;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 4 <= len)
+        {
+            int vecLen = (len - k) >> 2;
+            var vp = MemoryMarshal.Cast<uint, Vector128<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector128<uint>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<uint, Vector128<uint>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<uint, Vector128<uint>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<uint, Vector128<uint>>(r3[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            var vs1 = Vector128.Create(s1);
+            var vs2 = Vector128.Create(s2);
+            var vs3 = Vector128.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 2;
+        }
+        for (; k < len; k++)
+        {
+            uint pv = piv[k];
+            r0[k] += pv * s0;
+            r1[k] += pv * s1;
+            r2[k] += pv * s2;
+            r3[k] += pv * s3;
+        }
+    }
+
+    private static void AddScaledUInt32_1Sat(ReadOnlySpan<uint> piv, Span<uint> r0, uint s0)
+    {
+        int len = piv.Length, k = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            int vecLen = len >> 4;
+            var vp = MemoryMarshal.Cast<uint, Vector512<uint>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector512<uint>>(r0)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k = vecLen << 4;
+        }
+        if (Vector256.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<uint, Vector256<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector256<uint>>(r0[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 3;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 4 <= len)
+        {
+            int vecLen = (len - k) >> 2;
+            var vp = MemoryMarshal.Cast<uint, Vector128<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector128<uint>>(r0[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 2;
+        }
+        for (; k < len; k++)
+            r0[k] += piv[k] * s0;
     }
 
     private static bool ExceedsUlongRank(Span<ulong> mat, int rows, int cols, int p, int limit, int[]? inv)

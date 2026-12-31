@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -25,80 +27,243 @@ internal static partial class RankGpu
         // for each product t, chooses (s0, s1) in (F_p^*)^2 with s2 = (s0 * s1)^{-1} mod p
         // maximizing entries in {-1, 0, 1} mod p, tie-broken by minimum balanced L1 height
         // and canonical positive-first-nonzero sign orientation.
+        [SkipLocalsInit]
         internal static void CanonicalizeProductGaugeHeight(Span<int> x, int p)
         {
             if (p <= 2 || x.Length == 0 || x.Length % Width != 0)
                 return;
-            Span<int> inv = stackalloc int[p];
-            for (int v = 1; v < p; v++)
-                inv[v] = Reciprocal(v, p);
+            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            {
+                CanonicalizeProductGaugeHeightSmall(x, PrimeFieldSimd.GetSmallTable(p));
+                return;
+            }
+            CanonicalizeProductGaugeHeightGeneral(x, p);
+        }
+
+        [SkipLocalsInit]
+        private static void CanonicalizeProductGaugeHeightSmall(Span<int> x, PrimeFieldSimd.SmallModTable tbl)
+        {
+            int p = tbl.P;
+            int halfP = p >> 1;
+            byte[] inv = tbl.Inv;
+            byte[] mulMod = tbl.MulMod;
+            InlineBuf16<byte> balH = default;
+            InlineBuf16<byte> isUnit = default;
+            for (int v = 0; v < p; v++)
+            {
+                int bv = v <= halfP ? v : p - v;
+                balH[v] = (byte)bv;
+                isUnit[v] = (byte)(bv <= 1 ? 1 : 0);
+            }
+
+            InlineBuf48<byte> uTbl = default, hTbl = default, lTbl = default;
+            InlineBuf48<byte> norm = default;
+            InlineBuf16<byte> nz = default;
 
             int rank = x.Length / Width;
             for (int t = 0; t < rank; t++)
             {
                 int baseT = Width * t;
-                int bestS0 = 1, bestS1 = 1;
-                int bestUnitCount = -1, bestHeight = int.MaxValue, bestPosLead = -1;
-
-                for (int s0 = 1; s0 < p; s0++)
+                for (int leg = 0; leg < 3; leg++)
                 {
-                    int h0 = 0, u0 = 0, lead0 = 0;
+                    int off = baseT + (leg << 4);
+                    int nzCount = 0;
+                    int firstVal = 0;
                     for (int c = 0; c < 16; c++)
                     {
-                        int v = Mod(x[baseT + c], p) * s0 % p;
-                        if (lead0 == 0 && v != 0)
-                            lead0 = v <= p / 2 ? 2 : 1;
-                        int bv = Math.Min(v, p - v);
-                        h0 += bv;
-                        if (bv <= 1)
-                            u0++;
+                        int raw = x[off + c];
+                        byte v = (uint)raw < (uint)p ? (byte)raw : (byte)Mod(raw, p);
+                        norm[(leg << 4) + c] = v;
+                        if (v != 0)
+                        {
+                            if (firstVal == 0)
+                                firstVal = v;
+                            nz[nzCount++] = v;
+                        }
                     }
+                    int zeros = 16 - nzCount;
+                    int tOff = leg << 4;
+                    for (int s = 1; s < p; s++)
+                    {
+                        int sRow = s << 4;
+                        int u = zeros, h = 0;
+                        for (int k = 0; k < nzCount; k++)
+                        {
+                            int sv = mulMod[sRow | nz[k]];
+                            h += balH[sv];
+                            u += isUnit[sv];
+                        }
+                        uTbl[tOff + s] = (byte)u;
+                        hTbl[tOff + s] = (byte)h;
+                        lTbl[tOff + s] = firstVal == 0 ? (byte)0 : (byte)(mulMod[sRow | firstVal] <= halfP ? 2 : 1);
+                    }
+                }
 
+                int bestS0 = 1, bestS1 = 1, bestS2 = 1;
+                int bestUnitCount = -1, bestHeight = int.MaxValue, bestPosLead = -1;
+                for (int s0 = 1; s0 < p; s0++)
+                {
+                    int s0Row = s0 << 4;
+                    int u0v = uTbl[s0], h0v = hTbl[s0], l0Shifted = lTbl[s0] << 4;
                     for (int s1 = 1; s1 < p; s1++)
                     {
-                        int s2 = inv[s0 * s1 % p];
-                        int h = h0, u = u0, lead1 = 0, lead2 = 0;
-                        for (int c = 0; c < 16; c++)
-                        {
-                            int v1 = Mod(x[baseT + 16 + c], p) * s1 % p;
-                            if (lead1 == 0 && v1 != 0)
-                                lead1 = v1 <= p / 2 ? 2 : 1;
-                            int bv1 = Math.Min(v1, p - v1);
-                            h += bv1;
-                            if (bv1 <= 1)
-                                u++;
-
-                            int v2 = Mod(x[baseT + 32 + c], p) * s2 % p;
-                            if (lead2 == 0 && v2 != 0)
-                                lead2 = v2 <= p / 2 ? 2 : 1;
-                            int bv2 = Math.Min(v2, p - v2);
-                            h += bv2;
-                            if (bv2 <= 1)
-                                u++;
-                        }
-                        int posLead = (lead0 << 4) | (lead1 << 2) | lead2;
+                        int s2 = inv[mulMod[s0Row | s1]];
+                        int u = u0v + uTbl[16 + s1] + uTbl[32 + s2];
+                        if (u < bestUnitCount)
+                            continue;
+                        int h = h0v + hTbl[16 + s1] + hTbl[32 + s2];
+                        if (u == bestUnitCount && h > bestHeight)
+                            continue;
+                        int posLead = l0Shifted | (lTbl[16 + s1] << 2) | lTbl[32 + s2];
                         if (u > bestUnitCount ||
-                            (u == bestUnitCount && (h < bestHeight ||
-                                (h == bestHeight && (posLead > bestPosLead ||
-                                    (posLead == bestPosLead && CompareScaledProductLex(x.Slice(baseT, Width), p, s0, s1, s2, bestS0, bestS1, inv[bestS0 * bestS1 % p]) < 0))))))
+                            h < bestHeight ||
+                            posLead > bestPosLead ||
+                            (posLead == bestPosLead && CompareScaledNormLex(norm, mulMod, s0, s1, s2, bestS0, bestS1, bestS2) < 0))
                         {
                             bestUnitCount = u;
                             bestHeight = h;
                             bestPosLead = posLead;
                             bestS0 = s0;
                             bestS1 = s1;
+                            bestS2 = s2;
                         }
                     }
                 }
 
-                int bestS2 = inv[bestS0 * bestS1 % p];
+                if (bestS0 == 1 && bestS1 == 1 && bestS2 == 1)
+                    continue;
+                int b0Row = bestS0 << 4, b1Row = bestS1 << 4, b2Row = bestS2 << 4;
+                for (int c = 0; c < 16; c++)
+                {
+                    x[baseT + c] = mulMod[b0Row | norm[c]];
+                    x[baseT + 16 + c] = mulMod[b1Row | norm[16 + c]];
+                    x[baseT + 32 + c] = mulMod[b2Row | norm[32 + c]];
+                }
+            }
+
+            static int CompareScaledNormLex(ReadOnlySpan<byte> norm, byte[] mulMod,
+                int a0, int a1, int a2, int b0, int b1, int b2)
+            {
+                int a0R = a0 << 4, b0R = b0 << 4;
+                for (int c = 0; c < 16; c++)
+                {
+                    byte nc = norm[c];
+                    int va = mulMod[a0R | nc], vb = mulMod[b0R | nc];
+                    if (va != vb)
+                        return va - vb;
+                }
+                int a1R = a1 << 4, b1R = b1 << 4;
+                for (int c = 0; c < 16; c++)
+                {
+                    byte nc = norm[16 + c];
+                    int va = mulMod[a1R | nc], vb = mulMod[b1R | nc];
+                    if (va != vb)
+                        return va - vb;
+                }
+                int a2R = a2 << 4, b2R = b2 << 4;
+                for (int c = 0; c < 16; c++)
+                {
+                    byte nc = norm[32 + c];
+                    int va = mulMod[a2R | nc], vb = mulMod[b2R | nc];
+                    if (va != vb)
+                        return va - vb;
+                }
+                return 0;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void CanonicalizeProductGaugeHeightGeneral(Span<int> x, int p)
+        {
+            int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
+            int[]? invArr = cachedInv is null ? new int[p] : null;
+            if (invArr is not null)
+                for (int v = 1; v < p; v++)
+                    invArr[v] = Reciprocal(v, p);
+            ReadOnlySpan<int> inv = cachedInv ?? invArr!;
+
+            int halfP = p >> 1;
+            int[] uTbl = new int[3 * p];
+            int[] hTbl = new int[3 * p];
+            int[] lTbl = new int[3 * p];
+            InlineBuf48<int> norm = default;
+            InlineBuf16<int> nz = default;
+
+            int rank = x.Length / Width;
+            for (int t = 0; t < rank; t++)
+            {
+                int baseT = Width * t;
+                for (int leg = 0; leg < 3; leg++)
+                {
+                    int off = baseT + (leg << 4);
+                    int nzCount = 0, firstVal = 0;
+                    for (int c = 0; c < 16; c++)
+                    {
+                        int v = Mod(x[off + c], p);
+                        norm[(leg << 4) + c] = v;
+                        if (v != 0)
+                        {
+                            if (firstVal == 0)
+                                firstVal = v;
+                            nz[nzCount++] = v;
+                        }
+                    }
+                    int zeros = 16 - nzCount;
+                    int tOff = leg * p;
+                    for (int s = 1; s < p; s++)
+                    {
+                        int u = zeros, h = 0;
+                        for (int k = 0; k < nzCount; k++)
+                        {
+                            int sv = (int)((long)nz[k] * s % p);
+                            int bv = sv <= halfP ? sv : p - sv;
+                            h += bv;
+                            if (bv <= 1)
+                                u++;
+                        }
+                        uTbl[tOff + s] = u;
+                        hTbl[tOff + s] = h;
+                        lTbl[tOff + s] = firstVal == 0 ? 0 : ((int)((long)firstVal * s % p) <= halfP ? 2 : 1);
+                    }
+                }
+
+                int bestS0 = 1, bestS1 = 1, bestS2 = 1;
+                int bestUnitCount = -1, bestHeight = int.MaxValue, bestPosLead = -1;
+                for (int s0 = 1; s0 < p; s0++)
+                {
+                    int u0v = uTbl[s0], h0v = hTbl[s0], l0Shifted = lTbl[s0] << 4;
+                    for (int s1 = 1; s1 < p; s1++)
+                    {
+                        int s2 = inv[(int)((long)s0 * s1 % p)];
+                        int u = u0v + uTbl[p + s1] + uTbl[2 * p + s2];
+                        if (u < bestUnitCount)
+                            continue;
+                        int h = h0v + hTbl[p + s1] + hTbl[2 * p + s2];
+                        if (u == bestUnitCount && h > bestHeight)
+                            continue;
+                        int posLead = l0Shifted | (lTbl[p + s1] << 2) | lTbl[2 * p + s2];
+                        if (u > bestUnitCount ||
+                            h < bestHeight ||
+                            posLead > bestPosLead ||
+                            (posLead == bestPosLead && CompareScaledProductLex(norm, p, s0, s1, s2, bestS0, bestS1, bestS2) < 0))
+                        {
+                            bestUnitCount = u;
+                            bestHeight = h;
+                            bestPosLead = posLead;
+                            bestS0 = s0;
+                            bestS1 = s1;
+                            bestS2 = s2;
+                        }
+                    }
+                }
+
                 if (bestS0 == 1 && bestS1 == 1 && bestS2 == 1)
                     continue;
                 for (int c = 0; c < 16; c++)
                 {
-                    x[baseT + c] = Mod(x[baseT + c], p) * bestS0 % p;
-                    x[baseT + 16 + c] = Mod(x[baseT + 16 + c], p) * bestS1 % p;
-                    x[baseT + 32 + c] = Mod(x[baseT + 32 + c], p) * bestS2 % p;
+                    x[baseT + c] = (int)((long)norm[c] * bestS0 % p);
+                    x[baseT + 16 + c] = (int)((long)norm[16 + c] * bestS1 % p);
+                    x[baseT + 32 + c] = (int)((long)norm[32 + c] * bestS2 % p);
                 }
             }
 
@@ -111,8 +276,8 @@ internal static partial class RankGpu
                     int off = 16 * leg;
                     for (int c = 0; c < 16; c++)
                     {
-                        int va = Mod(term[off + c], mod) * sa % mod;
-                        int vb = Mod(term[off + c], mod) * sb % mod;
+                        int va = (int)((long)term[off + c] * sa % mod);
+                        int vb = (int)((long)term[off + c] * sb % mod);
                         if (va != vb)
                             return va.CompareTo(vb);
                     }
@@ -121,49 +286,152 @@ internal static partial class RankGpu
             }
         }
 
+        [SkipLocalsInit]
         internal static int ComputeGaugeCanonicalHeight(ReadOnlySpan<int> x, int p)
         {
             if (p <= 2 || x.Length == 0 || x.Length % Width != 0)
                 return ComputeBalancedFactorHeight(x, p);
-            Span<int> inv = stackalloc int[p];
-            for (int v = 1; v < p; v++)
-                inv[v] = Reciprocal(v, p);
+            if (p <= PrimeFieldSimd.MaxSmallModulus)
+                return ComputeGaugeCanonicalHeightSmall(x, PrimeFieldSimd.GetSmallTable(p));
+            return ComputeGaugeCanonicalHeightGeneral(x, p);
+        }
+
+        [SkipLocalsInit]
+        private static int ComputeGaugeCanonicalHeightSmall(ReadOnlySpan<int> x, PrimeFieldSimd.SmallModTable tbl)
+        {
+            int p = tbl.P;
+            int halfP = p >> 1;
+            byte[] inv = tbl.Inv;
+            byte[] mulMod = tbl.MulMod;
+            InlineBuf16<byte> balH = default;
+            InlineBuf16<byte> isUnit = default;
+            for (int v = 0; v < p; v++)
+            {
+                int bv = v <= halfP ? v : p - v;
+                balH[v] = (byte)bv;
+                isUnit[v] = (byte)(bv <= 1 ? 1 : 0);
+            }
+
+            InlineBuf48<byte> uTbl = default, hTbl = default;
+            InlineBuf16<byte> nz = default;
 
             int rank = x.Length / Width;
             int totalHeight = 0;
             for (int t = 0; t < rank; t++)
             {
                 int baseT = Width * t;
+                for (int leg = 0; leg < 3; leg++)
+                {
+                    int off = baseT + (leg << 4);
+                    int nzCount = 0;
+                    for (int c = 0; c < 16; c++)
+                    {
+                        int raw = x[off + c];
+                        byte v = (uint)raw < (uint)p ? (byte)raw : (byte)Mod(raw, p);
+                        if (v != 0)
+                            nz[nzCount++] = v;
+                    }
+                    int zeros = 16 - nzCount;
+                    int tOff = leg << 4;
+                    for (int s = 1; s < p; s++)
+                    {
+                        int sRow = s << 4;
+                        int u = zeros, h = 0;
+                        for (int k = 0; k < nzCount; k++)
+                        {
+                            int sv = mulMod[sRow | nz[k]];
+                            h += balH[sv];
+                            u += isUnit[sv];
+                        }
+                        uTbl[tOff + s] = (byte)u;
+                        hTbl[tOff + s] = (byte)h;
+                    }
+                }
+
                 int bestUnitCount = -1, bestHeight = int.MaxValue;
                 for (int s0 = 1; s0 < p; s0++)
                 {
-                    int h0 = 0, u0 = 0;
-                    for (int c = 0; c < 16; c++)
-                    {
-                        int v = Mod(x[baseT + c], p) * s0 % p;
-                        int bv = Math.Min(v, p - v);
-                        h0 += bv;
-                        if (bv <= 1)
-                            u0++;
-                    }
+                    int s0Row = s0 << 4;
+                    int u0v = uTbl[s0], h0v = hTbl[s0];
                     for (int s1 = 1; s1 < p; s1++)
                     {
-                        int s2 = inv[s0 * s1 % p];
-                        int h = h0, u = u0;
-                        for (int c = 0; c < 16; c++)
+                        int s2 = inv[mulMod[s0Row | s1]];
+                        int u = u0v + uTbl[16 + s1] + uTbl[32 + s2];
+                        if (u < bestUnitCount)
+                            continue;
+                        int h = h0v + hTbl[16 + s1] + hTbl[32 + s2];
+                        if (u > bestUnitCount || h < bestHeight)
                         {
-                            int v1 = Mod(x[baseT + 16 + c], p) * s1 % p;
-                            int bv1 = Math.Min(v1, p - v1);
-                            h += bv1;
-                            if (bv1 <= 1)
-                                u++;
-                            int v2 = Mod(x[baseT + 32 + c], p) * s2 % p;
-                            int bv2 = Math.Min(v2, p - v2);
-                            h += bv2;
-                            if (bv2 <= 1)
+                            bestUnitCount = u;
+                            bestHeight = h;
+                        }
+                    }
+                }
+                totalHeight += bestHeight;
+            }
+            return totalHeight;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int ComputeGaugeCanonicalHeightGeneral(ReadOnlySpan<int> x, int p)
+        {
+            int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
+            int[]? invArr = cachedInv is null ? new int[p] : null;
+            if (invArr is not null)
+                for (int v = 1; v < p; v++)
+                    invArr[v] = Reciprocal(v, p);
+            ReadOnlySpan<int> inv = cachedInv ?? invArr!;
+
+            int halfP = p >> 1;
+            int[] uTbl = new int[3 * p];
+            int[] hTbl = new int[3 * p];
+            InlineBuf16<int> nz = default;
+
+            int rank = x.Length / Width;
+            int totalHeight = 0;
+            for (int t = 0; t < rank; t++)
+            {
+                int baseT = Width * t;
+                for (int leg = 0; leg < 3; leg++)
+                {
+                    int off = baseT + (leg << 4);
+                    int nzCount = 0;
+                    for (int c = 0; c < 16; c++)
+                    {
+                        int v = Mod(x[off + c], p);
+                        if (v != 0)
+                            nz[nzCount++] = v;
+                    }
+                    int zeros = 16 - nzCount;
+                    int tOff = leg * p;
+                    for (int s = 1; s < p; s++)
+                    {
+                        int u = zeros, h = 0;
+                        for (int k = 0; k < nzCount; k++)
+                        {
+                            int sv = (int)((long)nz[k] * s % p);
+                            int bv = sv <= halfP ? sv : p - sv;
+                            h += bv;
+                            if (bv <= 1)
                                 u++;
                         }
-                        if (u > bestUnitCount || (u == bestUnitCount && h < bestHeight))
+                        uTbl[tOff + s] = u;
+                        hTbl[tOff + s] = h;
+                    }
+                }
+
+                int bestUnitCount = -1, bestHeight = int.MaxValue;
+                for (int s0 = 1; s0 < p; s0++)
+                {
+                    int u0v = uTbl[s0], h0v = hTbl[s0];
+                    for (int s1 = 1; s1 < p; s1++)
+                    {
+                        int s2 = inv[(int)((long)s0 * s1 % p)];
+                        int u = u0v + uTbl[p + s1] + uTbl[2 * p + s2];
+                        if (u < bestUnitCount)
+                            continue;
+                        int h = h0v + hTbl[p + s1] + hTbl[2 * p + s2];
+                        if (u > bestUnitCount || h < bestHeight)
                         {
                             bestUnitCount = u;
                             bestHeight = h;

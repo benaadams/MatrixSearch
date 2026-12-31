@@ -171,10 +171,19 @@ internal static partial class RankGpu
             Span<int> pivots = stackalloc int[3];
             Span<int> qScales = stackalloc int[3];
             Span<int> resBuf = stackalloc int[4];
+            Span<long> crtWeights = stackalloc long[4];
+            Span<int> invPivs = stackalloc int[4];
             Span<int> ratios = stackalloc int[16];
             Span<int> candL = stackalloc int[16];
             if (k > 4)
                 return false;
+
+            for (int pi = 0; pi < k; pi++)
+            {
+                int p = primes[pi];
+                int mi = m / p;
+                crtWeights[pi] = (long)mi * CoprimeModInverse(mi % p, p);
+            }
 
             long legScoreSum = 0;
             int maxQ = Math.Min(48, (m - 1) / 2);
@@ -191,11 +200,13 @@ internal static partial class RankGpu
                     bool allNz = true;
                     for (int pi = 0; pi < k; pi++)
                     {
-                        if (Mod(prodModPrimes[pi][16 * a + cPiv], primes[pi]) == 0)
+                        int pivVal = Mod(prodModPrimes[pi][16 * a + cPiv], primes[pi]);
+                        if (pivVal == 0)
                         {
                             allNz = false;
                             break;
                         }
+                        invPivs[pi] = CoprimeModInverse(pivVal, primes[pi]);
                     }
                     if (!allNz)
                         continue;
@@ -203,13 +214,15 @@ internal static partial class RankGpu
 
                     for (int c = 0; c < 16; c++)
                     {
+                        long acc = 0;
                         for (int pi = 0; pi < k; pi++)
                         {
                             int p = primes[pi];
-                            int invPiv = CoprimeModInverse(prodModPrimes[pi][16 * a + cPiv], p);
-                            resBuf[pi] = Mod(prodModPrimes[pi][16 * a + c], p) * invPiv % p;
+                            int r = Mod(prodModPrimes[pi][16 * a + c], p) * invPivs[pi] % p;
+                            acc += r * crtWeights[pi];
                         }
-                        ratios[c] = CombineCrtResidues(resBuf[..k], primes, out _);
+                        int combined = (int)(acc % m);
+                        ratios[c] = combined < 0 ? combined + m : combined;
                     }
 
                     for (int q = 1; q <= maxQ; q++)

@@ -1093,6 +1093,1089 @@ internal static class PrimeFieldSimd
                 return i;
         return -1;
     }
+
+    /// <summary>Returns the index of the first nonzero byte in a 256-byte span, or <c>-1</c> if all zero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int FirstNonZeroByte256(ReadOnlySpan<byte> row)
+    {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var z = Vector512<byte>.Zero;
+            for (int o = 0; o < 256; o += 64)
+            {
+                ulong nz = ~Vector512.Equals(Vector512.Create<byte>(row[o..]), z).ExtractMostSignificantBits();
+                if (nz != 0)
+                    return o + BitOperations.TrailingZeroCount(nz);
+            }
+            return -1;
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var z = Vector256<byte>.Zero;
+            for (int o = 0; o < 256; o += 32)
+            {
+                uint nz = ~Vector256.Equals(Vector256.Create<byte>(row[o..]), z).ExtractMostSignificantBits();
+                if (nz != 0)
+                    return o + BitOperations.TrailingZeroCount(nz);
+            }
+            return -1;
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var z = Vector128<byte>.Zero;
+            for (int o = 0; o < 256; o += 16)
+            {
+                uint nz = (~Vector128.Equals(Vector128.Create<byte>(row[o..]), z).ExtractMostSignificantBits()) & 0xFFFFu;
+                if (nz != 0)
+                    return o + BitOperations.TrailingZeroCount(nz);
+            }
+            return -1;
+        }
+        for (int i = 0; i < 256; i++)
+            if (row[i] != 0)
+                return i;
+        return -1;
+    }
+
+    /// <summary>
+    /// Computes the exact rank of a 16x256 canonical byte matrix over F_p (<c>2 &lt;= p &lt;= 15</c>)
+    /// in place using row-echelon elimination across 256-byte rows.
+    /// </summary>
+    internal static int RowRankBytes16x256(Span<byte> mat, SmallModTable tbl)
+    {
+        byte[] inv = tbl.Inv;
+        int rank = 0;
+
+        if (Avx512BW.IsSupported)
+        {
+            var mod512 = tbl.Mod512;
+            var mulLut512 = tbl.MulLut512;
+            var negLut512 = tbl.NegMulLut512;
+            var vMat = MemoryMarshal.Cast<byte, Vector512<byte>>(mat);
+            for (int r = 0; r < 16; r++)
+            {
+                var rSpan = mat.Slice(r << 8, 256);
+                int col = FirstNonZeroByte256(rSpan);
+                if (col < 0)
+                    continue;
+                rank++;
+                if (r == 15)
+                    break;
+                int vStart = col >> 6;
+                int rVecBase = r << 2;
+                int scale = inv[rSpan[col]];
+                if (scale != 1)
+                {
+                    var lut = mulLut512[scale];
+                    for (int o = vStart; o < 4; o++)
+                        vMat[rVecBase + o] = Avx512BW.Shuffle(lut, vMat[rVecBase + o]);
+                }
+                for (int r2 = r + 1; r2 < 16; r2++)
+                {
+                    int f = mat[(r2 << 8) + col];
+                    if (f == 0)
+                        continue;
+                    var negLut = negLut512[f];
+                    int dVecBase = r2 << 2;
+                    for (int o = vStart; o < 4; o++)
+                    {
+                        var sum = vMat[dVecBase + o] + Avx512BW.Shuffle(negLut, vMat[rVecBase + o]);
+                        vMat[dVecBase + o] = Vector512.Min(sum, sum - mod512);
+                    }
+                }
+            }
+            return rank;
+        }
+
+        if (Avx2.IsSupported)
+        {
+            var mod256 = tbl.Mod256;
+            var mulLut256 = tbl.MulLut256;
+            var negLut256 = tbl.NegMulLut256;
+            var vMat = MemoryMarshal.Cast<byte, Vector256<byte>>(mat);
+            for (int r = 0; r < 16; r++)
+            {
+                var rSpan = mat.Slice(r << 8, 256);
+                int col = FirstNonZeroByte256(rSpan);
+                if (col < 0)
+                    continue;
+                rank++;
+                if (r == 15)
+                    break;
+                int vStart = col >> 5;
+                int rVecBase = r << 3;
+                int scale = inv[rSpan[col]];
+                if (scale != 1)
+                {
+                    var lut = mulLut256[scale];
+                    for (int o = vStart; o < 8; o++)
+                        vMat[rVecBase + o] = Avx2.Shuffle(lut, vMat[rVecBase + o]);
+                }
+                for (int r2 = r + 1; r2 < 16; r2++)
+                {
+                    int f = mat[(r2 << 8) + col];
+                    if (f == 0)
+                        continue;
+                    var negLut = negLut256[f];
+                    int dVecBase = r2 << 3;
+                    for (int o = vStart; o < 8; o++)
+                    {
+                        var sum = vMat[dVecBase + o] + Avx2.Shuffle(negLut, vMat[rVecBase + o]);
+                        vMat[dVecBase + o] = Vector256.Min(sum, sum - mod256);
+                    }
+                }
+            }
+            return rank;
+        }
+
+        if (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported)
+        {
+            var mod128 = tbl.Mod128;
+            var mulLut128 = tbl.MulLut128;
+            var negLut128 = tbl.NegMulLut128;
+            var vMat = MemoryMarshal.Cast<byte, Vector128<byte>>(mat);
+            for (int r = 0; r < 16; r++)
+            {
+                var rSpan = mat.Slice(r << 8, 256);
+                int col = FirstNonZeroByte256(rSpan);
+                if (col < 0)
+                    continue;
+                rank++;
+                if (r == 15)
+                    break;
+                int vStart = col >> 4;
+                int rVecBase = r << 4;
+                int scale = inv[rSpan[col]];
+                if (scale != 1)
+                {
+                    var lut = mulLut128[scale];
+                    for (int o = vStart; o < 16; o++)
+                        vMat[rVecBase + o] = ShuffleBytes16(lut, vMat[rVecBase + o]);
+                }
+                for (int r2 = r + 1; r2 < 16; r2++)
+                {
+                    int f = mat[(r2 << 8) + col];
+                    if (f == 0)
+                        continue;
+                    var negLut = negLut128[f];
+                    int dVecBase = r2 << 4;
+                    for (int o = vStart; o < 16; o++)
+                    {
+                        var sum = vMat[dVecBase + o] + ShuffleBytes16(negLut, vMat[rVecBase + o]);
+                        vMat[dVecBase + o] = Vector128.Min(sum, sum - mod128);
+                    }
+                }
+            }
+            return rank;
+        }
+
+        byte[] mulMod = tbl.MulMod;
+        byte[] neg = tbl.Neg;
+        int p = tbl.P;
+        for (int r = 0; r < 16; r++)
+        {
+            var rSpan = mat.Slice(r << 8, 256);
+            int col = FirstNonZeroByte256(rSpan);
+            if (col < 0)
+                continue;
+            rank++;
+            if (r == 15)
+                break;
+            int scale = inv[rSpan[col]];
+            if (scale != 1)
+            {
+                int sRow = scale << 4;
+                for (int c = col; c < 256; c++)
+                    rSpan[c] = mulMod[sRow | rSpan[c]];
+            }
+            for (int r2 = r + 1; r2 < 16; r2++)
+            {
+                var dst = mat.Slice(r2 << 8, 256);
+                int f = dst[col];
+                if (f == 0)
+                    continue;
+                int nfRow = neg[f] << 4;
+                for (int c = col; c < 256; c++)
+                {
+                    int v = dst[c] + mulMod[nfRow | rSpan[c]];
+                    if (v >= p)
+                        v -= p;
+                    dst[c] = (byte)v;
+                }
+            }
+        }
+        return rank;
+    }
+
+    /// <summary>
+    /// Row-reduces a <paramref name="rows"/> x 16 canonical byte matrix over F_p (<c>2 &lt;= p &lt;= 15</c>)
+    /// to RREF in place, recording pivot columns in <paramref name="pivots"/>.
+    /// </summary>
+    internal static int RrefBytesBy16(Span<byte> mat, int rows, SmallModTable tbl, Span<int> pivots)
+    {
+        byte[] inv = tbl.Inv;
+        int rank = 0;
+
+        if (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported)
+        {
+            var mod128 = tbl.Mod128;
+            var mulLut128 = tbl.MulLut128;
+            var negLut128 = tbl.NegMulLut128;
+            var vMat = MemoryMarshal.Cast<byte, Vector128<byte>>(mat)[..rows];
+            for (int col = 0; col < 16 && rank < rows; col++)
+            {
+                int piv = rank;
+                while (piv < rows && mat[(piv << 4) + col] == 0)
+                    piv++;
+                if (piv == rows)
+                    continue;
+
+                int pv = mat[(piv << 4) + col];
+                var vRk = vMat[piv];
+                if (piv != rank)
+                    vMat[piv] = vMat[rank];
+                int scale = inv[pv];
+                if (scale != 1)
+                    vRk = ShuffleBytes16(mulLut128[scale], vRk);
+                vMat[rank] = vRk;
+
+                for (int i = 0; i < rows; i++)
+                {
+                    if (i == rank)
+                        continue;
+                    int f = mat[(i << 4) + col];
+                    if (f == 0)
+                        continue;
+                    var sum = vMat[i] + ShuffleBytes16(negLut128[f], vRk);
+                    vMat[i] = Vector128.Min(sum, sum - mod128);
+                }
+                pivots[rank++] = col;
+            }
+            return rank;
+        }
+
+        byte[] mulMod = tbl.MulMod;
+        byte[] neg = tbl.Neg;
+        int p = tbl.P;
+        for (int col = 0; col < 16 && rank < rows; col++)
+        {
+            int piv = rank;
+            while (piv < rows && mat[(piv << 4) + col] == 0)
+                piv++;
+            if (piv == rows)
+                continue;
+            int rOff = rank << 4;
+            if (piv != rank)
+            {
+                int pOff = piv << 4;
+                for (int j = col; j < 16; j++)
+                    (mat[rOff + j], mat[pOff + j]) = (mat[pOff + j], mat[rOff + j]);
+            }
+            int scale = inv[mat[rOff + col]];
+            if (scale != 1)
+            {
+                int sRow = scale << 4;
+                for (int j = col; j < 16; j++)
+                    mat[rOff + j] = mulMod[sRow | mat[rOff + j]];
+            }
+            for (int i = 0; i < rows; i++)
+            {
+                if (i == rank)
+                    continue;
+                int iOff = i << 4;
+                int f = mat[iOff + col];
+                if (f == 0)
+                    continue;
+                int nfRow = neg[f] << 4;
+                for (int j = col; j < 16; j++)
+                {
+                    int v = mat[iOff + j] + mulMod[nfRow | mat[rOff + j]];
+                    if (v >= p)
+                        v -= p;
+                    mat[iOff + j] = (byte)v;
+                }
+            }
+            pivots[rank++] = col;
+        }
+        return rank;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> iff the canonical <c>rows x cols</c> matrix (row stride <paramref name="stride"/>)
+    /// over F_p (<c>2 &lt;= p &lt;= 15</c>) has rank strictly greater than <paramref name="limit"/>.
+    /// Uses 16-bit lazy SIMD accumulation with 4-row cache blocking and exact magic-multiply flushes every 255 ranks.
+    /// </summary>
+    internal static bool ExceedsRankUShort(Span<ushort> mat, int rows, int cols, int stride, int p, int limit)
+    {
+        if (Math.Min(rows, cols) <= limit)
+            return false;
+        var tbl = GetSmallTable(p);
+        byte[] inv = tbl.Inv;
+        byte[] mulMod = tbl.MulMod;
+        uint up = (uint)p;
+        uint um = tbl.MagicUInt16;
+        int rank = 0;
+
+        for (int col = 0; col < cols; col++)
+        {
+            if (rank + (cols - col) <= limit)
+                return false;
+            if ((rank & 255) == 255)
+                FlushUShortMatrix(mat, rank, rows, col, cols, stride, p, tbl.MagicUInt16);
+
+            int piv = -1;
+            for (int r = rank; r < rows; r++)
+            {
+                int idx = r * stride + col;
+                uint v = mat[idx];
+                if (v >= up)
+                {
+                    v -= ((v * um) >> 16) * up;
+                    if (v >= up)
+                        v -= up;
+                    mat[idx] = (ushort)v;
+                }
+                if (v != 0 && piv < 0)
+                    piv = r;
+            }
+            if (piv < 0)
+                continue;
+            if (rank >= limit)
+                return true;
+
+            var pivRow = mat.Slice(rank * stride, cols);
+            if (piv != rank)
+                SwapUShortTail(pivRow[col..], mat.Slice(piv * stride + col, cols - col));
+
+            int invPiv = inv[pivRow[col]];
+            pivRow[col] = 1;
+            int tailStart = col + 1;
+            int tailLen = cols - tailStart;
+            if (tailLen > 0)
+            {
+                NormalizeUShortRow(pivRow.Slice(tailStart, tailLen), p, tbl.MagicUInt16, invPiv, mulMod);
+                EliminateUShortRows4Blocked(mat, rank, rows, col, tailStart, tailLen, stride, p);
+            }
+            rank++;
+        }
+        return false;
+    }
+
+    private static void FlushUShortMatrix(Span<ushort> mat, int startRow, int rows, int startCol, int cols,
+        int stride, int p, ushort magic)
+    {
+        int len = cols - startCol;
+        if (Avx512BW.IsSupported && len >= 32)
+        {
+            var pVec = Vector512.Create((ushort)p);
+            var mVec = Vector512.Create(magic);
+            for (int r = startRow; r < rows; r++)
+            {
+                var row = mat.Slice(r * stride + startCol, len);
+                int k = 0;
+                for (; k + 32 <= len; k += 32)
+                {
+                    var v = Vector512.Create<ushort>(row[k..]);
+                    var rem = v - MultiplyHighUInt16(v, mVec) * pVec;
+                    Vector512.Min(rem, rem - pVec).CopyTo(row[k..]);
+                }
+                ReduceUShortScalarTail(row[k..], (uint)p, magic);
+            }
+            return;
+        }
+        if (Avx2.IsSupported && len >= 16)
+        {
+            var pVec = Vector256.Create((ushort)p);
+            var mVec = Vector256.Create(magic);
+            for (int r = startRow; r < rows; r++)
+            {
+                var row = mat.Slice(r * stride + startCol, len);
+                int k = 0;
+                for (; k + 16 <= len; k += 16)
+                {
+                    var v = Vector256.Create<ushort>(row[k..]);
+                    var rem = v - MultiplyHighUInt16(v, mVec) * pVec;
+                    Vector256.Min(rem, rem - pVec).CopyTo(row[k..]);
+                }
+                ReduceUShortScalarTail(row[k..], (uint)p, magic);
+            }
+            return;
+        }
+        if (Vector128.IsHardwareAccelerated && len >= 8)
+        {
+            var pVec = Vector128.Create((ushort)p);
+            var mVec = Vector128.Create(magic);
+            for (int r = startRow; r < rows; r++)
+            {
+                var row = mat.Slice(r * stride + startCol, len);
+                int k = 0;
+                for (; k + 8 <= len; k += 8)
+                {
+                    var v = Vector128.Create<ushort>(row[k..]);
+                    var rem = v - MultiplyHighUInt16(v, mVec) * pVec;
+                    Vector128.Min(rem, rem - pVec).CopyTo(row[k..]);
+                }
+                ReduceUShortScalarTail(row[k..], (uint)p, magic);
+            }
+            return;
+        }
+        for (int r = startRow; r < rows; r++)
+            ReduceUShortScalarTail(mat.Slice(r * stride + startCol, len), (uint)p, magic);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReduceUShortScalarTail(Span<ushort> tail, uint up, uint um)
+    {
+        for (int k = 0; k < tail.Length; k++)
+        {
+            uint v = tail[k];
+            uint r = v - ((v * um) >> 16) * up;
+            if (r >= up)
+                r -= up;
+            tail[k] = (ushort)r;
+        }
+    }
+
+    private static void SwapUShortTail(Span<ushort> a, Span<ushort> b)
+    {
+        int len = a.Length;
+        int k = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 32)
+        {
+            for (; k + 32 <= len; k += 32)
+            {
+                var va = Vector512.Create<ushort>(a[k..]);
+                var vb = Vector512.Create<ushort>(b[k..]);
+                vb.CopyTo(a[k..]);
+                va.CopyTo(b[k..]);
+            }
+        }
+        if (Vector256.IsHardwareAccelerated && k + 16 <= len)
+        {
+            for (; k + 16 <= len; k += 16)
+            {
+                var va = Vector256.Create<ushort>(a[k..]);
+                var vb = Vector256.Create<ushort>(b[k..]);
+                vb.CopyTo(a[k..]);
+                va.CopyTo(b[k..]);
+            }
+        }
+        for (; k < len; k++)
+            (a[k], b[k]) = (b[k], a[k]);
+    }
+
+    private static void NormalizeUShortRow(Span<ushort> tail, int p, ushort magic, int invPiv, byte[] mulMod)
+    {
+        int len = tail.Length;
+        int k = 0;
+        ushort exactM = GetSmallTable(p).MagicExactUInt16;
+        if (Avx512BW.IsSupported && len >= 32)
+        {
+            var pVec = Vector512.Create((ushort)p);
+            var mVec = Vector512.Create(magic);
+            var meVec = Vector512.Create(exactM);
+            var sVec = Vector512.Create((ushort)invPiv);
+            for (; k + 32 <= len; k += 32)
+            {
+                var v = Vector512.Create<ushort>(tail[k..]);
+                var r = v - MultiplyHighUInt16(v, mVec) * pVec;
+                r = Vector512.Min(r, r - pVec);
+                if (invPiv != 1)
+                {
+                    var prod = r * sVec;
+                    r = prod - MultiplyHighUInt16(prod, meVec) * pVec;
+                }
+                r.CopyTo(tail[k..]);
+            }
+        }
+        else if (Avx2.IsSupported && len >= 16)
+        {
+            var pVec = Vector256.Create((ushort)p);
+            var mVec = Vector256.Create(magic);
+            var meVec = Vector256.Create(exactM);
+            var sVec = Vector256.Create((ushort)invPiv);
+            for (; k + 16 <= len; k += 16)
+            {
+                var v = Vector256.Create<ushort>(tail[k..]);
+                var r = v - MultiplyHighUInt16(v, mVec) * pVec;
+                r = Vector256.Min(r, r - pVec);
+                if (invPiv != 1)
+                {
+                    var prod = r * sVec;
+                    r = prod - MultiplyHighUInt16(prod, meVec) * pVec;
+                }
+                r.CopyTo(tail[k..]);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && len >= 8)
+        {
+            var pVec = Vector128.Create((ushort)p);
+            var mVec = Vector128.Create(magic);
+            var meVec = Vector128.Create(exactM);
+            var sVec = Vector128.Create((ushort)invPiv);
+            for (; k + 8 <= len; k += 8)
+            {
+                var v = Vector128.Create<ushort>(tail[k..]);
+                var r = v - MultiplyHighUInt16(v, mVec) * pVec;
+                r = Vector128.Min(r, r - pVec);
+                if (invPiv != 1)
+                {
+                    var prod = r * sVec;
+                    r = prod - MultiplyHighUInt16(prod, meVec) * pVec;
+                }
+                r.CopyTo(tail[k..]);
+            }
+        }
+        uint up = (uint)p, um = magic;
+        int invRow = invPiv << 4;
+        for (; k < len; k++)
+        {
+            uint v = tail[k];
+            uint r = v - ((v * um) >> 16) * up;
+            if (r >= up)
+                r -= up;
+            tail[k] = mulMod[invRow | (int)r];
+        }
+    }
+
+    private static void EliminateUShortRows4Blocked(Span<ushort> mat, int rank, int rows, int col,
+        int tailStart, int tailLen, int stride, int p)
+    {
+        var pivTail = mat.Slice(rank * stride + tailStart, tailLen);
+        InlineBuf4<int> batchRows = default;
+        InlineBuf4<ushort> batchScales = default;
+        int bCount = 0;
+
+        for (int r = rank + 1; r < rows; r++)
+        {
+            int rc = mat[r * stride + col];
+            if (rc == 0)
+                continue;
+            batchRows[bCount] = r * stride + tailStart;
+            batchScales[bCount] = (ushort)(p - rc);
+            bCount++;
+            if (bCount == 4)
+            {
+                AddScaledUShort4(pivTail,
+                    mat.Slice(batchRows[0], tailLen), batchScales[0],
+                    mat.Slice(batchRows[1], tailLen), batchScales[1],
+                    mat.Slice(batchRows[2], tailLen), batchScales[2],
+                    mat.Slice(batchRows[3], tailLen), batchScales[3]);
+                bCount = 0;
+            }
+        }
+        for (int b = 0; b < bCount; b++)
+            AddScaledUShort1(pivTail, mat.Slice(batchRows[b], tailLen), batchScales[b]);
+    }
+
+    private static void AddScaledUShort4(ReadOnlySpan<ushort> piv,
+        Span<ushort> r0, ushort s0, Span<ushort> r1, ushort s1,
+        Span<ushort> r2, ushort s2, Span<ushort> r3, ushort s3)
+    {
+        int len = piv.Length;
+        int k = 0;
+        if (Avx512BW.IsSupported && len >= 32)
+        {
+            int vecLen = len >> 5;
+            var vp = MemoryMarshal.Cast<ushort, Vector512<ushort>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r0)[..vecLen];
+            var v1 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r1)[..vecLen];
+            var v2 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r2)[..vecLen];
+            var v3 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r3)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            var vs1 = Vector512.Create(s1);
+            var vs2 = Vector512.Create(s2);
+            var vs3 = Vector512.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k = vecLen << 5;
+        }
+        if (Avx2.IsSupported && k + 16 <= len)
+        {
+            int vecLen = (len - k) >> 4;
+            var vp = MemoryMarshal.Cast<ushort, Vector256<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r3[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            var vs1 = Vector256.Create(s1);
+            var vs2 = Vector256.Create(s2);
+            var vs3 = Vector256.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 4;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<ushort, Vector128<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r3[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            var vs1 = Vector128.Create(s1);
+            var vs2 = Vector128.Create(s2);
+            var vs3 = Vector128.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 3;
+        }
+        for (; k < len; k++)
+        {
+            uint pv = piv[k];
+            r0[k] = (ushort)(r0[k] + pv * s0);
+            r1[k] = (ushort)(r1[k] + pv * s1);
+            r2[k] = (ushort)(r2[k] + pv * s2);
+            r3[k] = (ushort)(r3[k] + pv * s3);
+        }
+    }
+
+    private static void AddScaledUShort1(ReadOnlySpan<ushort> piv, Span<ushort> r0, ushort s0)
+    {
+        int len = piv.Length;
+        int k = 0;
+        if (Avx512BW.IsSupported && len >= 32)
+        {
+            int vecLen = len >> 5;
+            var vp = MemoryMarshal.Cast<ushort, Vector512<ushort>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector512<ushort>>(r0)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k = vecLen << 5;
+        }
+        if (Avx2.IsSupported && k + 16 <= len)
+        {
+            int vecLen = (len - k) >> 4;
+            var vp = MemoryMarshal.Cast<ushort, Vector256<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector256<ushort>>(r0[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 4;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<ushort, Vector128<ushort>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ushort, Vector128<ushort>>(r0[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 3;
+        }
+        for (; k < len; k++)
+            r0[k] = (ushort)(r0[k] + piv[k] * s0);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> iff the canonical <c>rows x cols</c> matrix (row stride <paramref name="stride"/>)
+    /// over F_p (<c>2 &lt;= p &lt;= 257</c>) has rank strictly greater than <paramref name="limit"/>.
+    /// Uses 32-bit lazy SIMD accumulation with 4-row cache blocking and division-free magic-multiply reductions.
+    /// </summary>
+    internal static bool ExceedsRankUInt32(Span<uint> mat, int rows, int cols, int stride, int p, int limit, ReadOnlySpan<int> inv)
+    {
+        if (Math.Min(rows, cols) <= limit)
+            return false;
+        uint up = (uint)p;
+        ulong um = (1UL << 32) / up;
+        int rank = 0;
+
+        for (int col = 0; col < cols; col++)
+        {
+            if (rank + (cols - col) <= limit)
+                return false;
+            if ((rank & 32767) == 32767)
+            {
+                for (int r = rank; r < rows; r++)
+                {
+                    var rSpan = mat.Slice(r * stride + col, cols - col);
+                    for (int k = 0; k < rSpan.Length; k++)
+                    {
+                        uint v = rSpan[k];
+                        uint rem = v - (uint)(((ulong)v * um) >> 32) * up;
+                        rSpan[k] = rem >= up ? rem - up : rem;
+                    }
+                }
+            }
+
+            int piv = -1;
+            for (int r = rank; r < rows; r++)
+            {
+                int idx = r * stride + col;
+                uint v = mat[idx];
+                if (v >= up)
+                {
+                    v -= (uint)(((ulong)v * um) >> 32) * up;
+                    if (v >= up)
+                        v -= up;
+                    mat[idx] = v;
+                }
+                if (v != 0 && piv < 0)
+                    piv = r;
+            }
+            if (piv < 0)
+                continue;
+            if (rank >= limit)
+                return true;
+
+            var pivRow = mat.Slice(rank * stride, cols);
+            if (piv != rank)
+                SwapUInt32Tail(pivRow[col..], mat.Slice(piv * stride + col, cols - col));
+
+            uint invPiv = (uint)inv[(int)pivRow[col]];
+            pivRow[col] = 1;
+            int tailStart = col + 1;
+            int tailLen = cols - tailStart;
+            if (tailLen > 0)
+            {
+                var pivTail = pivRow.Slice(tailStart, tailLen);
+                for (int k = 0; k < pivTail.Length; k++)
+                {
+                    uint v = pivTail[k];
+                    if (v >= up)
+                    {
+                        v -= (uint)(((ulong)v * um) >> 32) * up;
+                        if (v >= up)
+                            v -= up;
+                    }
+                    uint prod = v * invPiv;
+                    uint rem = prod - (uint)(((ulong)prod * um) >> 32) * up;
+                    pivTail[k] = rem >= up ? rem - up : rem;
+                }
+                EliminateUInt32Rows4Blocked(mat, rank, rows, col, tailStart, tailLen, stride, up);
+            }
+            rank++;
+        }
+        return false;
+    }
+
+    private static void SwapUInt32Tail(Span<uint> a, Span<uint> b)
+    {
+        int len = a.Length;
+        int k = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            for (; k + 16 <= len; k += 16)
+            {
+                var va = Vector512.Create<uint>(a[k..]);
+                var vb = Vector512.Create<uint>(b[k..]);
+                vb.CopyTo(a[k..]);
+                va.CopyTo(b[k..]);
+            }
+        }
+        if (Vector256.IsHardwareAccelerated && k + 8 <= len)
+        {
+            for (; k + 8 <= len; k += 8)
+            {
+                var va = Vector256.Create<uint>(a[k..]);
+                var vb = Vector256.Create<uint>(b[k..]);
+                vb.CopyTo(a[k..]);
+                va.CopyTo(b[k..]);
+            }
+        }
+        for (; k < len; k++)
+            (a[k], b[k]) = (b[k], a[k]);
+    }
+
+    private static void EliminateUInt32Rows4Blocked(Span<uint> mat, int rank, int rows, int col,
+        int tailStart, int tailLen, int stride, uint up)
+    {
+        var pivTail = mat.Slice(rank * stride + tailStart, tailLen);
+        InlineBuf4<int> batchRows = default;
+        InlineBuf4<uint> batchScales = default;
+        int bCount = 0;
+
+        for (int r = rank + 1; r < rows; r++)
+        {
+            uint rc = mat[r * stride + col];
+            if (rc == 0)
+                continue;
+            batchRows[bCount] = r * stride + tailStart;
+            batchScales[bCount] = up - rc;
+            bCount++;
+            if (bCount == 4)
+            {
+                AddScaledUInt32_4(pivTail,
+                    mat.Slice(batchRows[0], tailLen), batchScales[0],
+                    mat.Slice(batchRows[1], tailLen), batchScales[1],
+                    mat.Slice(batchRows[2], tailLen), batchScales[2],
+                    mat.Slice(batchRows[3], tailLen), batchScales[3]);
+                bCount = 0;
+            }
+        }
+        for (int b = 0; b < bCount; b++)
+            AddScaledUInt32_1(pivTail, mat.Slice(batchRows[b], tailLen), batchScales[b]);
+    }
+
+    private static void AddScaledUInt32_4(ReadOnlySpan<uint> piv,
+        Span<uint> r0, uint s0, Span<uint> r1, uint s1,
+        Span<uint> r2, uint s2, Span<uint> r3, uint s3)
+    {
+        int len = piv.Length;
+        int k = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            int vecLen = len >> 4;
+            var vp = MemoryMarshal.Cast<uint, Vector512<uint>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector512<uint>>(r0)[..vecLen];
+            var v1 = MemoryMarshal.Cast<uint, Vector512<uint>>(r1)[..vecLen];
+            var v2 = MemoryMarshal.Cast<uint, Vector512<uint>>(r2)[..vecLen];
+            var v3 = MemoryMarshal.Cast<uint, Vector512<uint>>(r3)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            var vs1 = Vector512.Create(s1);
+            var vs2 = Vector512.Create(s2);
+            var vs3 = Vector512.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k = vecLen << 4;
+        }
+        if (Vector256.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<uint, Vector256<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector256<uint>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<uint, Vector256<uint>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<uint, Vector256<uint>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<uint, Vector256<uint>>(r3[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            var vs1 = Vector256.Create(s1);
+            var vs2 = Vector256.Create(s2);
+            var vs3 = Vector256.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 3;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 4 <= len)
+        {
+            int vecLen = (len - k) >> 2;
+            var vp = MemoryMarshal.Cast<uint, Vector128<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector128<uint>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<uint, Vector128<uint>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<uint, Vector128<uint>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<uint, Vector128<uint>>(r3[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            var vs1 = Vector128.Create(s1);
+            var vs2 = Vector128.Create(s2);
+            var vs3 = Vector128.Create(s3);
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i];
+                v0[i] += pv * vs0;
+                v1[i] += pv * vs1;
+                v2[i] += pv * vs2;
+                v3[i] += pv * vs3;
+            }
+            k += vecLen << 2;
+        }
+        for (; k < len; k++)
+        {
+            uint pv = piv[k];
+            r0[k] += pv * s0;
+            r1[k] += pv * s1;
+            r2[k] += pv * s2;
+            r3[k] += pv * s3;
+        }
+    }
+
+    private static void AddScaledUInt32_1(ReadOnlySpan<uint> piv, Span<uint> r0, uint s0)
+    {
+        int len = piv.Length;
+        int k = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            int vecLen = len >> 4;
+            var vp = MemoryMarshal.Cast<uint, Vector512<uint>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector512<uint>>(r0)[..vecLen];
+            var vs0 = Vector512.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k = vecLen << 4;
+        }
+        if (Vector256.IsHardwareAccelerated && k + 8 <= len)
+        {
+            int vecLen = (len - k) >> 3;
+            var vp = MemoryMarshal.Cast<uint, Vector256<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector256<uint>>(r0[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 3;
+        }
+        if (Vector128.IsHardwareAccelerated && k + 4 <= len)
+        {
+            int vecLen = (len - k) >> 2;
+            var vp = MemoryMarshal.Cast<uint, Vector128<uint>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<uint, Vector128<uint>>(r0[k..])[..vecLen];
+            var vs0 = Vector128.Create(s0);
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += vp[i] * vs0;
+            k += vecLen << 2;
+        }
+        for (; k < len; k++)
+            r0[k] += piv[k] * s0;
+    }
+
+    /// <summary>
+    /// 4-row blocked 64-bit lazy row elimination (<c>row += scale * piv</c>) for large moduli (<c>p &lt;= 65535</c>),
+    /// using widening 32x32-&gt;64 vector multiplies (<c>vpmuludq</c>) on x86 AVX-512/AVX2/SSE2.
+    /// </summary>
+    internal static void EliminateUInt64Rows4Blocked(Span<ulong> mat, int rank, int rows, int col,
+        int tailStart, int tailLen, int cols, ulong up)
+    {
+        var pivTail = mat.Slice(rank * cols + tailStart, tailLen);
+        InlineBuf4<int> batchRows = default;
+        InlineBuf4<ulong> batchScales = default;
+        int bCount = 0;
+
+        for (int r = rank + 1; r < rows; r++)
+        {
+            ulong rc = mat[r * cols + col];
+            if (rc == 0)
+                continue;
+            batchRows[bCount] = r * cols + tailStart;
+            batchScales[bCount] = up - rc;
+            bCount++;
+            if (bCount == 4)
+            {
+                AddScaledUInt64_4(pivTail,
+                    mat.Slice(batchRows[0], tailLen), batchScales[0],
+                    mat.Slice(batchRows[1], tailLen), batchScales[1],
+                    mat.Slice(batchRows[2], tailLen), batchScales[2],
+                    mat.Slice(batchRows[3], tailLen), batchScales[3], up <= 65535UL);
+                bCount = 0;
+            }
+        }
+        for (int b = 0; b < bCount; b++)
+            AddScaledUInt64_1(pivTail, mat.Slice(batchRows[b], tailLen), batchScales[b], up <= 65535UL);
+    }
+
+    private static void AddScaledUInt64_4(ReadOnlySpan<ulong> piv,
+        Span<ulong> r0, ulong s0, Span<ulong> r1, ulong s1,
+        Span<ulong> r2, ulong s2, Span<ulong> r3, ulong s3, bool fitsUInt32)
+    {
+        int len = piv.Length;
+        int k = 0;
+        if (fitsUInt32 && Avx512F.IsSupported && len >= 8)
+        {
+            int vecLen = len >> 3;
+            var vp = MemoryMarshal.Cast<ulong, Vector512<ulong>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<ulong, Vector512<ulong>>(r0)[..vecLen];
+            var v1 = MemoryMarshal.Cast<ulong, Vector512<ulong>>(r1)[..vecLen];
+            var v2 = MemoryMarshal.Cast<ulong, Vector512<ulong>>(r2)[..vecLen];
+            var v3 = MemoryMarshal.Cast<ulong, Vector512<ulong>>(r3)[..vecLen];
+            var vs0 = Vector512.Create(s0).AsUInt32();
+            var vs1 = Vector512.Create(s1).AsUInt32();
+            var vs2 = Vector512.Create(s2).AsUInt32();
+            var vs3 = Vector512.Create(s3).AsUInt32();
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i].AsUInt32();
+                v0[i] += Avx512F.Multiply(pv, vs0);
+                v1[i] += Avx512F.Multiply(pv, vs1);
+                v2[i] += Avx512F.Multiply(pv, vs2);
+                v3[i] += Avx512F.Multiply(pv, vs3);
+            }
+            k = vecLen << 3;
+        }
+        if (fitsUInt32 && Avx2.IsSupported && k + 4 <= len)
+        {
+            int vecLen = (len - k) >> 2;
+            var vp = MemoryMarshal.Cast<ulong, Vector256<ulong>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ulong, Vector256<ulong>>(r0[k..])[..vecLen];
+            var v1 = MemoryMarshal.Cast<ulong, Vector256<ulong>>(r1[k..])[..vecLen];
+            var v2 = MemoryMarshal.Cast<ulong, Vector256<ulong>>(r2[k..])[..vecLen];
+            var v3 = MemoryMarshal.Cast<ulong, Vector256<ulong>>(r3[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0).AsUInt32();
+            var vs1 = Vector256.Create(s1).AsUInt32();
+            var vs2 = Vector256.Create(s2).AsUInt32();
+            var vs3 = Vector256.Create(s3).AsUInt32();
+            for (int i = 0; i < vecLen; i++)
+            {
+                var pv = vp[i].AsUInt32();
+                v0[i] += Avx2.Multiply(pv, vs0);
+                v1[i] += Avx2.Multiply(pv, vs1);
+                v2[i] += Avx2.Multiply(pv, vs2);
+                v3[i] += Avx2.Multiply(pv, vs3);
+            }
+            k += vecLen << 2;
+        }
+        for (; k < len; k++)
+        {
+            ulong pv = piv[k];
+            r0[k] += pv * s0;
+            r1[k] += pv * s1;
+            r2[k] += pv * s2;
+            r3[k] += pv * s3;
+        }
+    }
+
+    private static void AddScaledUInt64_1(ReadOnlySpan<ulong> piv, Span<ulong> r0, ulong s0, bool fitsUInt32)
+    {
+        int len = piv.Length;
+        int k = 0;
+        if (fitsUInt32 && Avx512F.IsSupported && len >= 8)
+        {
+            int vecLen = len >> 3;
+            var vp = MemoryMarshal.Cast<ulong, Vector512<ulong>>(piv)[..vecLen];
+            var v0 = MemoryMarshal.Cast<ulong, Vector512<ulong>>(r0)[..vecLen];
+            var vs0 = Vector512.Create(s0).AsUInt32();
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += Avx512F.Multiply(vp[i].AsUInt32(), vs0);
+            k = vecLen << 3;
+        }
+        if (fitsUInt32 && Avx2.IsSupported && k + 4 <= len)
+        {
+            int vecLen = (len - k) >> 2;
+            var vp = MemoryMarshal.Cast<ulong, Vector256<ulong>>(piv[k..])[..vecLen];
+            var v0 = MemoryMarshal.Cast<ulong, Vector256<ulong>>(r0[k..])[..vecLen];
+            var vs0 = Vector256.Create(s0).AsUInt32();
+            for (int i = 0; i < vecLen; i++)
+                v0[i] += Avx2.Multiply(vp[i].AsUInt32(), vs0);
+            k += vecLen << 2;
+        }
+        for (; k < len; k++)
+            r0[k] += piv[k] * s0;
+    }
+}
+
+/// <summary>Fixed-size inline buffer of 4 elements.</summary>
+[InlineArray(4)]
+internal struct InlineBuf4<T>
+{
+    private T _e0;
 }
 
 /// <summary>Fixed-size inline buffer of 16 elements (avoids stackalloc GS security cookies and dynamic frame probes).</summary>
