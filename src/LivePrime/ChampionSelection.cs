@@ -320,7 +320,8 @@ internal static partial class RankGpu
                 lane.FeasibleExactBlocks = exactBlocks;
                 lane.FeasibleInvisibleErrors = feasCover.InvisibleErrors;
                 lane.FeasibleNonlinearCover = candNlCover;
-                if (lane.FloorBest.Length == lane.Rank * Width && lane.FloorBestCrossFloor >= errors)
+                if (lane.FloorBest.Length == lane.Rank * Width &&
+                    (lane.FloorBestCrossFloor >= Math.Min(errors, cfFloor) || lane.FloorBestErrors > errors + 16))
                 {
                     lane.FloorBest = [];
                     lane.FloorBestErrors = 4097;
@@ -333,13 +334,15 @@ internal static partial class RankGpu
             }
             else if (lane.FeasibleBest.Length == lane.Rank * Width &&
                 lane.FeasibleErrors <= lane.FeasibleCrossFloor + 2 &&
-                cfFloor < lane.FeasibleErrors &&
+                cfFloor < Math.Min(lane.FeasibleCrossFloor, lane.FeasibleErrors) &&
                 errors <= lane.FeasibleErrors + 16)
             {
                 // (1b) Cross-flattening floor-escape stepping stone: preserves the lowest-error FullFeasible
-                // candidate whose cross-flattening rank strictly unlocks errors below FeasibleErrors.
+                // candidate whose cross-flattening floor strictly beats both FeasibleCrossFloor and FeasibleErrors.
+                int targetFloorCap = Math.Min(lane.FeasibleCrossFloor, lane.FeasibleErrors);
                 bool betterFloor = lane.FloorBest.Length != lane.Rank * Width ||
-                    lane.FloorBestCrossFloor >= lane.FeasibleErrors ||
+                    lane.FloorBestCrossFloor >= targetFloorCap ||
+                    lane.FloorBestErrors > lane.FeasibleErrors + 16 ||
                     errors < lane.FloorBestErrors ||
                     (errors == lane.FloorBestErrors && cfFloor < lane.FloorBestCrossFloor);
                 if (betterFloor)

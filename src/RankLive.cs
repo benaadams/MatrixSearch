@@ -103,6 +103,15 @@ internal static partial class RankGpu
             }
         }
 
+        private void FlushPendingSignedReward()
+        {
+            if (pendingSignedReward <= 0)
+                return;
+            Allocation.Signal[SignedEngine] += pendingSignedReward;
+            Allocation.LifetimeReward[SignedEngine] += pendingSignedReward;
+            pendingSignedReward = 0;
+        }
+
         internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null)
         {
             bool drainCpu = drainBackgroundCpu ?? finish;
@@ -111,6 +120,7 @@ internal static partial class RankGpu
             {
                 FinishPendingPrime();
                 CollectPendingSigned(finish: true);
+                FlushPendingSignedReward();
             }
             else
             {
@@ -146,12 +156,7 @@ internal static partial class RankGpu
             {
                 suppressNewBackgroundCpu = prevSuppress;
             }
-            if (pendingSignedReward > 0)
-            {
-                Allocation.Signal[SignedEngine] += pendingSignedReward;
-                Allocation.LifetimeReward[SignedEngine] += pendingSignedReward;
-                pendingSignedReward = 0;
-            }
+            FlushPendingSignedReward();
         }
         internal int[]? TakeWorkerProof(int ceiling = 48)
         {

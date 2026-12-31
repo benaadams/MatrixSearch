@@ -455,7 +455,10 @@ internal static partial class RankGpu
             TiedColumnWorkspace[]? Workspaces = null);
 
         private const int SignedEngine = 8;
-        private sealed record SignedPendingBatch(SignedBatchPlan Plan, JointAsyncPending GpuWork);
+        private sealed record SignedPendingBatch(
+            SignedBatchPlan Plan,
+            JointAsyncPending GpuWork,
+            TiedColumnWorkspace[]? Workspaces = null);
         private Task<PreparedSignedBatch>? stagedSigned;
         private SignedPendingBatch? pendingSigned;
         private bool launchingSigned;
@@ -558,9 +561,11 @@ internal static partial class RankGpu
         }
 
         internal bool HasStagedSignedForTest => stagedSigned != null;
+        internal bool HasSpareSignedWorkspacesForTest => spareSignedWorkspaces != null;
 
         internal void StageSyntheticPendingSignedForTest(
-            SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] results, double processMs, Task? work = null)
+            SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] results, double processMs,
+            Task? work = null, TiedColumnWorkspace[]? workspaces = null)
         {
             var gpuPending = new JointAsyncPending(results.Length, batchMs: 1.5f)
             {
@@ -568,7 +573,7 @@ internal static partial class RankGpu
                 Work = work ?? Task.CompletedTask,
             };
             results.CopyTo(gpuPending.Results, 0);
-            pendingSigned = new(plan, gpuPending);
+            pendingSigned = new(plan, gpuPending, workspaces);
         }
 
         internal void StageSignedBatch(int seed, int pairs = 6, int signedTrials = 4096, int tiedTrials = 4096)
@@ -585,6 +590,8 @@ internal static partial class RankGpu
                 return;
             pendingSigned = null;
             pending.GpuWork.Work.GetAwaiter().GetResult();
+            if (pending.Workspaces != null)
+                Interlocked.Exchange(ref spareSignedWorkspaces, pending.Workspaces);
             Phases.Add(SignedEngine, Phases.Process, pending.GpuWork.ProcessMs);
             var (hit, reward) = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results);
             pendingSignedReward += reward;
@@ -737,8 +744,7 @@ internal static partial class RankGpu
                 {
                     launchingSigned = false;
                 }
-                Interlocked.Exchange(ref spareSignedWorkspaces, batch.Workspaces);
-                pendingSigned = new(plan, gpuPending);
+                pendingSigned = new(plan, gpuPending, batch.Workspaces);
                 return (TakeWorkerProof(), gpuPending.BatchMs, carriedReward);
             }
 

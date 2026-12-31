@@ -191,7 +191,8 @@ internal static partial class RankGpu
             internal bool HasActiveFloorEscape =>
                 FeasibleBest.Length == Rank * Width && FeasibleCrossFloor > 0 && FeasibleErrors <= FeasibleCrossFloor + 2 &&
                 FloorBest.Length == Rank * Width && FloorBestErrors > 0 &&
-                FloorBestCrossFloor < FeasibleErrors && FloorBestErrors <= FeasibleErrors + 16;
+                FloorBestCrossFloor < Math.Min(FeasibleCrossFloor, FeasibleErrors) &&
+                FloorBestErrors <= FeasibleErrors + 16;
 
             internal bool HasPermanentCleanFocus =>
                 CleanBestErrors <= BlockErrorCeiling(Rank) ||

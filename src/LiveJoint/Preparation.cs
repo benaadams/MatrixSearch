@@ -332,7 +332,8 @@ internal static partial class RankGpu
             {
                 bool okCur0 = LiveState.CanCloseAll216InOnePass(x, p, starts, axes, null, out int obsCur);
                 if (!okCur0 && state.ExactViable && (job.CutTurn & 3) != 3 &&
-                    LiveState.TrySeedExactWindowDonors(x, p, ids, axes, rng, out int[] seededExactX))
+                    LiveState.TrySeedExactWindowDonors(x, p, ids, axes, rng, out int[] seededExactX) &&
+                    (minCrossRankGuard <= 0 || LiveState.MinCrossFlatteningRank(seededExactX, p) >= minCrossRankGuard))
                 {
                     var seededAxes = LiveState.SelectBlockAwareJointAxes(seededExactX, p, ids, null, rng);
                     bool okSeeded = LiveState.CanCloseAll216InOnePass(seededExactX, p, starts, seededAxes, null, out int obsSeeded);

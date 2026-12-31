@@ -7,6 +7,7 @@ internal static partial class RankGpu
             int[] BaseFactors,
             int[] AnchorFactors,
             int[] BaselineSupport,
+            int[] BasisInv,
             int Axis,
             int StepSeed,
             long Visit,
@@ -19,6 +20,7 @@ internal static partial class RankGpu
             bool AnchorKnownFeasible,
             bool CleanGuard,
             bool AtCrossFloor,
+            int CrossFloorTargetMinRank,
             bool IsContinuation,
             long ExpectedGeneration);
 
@@ -226,6 +228,7 @@ internal static partial class RankGpu
                 int[] anchor = lane.Current;
                 bool anchorKnownFeasible = false;
                 bool fresh = false, useAnchor = false, perturb = false, cleanGuard = false, atCrossFloor = false;
+                int crossFloorTargetMinRank = 0;
                 long nextReseeds = lane.Reseeds;
 
                 if (!burst)
@@ -312,6 +315,12 @@ internal static partial class RankGpu
                     if (cleanGuard && (useAnchor || perturb))
                         cleanAnchoredInSession.Add(lane);
                     atCrossFloor = feasibleAtCrossFloor && ReferenceEquals(anchor, lane.FeasibleBest);
+                    if (atCrossFloor && perturb && !cleanGuard && !lane.HasActiveFloorEscape &&
+                        (cycle & 1) == 1 && lane.FeasibleErrors > 1)
+                    {
+                        crossFloorTargetMinRank = Math.Min(64,
+                            Math.Max(64 - lane.FeasibleCrossFloor + 1, 64 - lane.FeasibleErrors + 1));
+                    }
                 }
 
                 bool isContinuation = !burst && !fresh && !useAnchor && !perturb;
@@ -320,6 +329,7 @@ internal static partial class RankGpu
                     lane.Current,
                     anchor,
                     lane.BaselineSupport,
+                    lane.BasisInv,
                     axis,
                     stepSeed,
                     visit,
@@ -332,6 +342,7 @@ internal static partial class RankGpu
                     anchorKnownFeasible && useAnchor && !perturb,
                     cleanGuard,
                     atCrossFloor,
+                    crossFloorTargetMinRank,
                     isContinuation,
                     lane.CurrentGeneration);
             }
@@ -384,6 +395,15 @@ internal static partial class RankGpu
             return res;
         }
 
+        internal (int CrossFloorTargetMinRank, int[] PreparedInput) ProbePrimeCrossFloorSnapshotForTest(
+            int rank, int seed, Action mutateLaneBeforePrepare)
+        {
+            var plan = PlanPrimeJobsReadOnly(rank, seed, batchCount: 1, trials: 64);
+            mutateLaneBeforePrepare();
+            var prepared = BuildPreparedPrimeBatch(plan);
+            return (plan.Slots[0].CrossFloorTargetMinRank, prepared.Inputs[0]);
+        }
+
         private static PreparedPrimeBatch BuildPreparedPrimeBatch(PrimeBatchPlan plan)
         {
             var slots = plan.Slots;
@@ -426,9 +446,8 @@ internal static partial class RankGpu
                             bool floorLiftedOk = false;
                             if (sl.AtCrossFloor)
                             {
-                                int targetMinCf = Math.Min(64, Math.Max(64 - sl.Lane.FeasibleCrossFloor + 1, 64 - sl.Lane.FeasibleErrors + 1));
-                                if (!sl.Lane.HasActiveFloorEscape && (cycle & 1) == 1 && sl.Lane.FeasibleErrors > 1 &&
-                                    TryLiftCrossFlatteningFloor(sl.AnchorFactors, p, targetMinCf, rng, out int[] floorLifted, out _, out _))
+                                if (sl.CrossFloorTargetMinRank > 0 &&
+                                    TryLiftCrossFlatteningFloor(sl.AnchorFactors, p, sl.CrossFloorTargetMinRank, rng, out int[] floorLifted, out _, out _))
                                 {
                                     x = floorLifted;
                                     knownFeasible = true;
@@ -508,7 +527,7 @@ internal static partial class RankGpu
                     }
                 }
                 inputs[s] = x;
-                preps[s] = PrepareModeSystem(x, p, sl.Axis, sl.StepSeed, trials, knownFeasible, sl.CleanGuard, sl.Lane.BasisInv);
+                preps[s] = PrepareModeSystem(x, p, sl.Axis, sl.StepSeed, trials, knownFeasible, sl.CleanGuard, sl.BasisInv);
             }
 
             if (count == 1)
@@ -550,7 +569,7 @@ internal static partial class RankGpu
             int batchCount = 16, int trials = 2048, Action? beforeLaunch = null)
         {
             CollectPrimeWorkers(finish: false);
-            // Under --skip-47 all field dispatches use slot 1; keep a 2-deep lane-disjoint post-processing
+            // Under --skip-47 all field dispatches use slot 1; keep a 3-deep lane-disjoint post-processing
             // pipeline so consecutive Prime rounds overlap CPU ProcessPrimeSlots with the next CUDA kernel.
             double reward = 0;
             if ((uint)slot < 2)

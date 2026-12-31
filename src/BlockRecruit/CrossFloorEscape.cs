@@ -1,5 +1,3 @@
-using System.Buffers;
-
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -56,6 +54,10 @@ internal static partial class RankGpu
             if (missingCount == 0)
                 return false;
 
+            int[] inv = new int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
+
             int[] workX = baseX.ToArray();
             InlineBuf4<int> liftedProds = default;
             int liftedProdCount = 0;
@@ -93,10 +95,9 @@ internal static partial class RankGpu
                         int o0 = workX[bt + c0], o1 = workX[bt + 16 + c1], o2 = workX[bt + 32 + c2];
                         int n0 = o0 != 0 ? o0 : 1 + ((t + ti) % (p - 1));
                         int n1 = o1 != 0 ? o1 : 1;
-                        int wantDelta2 = rVal * Reciprocal(n0 * n1 % p, p) % p;
-                        int n2 = Mod(o2 + (wantDelta2 == 0 ? 1 : wantDelta2), p);
-                        if (n2 == 0)
-                            n2 = 1;
+                        int wantDelta2 = rVal * inv[n0 * n1 % p] % p;
+                        int base2 = o0 != 0 && o1 != 0 ? o2 : 0;
+                        int n2 = (base2 + wantDelta2) % p;
 
                         if (n0 != o0)
                         {
@@ -180,8 +181,10 @@ internal static partial class RankGpu
             if (curMinCf < targetMinCrossRank || !FullFeasible(workX, p))
                 return false;
 
-            // Two fast cross-rank-guarded single-coordinate cleanup sweeps to cancel off-target spill
-            // while holding min_a rk(Psi_a) >= targetMinCrossRank and FullFeasible invariant.
+            // Two fast cross-rank-guarded single-coordinate cleanup sweeps using sparse outer-product scoring
+            // to cancel off-target spill while holding min_a rk(Psi_a) >= targetMinCrossRank and FullFeasible invariant.
+            InlineBuf16<int> deltasBuf = default;
+            Span<int> deltas = p <= 16 ? ((Span<int>)deltasBuf)[..p] : new int[p];
             int startProd = rng.Next(rank);
             for (int sweep = 0; sweep < 2; sweep++)
             {
@@ -194,20 +197,23 @@ internal static partial class RankGpu
                     {
                         int pos = bt + c;
                         int old = workX[pos];
+                        ScoreCoordinateValues(workX, p, workRes, pos, inv, deltas);
                         for (int nv = 0; nv < p; nv++)
                         {
                             if (nv == old)
                                 continue;
+                            int de = deltas[nv];
+                            if (de >= 0)
+                                continue;
                             ApplySingleCoordResidualDelta(workX, p, workRes, pos, old, nv);
                             workX[pos] = nv;
-                            int ne = workRes.Length - workRes.AsSpan().Count(0);
-                            if (ne < curErr &&
-                                MinCrossFlatteningRank(workX, p, workRes) >= targetMinCrossRank &&
+                            if (MinCrossFlatteningRank(workX, p, workRes) >= targetMinCrossRank &&
                                 FullFeasible(workX, p))
                             {
-                                curErr = ne;
+                                curErr += de;
                                 old = nv;
                                 improved = true;
+                                ScoreCoordinateValues(workX, p, workRes, pos, inv, deltas);
                             }
                             else
                             {
@@ -221,6 +227,7 @@ internal static partial class RankGpu
                     break;
             }
 
+            curErr = workRes.Length - workRes.AsSpan().Count(0);
             int finalCf = MinCrossFlatteningRank(workX, p, workRes);
             if (finalCf < targetMinCrossRank || !FullFeasible(workX, p))
                 return false;

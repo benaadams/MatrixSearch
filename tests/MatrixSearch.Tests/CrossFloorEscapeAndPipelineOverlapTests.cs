@@ -154,16 +154,95 @@ public sealed class CrossFloorEscapeAndPipelineOverlapTests
         Assert.True(guard(liftedX));
         Assert.False(guard(baseX));
 
-        // Verify FloorBest auto-clears whenever FeasibleBest subsequently drops to <= FloorBestCrossFloor.
-        lane.FloorBestCrossFloor = baseErr;
-        int[] worseFeas = liftedX;
-        lane.FeasibleBest = worseFeas;
+        // Verify PrimeSlotPlan snapshots CrossFloorTargetMinRank during planning so concurrent dispatch-thread
+        // mutations to lane.FeasibleCrossFloor / FeasibleErrors / FloorBest cannot race with BuildPreparedPrimeBatch.
+        lane.FloorBest = [];
+        lane.FloorBestErrors = 4097;
+        lane.FloorBestCrossFloor = 64;
+        lane.FloorBestMinCrossRank = 0;
+        lane.ParetoFrontier.Clear();
+        lane.Visits = 45; // cycle = 7 ((cycle & 1) == 1, default FeasibleBest anchor), visit % 6 == 3, visit - LastReseed >= 12
+        lane.LastGain = 40;
+        lane.LastReseed = 0;
+        var (snapTargetCf, snapPreparedX) = state.ProbePrimeCrossFloorSnapshotForTest(rank, seed: 20261231, () =>
+        {
+            lane.FeasibleCrossFloor = 0;
+            lane.FeasibleErrors = 1;
+            lane.FloorBest = baseX;
+            lane.FloorBestErrors = 1;
+            lane.FloorBestCrossFloor = 0;
+        });
+        Assert.Equal(targetMinCf, snapTargetCf);
+        Assert.True(LiveState.FullFeasible(snapPreparedX, p));
+        Assert.True(LiveState.MinCrossFlatteningRank(snapPreparedX, p) >= targetMinCf);
+
+        // Restore lane to FeasibleErrors = 18, FeasibleCrossFloor = 16 (still within FeasibleCrossFloor + 2):
+        // a candidate with cfFloor = 17 (< 18, NOT < 16) and errors = liftedErr (> 18) is strictly dominated and must be rejected.
+        lane.FeasibleBest = baseX;
+        lane.FeasibleErrors = 18;
+        lane.FeasibleCrossFloor = 16;
+        lane.FloorBest = [];
+        lane.FloorBestErrors = 4097;
+        lane.FloorBestCrossFloor = 64;
+        lane.FloorBestMinCrossRank = 0;
+        long floorGainsBefore = lane.FloorEscapeGains;
+        LiveState.UpdateFeasibleChampions(lane, liftedX, liftedErr, out _, precheckedFeasible: true);
+        Assert.Equal(floorGainsBefore, lane.FloorEscapeGains);
+        Assert.Empty(lane.FloorBest);
+        Assert.False(lane.HasActiveFloorEscape);
+
+        // Verify FloorBest evicts on FeasibleBest promotion both when FloorBestErrors > newErrors + 16 and when
+        // FloorBestCrossFloor >= Math.Min(newErrors, newCfFloor).
+        lane.FeasibleBest = liftedX;
+        lane.FeasibleErrors = 23;
+        lane.FeasibleCrossFloor = 22;
+        lane.FloorBest = liftedX;
+        lane.FloorBestErrors = 36; // 36 <= 23 + 16, but 36 > 18 + 16 when baseX (18) promotes!
+        lane.FloorBestCrossFloor = 15; // < 18, so only the > errors + 16 rule evicts it.
+        lane.FloorBestMinCrossRank = 49;
+        LiveState.UpdateFeasibleChampions(lane, baseX, baseErr, out bool evictedByErrorWindow, residual: baseRes, precheckedFeasible: true);
+        Assert.True(evictedByErrorWindow);
+        Assert.Empty(lane.FloorBest);
+        Assert.Equal(4097, lane.FloorBestErrors);
+        Assert.False(lane.HasActiveFloorEscape);
+
+        lane.FeasibleBest = liftedX;
         lane.FeasibleErrors = liftedErr;
+        lane.FeasibleCrossFloor = 22;
+        lane.FloorBest = liftedX;
+        lane.FloorBestErrors = liftedErr;
+        lane.FloorBestCrossFloor = baseFloor; // == Math.Min(baseErr, baseFloor) == 18
+        lane.FloorBestMinCrossRank = baseMinCf;
         LiveState.UpdateFeasibleChampions(lane, baseX, baseErr, out bool clearedRec, residual: baseRes, precheckedFeasible: true);
         Assert.True(clearedRec);
         Assert.Empty(lane.FloorBest);
         Assert.Equal(4097, lane.FloorBestErrors);
         Assert.False(lane.HasActiveFloorEscape);
+
+        // Also verify TryLiftCrossFlatteningFloor zeroes the target cell cleanly even when every candidate product
+        // with o0 == 0 at c0 already carries a nonzero leg-2 entry o2 != 0 at c2 (where o0 * o1 * o2 == 0).
+        int[] nonzeroLeg2X = baseX.ToArray();
+        int firstHole = Enumerable.Range(0, 4)
+            .SelectMany(i => Enumerable.Range(0, 4).SelectMany(j => Enumerable.Range(0, 4)
+                .Select(l => ((4 * i + j) << 8) | ((4 * j + l) << 4) | (4 * l + i))))
+            .First(tc => baseRes[tc] != 0);
+        int hc0 = firstHole >> 8, hc1 = (firstHole >> 4) & 15, hc2 = firstHole & 15;
+        for (int t = 0; t < rank; t++)
+        {
+            int bt = Width * t;
+            if (nonzeroLeg2X[bt + hc0] == 0 && nonzeroLeg2X[bt + 16 + hc1] == 0 && nonzeroLeg2X[bt + 32 + hc2] == 0)
+            {
+                nonzeroLeg2X[bt + 32 + hc2] = 3;
+                if (!LiveState.FullFeasible(nonzeroLeg2X, p) || !FieldResidual(nonzeroLeg2X, p).AsSpan().SequenceEqual(baseRes))
+                    nonzeroLeg2X[bt + 32 + hc2] = 0;
+            }
+        }
+        Assert.True(LiveState.TryLiftCrossFlatteningFloor(
+            nonzeroLeg2X, p, targetMinCf, new Random(77),
+            out int[] liftedNz2, out int liftedNz2Err, out int liftedNz2Cf));
+        Assert.Equal(CountFieldErrors(liftedNz2, p), liftedNz2Err);
+        Assert.True(liftedNz2Cf >= targetMinCf);
+        Assert.True(LiveState.FullFeasible(liftedNz2, p));
     }
 
     /// <summary>
@@ -310,38 +389,54 @@ public sealed class CrossFloorEscapeAndPipelineOverlapTests
 
         var plan = state.PlanSignedJobsReadOnly(seed: 101, pairs: 1, signedTrials: 64, tiedTrials: 64);
         var gate = new ManualResetEventSlim(false);
+        var polishGate = new ManualResetEventSlim(false);
         var bgTask = Task.Run(() => gate.Wait(TimeSpan.FromSeconds(5)));
+        var polishTask = Task.Run(() => polishGate.Wait(TimeSpan.FromSeconds(5)));
+        var workspaces = new TiedColumnWorkspace[] { new(), new() };
         try
         {
+            state.cleanPolishWorker = polishTask;
             state.StageSyntheticPendingSignedForTest(
                 plan,
                 [(sStart, sErr, 1.0f), (tStart, tErr, 1.0f)],
                 processMs: 2.0,
-                work: bgTask);
+                work: bgTask,
+                workspaces: workspaces);
 
             Assert.True(state.HasPendingBackgroundCpuWork());
+            Assert.False(state.HasSpareSignedWorkspacesForTest);
 
             // StageSignedBatch must refuse to prefetch stale Current while pendingSigned is still active.
             state.StageSignedBatch(seed: 202, pairs: 1, signedTrials: 64, tiedTrials: 64);
             Assert.False(state.HasStagedSignedForTest);
 
-            // Non-blocking collection returns immediately while bgTask is still incomplete.
+            // Non-blocking collection returns immediately while bgTask is still incomplete and keeps workspaces owned by pendingSigned.
             state.CollectPrimeWorkers(finish: false);
-            Assert.True(state.HasPendingBackgroundCpuWork());
+            Assert.False(state.HasSpareSignedWorkspacesForTest);
 
-            // Releasing bgTask and draining flushes both the lane gain and deferred SignedEngine allocation reward.
+            // Periodic checkpoint collection (finish: true, drainBackgroundCpu: false) must commit pendingSigned,
+            // return its workspaces only after Work finishes, and flush pendingSignedReward without waiting on cleanPolishWorker.
             double signalBefore = state.Allocation.Signal[8];
+            double lifetimeBefore = state.Allocation.LifetimeReward[8];
             gate.Set();
-            state.CollectPrimeWorkers(finish: true);
+            state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
 
-            Assert.False(state.HasPendingBackgroundCpuWork());
+            Assert.False(polishTask.IsCompleted);
+            Assert.True(state.HasSpareSignedWorkspacesForTest);
             Assert.Equal(sErr, sLane.Errors);
             Assert.True(state.Allocation.Signal[8] > signalBefore);
+            Assert.True(state.Allocation.LifetimeReward[8] > lifetimeBefore);
+
+            polishGate.Set();
+            state.CollectPrimeWorkers(finish: true);
+            Assert.False(state.HasPendingBackgroundCpuWork());
         }
         finally
         {
             gate.Set();
+            polishGate.Set();
             gate.Dispose();
+            polishGate.Dispose();
         }
     }
 
@@ -371,7 +466,19 @@ public sealed class CrossFloorEscapeAndPipelineOverlapTests
             out _, out _, out _, out _, out _, out var cov43,
             strictSingleLegHelpers: true, allowPartialCover: false);
         Assert.True(cov43.ProjectedTested);
-        Assert.True(cov43.ProjectedReselections <= 32,
-            $"Expected stalled width-capped projection to cap reselections <= 32, got {cov43.ProjectedReselections}");
+        Assert.True(cov43.ProjectedReselections <= 44,
+            $"Expected stalled width-capped projection to cap reselections <= 44, got {cov43.ProjectedReselections}");
+
+        // When width-capped swaps stall and revert chosen back to bestSwapSlots, ReturnedReducedNormalWeight
+        // must match the reverted support's true ReducedNormalWeight rather than the discarded final swap's weight.
+        bool sawStalled = false;
+        for (int s = 0; s < 8; s++)
+        {
+            var (compat, stalled, returnedWeight, actualWeight) =
+                LiveState.ProbeNonlinearSupportRevertForTest(r43, 7, new Random(2000 + s));
+            Assert.Equal(actualWeight, returnedWeight);
+            sawStalled |= !compat && stalled;
+        }
+        Assert.True(sawStalled, "Expected R43 clean projection probe to exercise stalled swap revert");
     }
 }

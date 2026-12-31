@@ -188,6 +188,7 @@ internal static partial class RankGpu
             bool initCompat = eval.Compatible;
             int reselections = 0;
             bool stalledAtMaxWidth = false;
+            int finalReducedNormW = eval.Compatible ? 0 : eval.ReducedNormalWeight;
             if (!eval.Compatible && eval.Separator.Length > 0)
             {
                 int maxCompatibleWidth = Math.Clamp(n - 10, chosen.Count, widthCap);
@@ -243,11 +244,15 @@ internal static partial class RankGpu
                             eval = activeProj.Evaluate(reachOnly: !fullProj);
                             bestSwapUnreach = eval.UnreachableCells;
                             bestSwapNormW = eval.ReducedNormalWeight;
+                            finalReducedNormW = eval.Compatible ? 0 : eval.ReducedNormalWeight;
                         }
                         else if (chosen.Count > minReplaceSlot)
                         {
-                            bestSwapSlots ??= [.. chosen];
-                            bestSwapUsedProds = bestSwapSlots.Count == chosen.Count && nonImprovingSwaps == 0 ? usedProds : bestSwapUsedProds;
+                            if (bestSwapSlots == null)
+                            {
+                                bestSwapSlots = [.. chosen];
+                                bestSwapUsedProds = usedProds;
+                            }
 
                             int weakIdx = minReplaceSlot, weakSc = int.MaxValue;
                             for (int sl = minReplaceSlot; sl < chosen.Count; sl++)
@@ -275,6 +280,7 @@ internal static partial class RankGpu
                             activeProj = rebuiltProj;
                             reselections++;
                             eval = activeProj.Evaluate(reachOnly: !fullProj);
+                            finalReducedNormW = eval.Compatible ? 0 : eval.ReducedNormalWeight;
 
                             if (eval.Compatible ||
                                 eval.UnreachableCells < bestSwapUnreach ||
@@ -303,6 +309,7 @@ internal static partial class RankGpu
                         chosen.Clear();
                         chosen.AddRange(bestSwapSlots);
                         usedProds = bestSwapUsedProds;
+                        finalReducedNormW = bestSwapNormW;
                     }
                 }
                 finally
@@ -316,7 +323,7 @@ internal static partial class RankGpu
             return new(chosen, reqCoverSlots, legNnzAll, assigned, ProjectedTested: true,
                 InitialProjectedCompatible: initCompat, FinalProjectedCompatible: eval.Compatible,
                 ProjectedReselections: reselections, StalledAtMaxWidth: stalledAtMaxWidth,
-                ReducedNormalWeight: eval.Compatible ? 0 : eval.ReducedNormalWeight);
+                ReducedNormalWeight: finalReducedNormW);
         }
 
         // Assign each invisible cell to one product. Reuse coordinates already open
@@ -404,6 +411,28 @@ internal static partial class RankGpu
                 }
             }
             return assignedInvCells;
+        }
+
+        internal static (bool Compatible, bool StalledAtMaxWidth, int ReturnedReducedNormalWeight, int VerifiedActualReducedNormalWeight)
+            ProbeNonlinearSupportRevertForTest(int[] baseX, int p, Random rng)
+        {
+            int[] res = FieldResidual(baseX, p);
+            var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res);
+            var sub = Evaluate216(baseX, p, null, res);
+            bool initClean = sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0;
+            var initCover = ComputeNonlinearSupportCover(baseX, p, res);
+            Span<bool> lockedCol48 = stackalloc bool[Width];
+            lockedCol48.Clear();
+            var support = SelectNonlinearSupport(baseX, p, null, lockedCol48, mw, initCover,
+                initCover.InvisibleCells ?? [], initClean, allowPartialCover: false, rng, res, out _)
+                ?? throw new InvalidOperationException("Expected non-null nonlinear support.");
+            using var verifyProj = new IncrementalProjectionState(baseX, p, res);
+            for (int i = 0; i < support.Slots.Count; i++)
+                verifyProj.AddSlot(support.Slots[i].Prod, support.Slots[i].FixedAxis);
+            var actualEval = verifyProj.Evaluate(reachOnly: false);
+            int actualWeight = actualEval.Compatible ? 0 : actualEval.ReducedNormalWeight;
+            return (support.FinalProjectedCompatible, support.StalledAtMaxWidth, support.ReducedNormalWeight, actualWeight);
         }
     }
 }
