@@ -2,32 +2,32 @@
 namespace {
 // With X,Y,Z three contractions of the same mode, one product contributes
 // a 3x3 skew matrix tensored with a rank-one matrix. Its rank is at most two.
-__global__ void exteriorTest(const int* slices, const int* slots, int rank, int k, int* result) {
-    __shared__ int matrix[48*48], row[48], column[48], pivot;
+__global__ void exteriorTest(const int* __restrict__ slices, const int* __restrict__ slots, int rank, int k, int* __restrict__ result) {
+    __shared__ int matrix[48*48], row[48], column[48];
+    __shared__ unsigned nzMask[2];
     int tid = threadIdx.x;
     const int* group = slots+blockIdx.x*k;
     for (int axis=0;axis<3;axis++) {
         for(int n=tid;n<48*48;n+=256) {
-            int i=n/48, j=n%48, a=i/16, b=j/16, value=0;
+            int i=n/48, j=n%48, a=i>>4, b=j>>4, value=0;
             if(a!=b) {
                 int l=3-a-b;
-                const int* p=slices+axis*(rank+1)*768+l*256+(i%16)*16+j%16;
+                const int* p=slices+axis*(rank+1)*768+l*256+(i&15)*16+(j&15);
                 value=p[rank*768];
                 for(int t=0;t<k;t++) value+=p[group[t]*768];
                 if((a+1)%3!=b) value=-value;
             }
-            matrix[n]=value%groupPrime;
+            matrix[n]=modGroupPrime(value);
         }
         __syncthreads();
         int found=0;
         for(int c=0;c<48 && found+48-c>2*k;c++) {
-            if(!tid) {
-                int r=0;
-                while(r<48 && matrix[48*r+c]==0) ++r;
-                pivot=r;
+            if(tid<64) {
+                unsigned nz=__ballot_sync(0xffffffffu, tid<48 && matrix[48*tid+c]!=0);
+                if((tid&31)==0) nzMask[tid>>5]=nz;
             }
             __syncthreads();
-            int r=pivot;
+            int r=nzMask[0]?(__ffs(nzMask[0])-1):(nzMask[1]?(32+__ffs(nzMask[1])-1):48);
             if(r<48 && ++found>2*k) {
                 if(!tid) result[blockIdx.x]=axis+1;
                 return;
@@ -37,9 +37,11 @@ __global__ void exteriorTest(const int* slices, const int* slots, int rank, int 
             }
             __syncthreads();
             if(r<48) {
-                for(int n=tid;n<48*48;n+=256) {
-                    int i=n/48, j=n%48;
-                    if(j>c) matrix[n]=(int)(((long long)row[c]*matrix[n]-(long long)column[i]*row[j])%groupPrime);
+                int rc=row[c];
+                int cols=47-c;
+                for(int idx=tid;idx<48*cols;idx+=256) {
+                    int i=idx/cols, j=c+1+idx%cols, n=48*i+j;
+                    matrix[n]=modGroupPrime((long long)rc*matrix[n]-(long long)column[i]*row[j]);
                 }
             }
             __syncthreads();
@@ -53,18 +55,23 @@ extern "C" EXPORT int rank_exterior(const int* slices,const int* slots,int rank,
                                                    int count,int* result,float* ms) {
     if(!slices || !slots || !result || !ms || rank<1 || rank>48 || k<1 || k>23 || count<1 || count>32768) return -1;
     for(int i=0;i<count*k;i++) if((unsigned)slots[i]>=(unsigned)rank) return -2;
-    Buffer<int> a,b,c;
-    TimerEvent begin,end;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Buffer<int> a,b,c;
+    static cudaStream_t stream=nullptr;
+    static cudaEvent_t begin=nullptr,end=nullptr;
+    if(!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    if(!begin) CHECK_CUDA(cudaEventCreate(&begin));
+    if(!end) CHECK_CUDA(cudaEventCreate(&end));
     int len=(rank+1)*2304;
     CHECK_CUDA(a.allocate(len)); CHECK_CUDA(b.allocate(count*k)); CHECK_CUDA(c.allocate(count));
-    CHECK_CUDA(cudaEventCreate(&begin.handle)); CHECK_CUDA(cudaEventCreate(&end.handle));
-    CHECK_CUDA(cudaEventRecord(begin.handle));
-    CHECK_CUDA(cudaMemcpy(a.data,slices,len*sizeof(int),cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(b.data,slots,count*k*sizeof(int),cudaMemcpyHostToDevice));
-    exteriorTest<<<count,256>>>(a.data,b.data,rank,k,c.data);
+    CHECK_CUDA(cudaEventRecord(begin,stream));
+    CHECK_CUDA(cudaMemcpyAsync(a.data,slices,len*sizeof(int),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(b.data,slots,count*k*sizeof(int),cudaMemcpyHostToDevice,stream));
+    exteriorTest<<<count,256,0,stream>>>(a.data,b.data,rank,k,c.data);
     CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaMemcpy(result,c.data,count*sizeof(int),cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaEventRecord(end.handle)); CHECK_CUDA(cudaEventSynchronize(end.handle));
-    CHECK_CUDA(cudaEventElapsedTime(ms,begin.handle,end.handle));
+    CHECK_CUDA(cudaMemcpyAsync(result,c.data,count*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaEventRecord(end,stream)); CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaEventElapsedTime(ms,begin,end));
     return 0;
 }

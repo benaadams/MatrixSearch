@@ -2,11 +2,20 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 namespace {
 #include "core_exclusions.cuh"
 template<class T> struct Allocation {
     T* data=nullptr;
+    size_t cap=0;
+    cudaError_t ensure(size_t n){
+        if(n<=cap && data)return cudaSuccess;
+        if(data){cudaFree(data);data=nullptr;cap=0;}
+        cudaError_t rc=cudaMalloc(&data,n*sizeof(T));
+        if(rc==cudaSuccess)cap=n;
+        return rc;
+    }
     ~Allocation(){if(data)cudaFree(data);}
 };
 struct Event {
@@ -209,27 +218,32 @@ extern "C" EXPORT int core_fit_seeded(float* starts,const float* target,float* s
     if(seed && p && !parents)return -2;
     if(rotation < -4)return -3;
     int frozen=rotation<0?-rotation-1:0;
-    Allocation<float> x,y,z,packed;
-    Event begin,end;
-    GPU(cudaMalloc(&x.data,bytes));GPU(cudaMalloc(&y.data,512*sizeof(float)));GPU(cudaMalloc(&z.data,count*sizeof(float)));
-    if(seed && p)GPU(cudaMalloc(&packed.data,2904*sizeof(float)));
-    GPU(cudaEventCreate(&begin.handle));GPU(cudaEventCreate(&end.handle));
-    GPU(cudaEventRecord(begin.handle));
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Allocation<float> x,y,z,packed;
+    static cudaStream_t stream=nullptr;
+    static cudaEvent_t begin=nullptr,end=nullptr;
+    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    if(!begin)GPU(cudaEventCreate(&begin));
+    if(!end)GPU(cudaEventCreate(&end));
+    GPU(x.ensure(size_t(count)*24*(p?15:7)));GPU(y.ensure(512));GPU(z.ensure(count));
+    if(seed && p)GPU(packed.ensure(2904));
+    GPU(cudaEventRecord(begin,stream));
     if(seed){
-        if(p)GPU(cudaMemcpy(packed.data,parents,2904*sizeof(float),cudaMemcpyHostToDevice));
-        seedCore<<<(count*(p?45:21)+127)/128,128>>>(x.data,packed.data,p,count,seed,rotation,warm,guided&1);
+        if(p)GPU(cudaMemcpyAsync(packed.data,parents,2904*sizeof(float),cudaMemcpyHostToDevice,stream));
+        seedCore<<<(count*(p?45:21)+127)/128,128,0,stream>>>(x.data,packed.data,p,count,seed,rotation,warm,guided&1);
         GPU(cudaGetLastError());
-    }else GPU(cudaMemcpy(x.data,starts,bytes,cudaMemcpyHostToDevice));
-    GPU(cudaMemcpy(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice));
-    if(!p)solve<0><<<count,64>>>(y.data,x.data,z.data,count,sweeps);
-    if(p==3&&(guided&2))solve<3,false,true><<<count,64>>>(y.data,x.data,z.data,count,sweeps,frozen);
-    else if(p==3)solve<3><<<count,64>>>(y.data,x.data,z.data,count,sweeps,frozen);
-    if(p==5)solve<5><<<count,64>>>(y.data,x.data,z.data,count,sweeps,frozen);
+    }else GPU(cudaMemcpyAsync(x.data,starts,bytes,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
+    if(!p)solve<0><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps);
+    if(p==3&&(guided&2))solve<3,false,true><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,frozen);
+    else if(p==3)solve<3><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,frozen);
+    if(p==5)solve<5><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,frozen);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpy(starts,x.data,bytes,cudaMemcpyDeviceToHost));
-    GPU(cudaMemcpy(scores,z.data,count*sizeof(float),cudaMemcpyDeviceToHost));
-    GPU(cudaEventRecord(end.handle));GPU(cudaEventSynchronize(end.handle));
-    GPU(cudaEventElapsedTime(ms,begin.handle,end.handle));
+    GPU(cudaMemcpyAsync(starts,x.data,bytes,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(scores,z.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaEventRecord(end,stream));GPU(cudaStreamSynchronize(stream));
+    GPU(cudaEventElapsedTime(ms,begin,end));
     return 0;
 }
 
@@ -257,26 +271,32 @@ __global__ void seedDeficient(float* out,const signed char* locks,const float* p
 extern "C" EXPORT int core_deficient_v2(float* starts,const float* target,float* scores,
         int count,int sweeps,const signed char* locks,const float* parent,unsigned seed,int guided,int visible){
     if(visible<0||visible>9||guided<0||guided>count||!starts||!target||!scores||!locks||count<1||count>8192||sweeps<1||sweeps>128)return -1;
-    Allocation<float> x,y,z,prior;
-    Allocation<signed char> mask;
-    size_t bytes=count*360*sizeof(float);
-    GPU(cudaMalloc(&x.data,bytes));GPU(cudaMalloc(&y.data,512*sizeof(float)));
-    GPU(cudaMalloc(&z.data,count*sizeof(float)));GPU(cudaMalloc(&mask.data,360));
-    GPU(cudaMemcpy(mask.data,locks,360,cudaMemcpyHostToDevice));
-    GPU(cudaMemcpy(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice));
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Allocation<float> x,y,z,prior;
+    static Allocation<signed char> mask;
+    static cudaStream_t stream=nullptr;
+    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    size_t bytes=(size_t)count*360*sizeof(float);
+    GPU(x.ensure((size_t)count*360));GPU(y.ensure(512));
+    GPU(z.ensure(count));GPU(mask.ensure(360));
+    GPU(cudaMemcpyAsync(mask.data,locks,360,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
     if(parent){
-        GPU(cudaMalloc(&prior.data,360*sizeof(float)));
-        GPU(cudaMemcpy(prior.data,parent,360*sizeof(float),cudaMemcpyHostToDevice));
+        GPU(prior.ensure(360));
+        GPU(cudaMemcpyAsync(prior.data,parent,360*sizeof(float),cudaMemcpyHostToDevice,stream));
     }
-    seedDeficient<<<(count*45+127)/128,128>>>(x.data,mask.data,prior.data,seed,count,guided);
+    seedDeficient<<<(count*45+127)/128,128,0,stream>>>(x.data,mask.data,parent?prior.data:nullptr,seed,count,guided);
     GPU(cudaGetLastError());
-    solve<3,true><<<count,64>>>(y.data,x.data,z.data,count,sweeps,visible,mask.data);
+    solve<3,true><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,visible,mask.data);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpy(scores,z.data,count*sizeof(float),cudaMemcpyDeviceToHost));
+    GPU(cudaMemcpyAsync(scores,z.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaStreamSynchronize(stream));
     // Keep every exact hit plus the best three per arm. The other host
     // rows are intentionally unwritten and flagged with an impossible loss.
     if(count<=32){
-        GPU(cudaMemcpy(starts,x.data,bytes,cudaMemcpyDeviceToHost));
+        GPU(cudaMemcpyAsync(starts,x.data,bytes,cudaMemcpyDeviceToHost,stream));
+        GPU(cudaStreamSynchronize(stream));
     }else{
         for(int side=0;side<2;side++){
             int begin=side?guided:0,end=side?count:guided;
@@ -291,10 +311,11 @@ extern "C" EXPORT int core_deficient_v2(float* starts,const float* target,float*
             }
             for(int i=begin;i<end;i++){
                 if(scores[i]==0 || i==best[0] || i==best[1] || i==best[2]){
-                    GPU(cudaMemcpy(starts+i*360,x.data+i*360,360*sizeof(float),cudaMemcpyDeviceToHost));
+                    GPU(cudaMemcpyAsync(starts+i*360,x.data+i*360,360*sizeof(float),cudaMemcpyDeviceToHost,stream));
                 }else scores[i]=513;
             }
         }
+        GPU(cudaStreamSynchronize(stream));
     }
     return 0;
 }
@@ -304,7 +325,7 @@ extern "C" EXPORT int core_deficient_v2(float* starts,const float* target,float*
 // For fixed v these homogeneous equations have only eight unknowns.
 // A basis for each nullspace suffices to span all its rank-one matrices.
 namespace {
-template<int P> __global__ void spaceLines(const int* input,int* output,int directions,int capacity){
+template<int P> __global__ void spaceLines(const int* __restrict__ input,int* __restrict__ output,int directions,int capacity){
     __shared__ int r[1041],freeCols[64];
     int chart=blockIdx.y;
     for(int i=threadIdx.x;i<1041;i+=blockDim.x)r[i]=input[1041*chart+i];
@@ -325,25 +346,46 @@ template<int P> __global__ void spaceLines(const int* input,int* output,int dire
     int code=id,limit=1;
     while(code>=limit){code-=limit;limit*=P;}
     code+=limit;
-    int v[8],w[8],g[8][8]={};
-    for(int i=0,t=code;i<8;i++,t/=P)v[i]=t%P;
+    // Pack v[8] and each row of g[8][8] into 32-bit integers (4 bits/entry) -> 0 B stack frame!
+    unsigned vPack=0;
+    for(int i=0,t=code;i<8;i++,t/=P)vPack|=(unsigned)(t%P)<<(4*i);
+    unsigned g0=0,g1=0,g2=0,g3=0,g4=0,g5=0,g6=0,g7=0;
+    auto getG=[&](int i)->unsigned{return i==0?g0:i==1?g1:i==2?g2:i==3?g3:i==4?g4:i==5?g5:i==6?g6:g7;};
+    auto setG=[&](int i,unsigned val){if(i==0)g0=val;else if(i==1)g1=val;else if(i==2)g2=val;else if(i==3)g3=val;else if(i==4)g4=val;else if(i==5)g5=val;else if(i==6)g6=val;else g7=val;};
     unsigned mask=0;
     for(int h=0;h<64-d;h++){
         int j=freeCols[h];
-        int row[8]={};
-        row[j&7]=v[j>>3];
+        int r0=0,r1=0,r2=0,r3=0,r4=0,r5=0,r6=0,r7=0;
+        auto addR=[&](int idx,int delta){
+            if(idx==0)r0+=delta;else if(idx==1)r1+=delta;else if(idx==2)r2+=delta;else if(idx==3)r3+=delta;
+            else if(idx==4)r4+=delta;else if(idx==5)r5+=delta;else if(idx==6)r6+=delta;else r7+=delta;
+        };
+        addR(j&7,int((vPack>>(4*(j>>3)))&7u));
         for(int i=0;i<d;i++){
             int b=r[65*i+64];
-            row[b&7]-=v[b>>3]*r[65*i+j];
+            addR(b&7,-int((vPack>>(4*(b>>3)))&7u)*r[65*i+j]);
         }
+        auto getR=[&](int i)->int{return i==0?r0:i==1?r1:i==2?r2:i==3?r3:i==4?r4:i==5?r5:i==6?r6:r7;};
+        #pragma unroll
         for(int i=0;i<8;i++){
-            int a=(row[i]%P+P)%P;
+            int a=(getR(i)%P+P)%P;
             if(!a)continue;
             if(mask&(1u<<i)){
-                for(int k=i+1;k<8;k++)row[k]-=a*g[i][k];
+                unsigned gi=getG(i);
+                if(i<1)r1-=a*int((gi>>4)&7u);  if(i<2)r2-=a*int((gi>>8)&7u);  if(i<3)r3-=a*int((gi>>12)&7u);
+                if(i<4)r4-=a*int((gi>>16)&7u); if(i<5)r5-=a*int((gi>>20)&7u); if(i<6)r6-=a*int((gi>>24)&7u);
+                if(i<7)r7-=a*int((gi>>28)&7u);
             }else{
                 int inv=P==3?a:(a==2?3:a==3?2:a);
-                for(int k=i+1;k<8;k++)g[i][k]=((row[k]%P+P)*inv)%P;
+                unsigned packed=0;
+                if(i<1)packed|=(unsigned)(((r1%P+P)*inv)%P)<<4;
+                if(i<2)packed|=(unsigned)(((r2%P+P)*inv)%P)<<8;
+                if(i<3)packed|=(unsigned)(((r3%P+P)*inv)%P)<<12;
+                if(i<4)packed|=(unsigned)(((r4%P+P)*inv)%P)<<16;
+                if(i<5)packed|=(unsigned)(((r5%P+P)*inv)%P)<<20;
+                if(i<6)packed|=(unsigned)(((r6%P+P)*inv)%P)<<24;
+                if(i<7)packed|=(unsigned)(((r7%P+P)*inv)%P)<<28;
+                setG(i,packed);
                 mask|=1u<<i;
                 if(mask==255)return;
                 break;
@@ -352,11 +394,17 @@ template<int P> __global__ void spaceLines(const int* input,int* output,int dire
     }
     for(int j=0;j<8;j++)if(!(mask&(1u<<j))){
         int value=0;
+        unsigned wPack=0;
+        #pragma unroll
         for(int i=7;i>=0;i--){
-            int z=i==j;
-            if(mask&(1u<<i))for(int k=i+1;k<8;k++)z-=g[i][k]*w[k];
-            w[i]=(z%P+P)%P;
-            value=P*value+w[i];
+            int z=(i==j);
+            if(mask&(1u<<i)){
+                unsigned gi=getG(i);
+                for(int k=i+1;k<8;k++)z-=int((gi>>(4*k))&7u)*int((wPack>>(4*k))&7u);
+            }
+            int wi=(z%P+P)%P;
+            wPack|=(unsigned)wi<<(4*i);
+            value=P*value+wi;
         }
         int at=atomicAdd(output,1);
         if(at<capacity){output[1+2*at]=code;output[2+2*at]=value;}
@@ -367,15 +415,20 @@ extern "C" EXPORT int core_space_lines(const int* input,int* output,int p,int co
     if(!input||!output||(p!=3&&p!=5)||count<1||count>128||capacity<16||capacity>8192)return -1;
     int n=p==3?3280:97656;
     int bytes=count*(1+2*capacity)*sizeof(int);
-    Allocation<int> a,b;
-    GPU(cudaMalloc(&a.data,count*1041*sizeof(int)));GPU(cudaMalloc(&b.data,bytes));
-    GPU(cudaMemcpy(a.data,input,count*1041*sizeof(int),cudaMemcpyHostToDevice));
-    GPU(cudaMemset(b.data,0,bytes));
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Allocation<int> a,b;
+    static cudaStream_t stream=nullptr;
+    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    GPU(a.ensure(count*1041));GPU(b.ensure(count*(1+2*capacity)));
+    GPU(cudaMemcpyAsync(a.data,input,count*1041*sizeof(int),cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemsetAsync(b.data,0,bytes,stream));
     dim3 blocks((n+127)/128,count);
-    if(p==3)spaceLines<3><<<blocks,128>>>(a.data,b.data,n,capacity);
-    else spaceLines<5><<<blocks,128>>>(a.data,b.data,n,capacity);
+    if(p==3)spaceLines<3><<<blocks,128,0,stream>>>(a.data,b.data,n,capacity);
+    else spaceLines<5><<<blocks,128,0,stream>>>(a.data,b.data,n,capacity);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpy(output,b.data,bytes,cudaMemcpyDeviceToHost));
+    GPU(cudaMemcpyAsync(output,b.data,bytes,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaStreamSynchronize(stream));
     return 0;
 }
 

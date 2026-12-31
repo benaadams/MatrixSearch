@@ -126,24 +126,30 @@ extern "C" EXPORT int core_refine_support(float* values,const float* target,floa
         int* info,const int* table,int size,int count,int passes,int frozen,int alpha,float* ms){
     if(!values||!target||!scores||!info||!table||!ms||size!=supportSize||count<1||count>8192||
         passes<1||passes>8||frozen<0||frozen>3||alpha<0||alpha>4)return -1;
-    Allocation<int> stats,data;
-    Allocation<float> input,y,cost;
-    Event begin,end;
-    GPU(cudaMalloc(&stats.data,2*count*sizeof(int)));
-    GPU(cudaMalloc(&data.data,size*sizeof(int)));
-    GPU(cudaMalloc(&input.data,360*count*sizeof(float)));
-    GPU(cudaMalloc(&y.data,512*sizeof(float)));
-    GPU(cudaMalloc(&cost.data,count*sizeof(float)));
-    GPU(cudaEventCreate(&begin.handle));GPU(cudaEventCreate(&end.handle));GPU(cudaEventRecord(begin.handle));
-    GPU(cudaMemcpy(data.data,table,size*sizeof(int),cudaMemcpyHostToDevice));
-    GPU(cudaMemcpy(input.data,values,360*count*sizeof(float),cudaMemcpyHostToDevice));
-    GPU(cudaMemcpy(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice));
-    refineSupport<<<count,128>>>(input.data,y.data,cost.data,stats.data,data.data,count,passes,frozen,alpha);
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Allocation<int> stats,data;
+    static Allocation<float> input,y,cost;
+    static cudaStream_t stream=nullptr;
+    static cudaEvent_t begin=nullptr,end=nullptr;
+    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    if(!begin)GPU(cudaEventCreate(&begin));
+    if(!end)GPU(cudaEventCreate(&end));
+    GPU(stats.ensure((size_t)2*count));
+    GPU(data.ensure(size));
+    GPU(input.ensure((size_t)360*count));
+    GPU(y.ensure(512));
+    GPU(cost.ensure(count));
+    GPU(cudaEventRecord(begin,stream));
+    GPU(cudaMemcpyAsync(data.data,table,(size_t)size*sizeof(int),cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(input.data,values,(size_t)360*count*sizeof(float),cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
+    refineSupport<<<count,128,0,stream>>>(input.data,y.data,cost.data,stats.data,data.data,count,passes,frozen,alpha);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpy(info,stats.data,2*count*sizeof(int),cudaMemcpyDeviceToHost));
-    GPU(cudaMemcpy(values,input.data,360*count*sizeof(float),cudaMemcpyDeviceToHost));
-    GPU(cudaMemcpy(scores,cost.data,count*sizeof(float),cudaMemcpyDeviceToHost));
-    GPU(cudaEventRecord(end.handle));GPU(cudaEventSynchronize(end.handle));
-    GPU(cudaEventElapsedTime(ms,begin.handle,end.handle));
+    GPU(cudaMemcpyAsync(info,stats.data,(size_t)2*count*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(values,input.data,(size_t)360*count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(scores,cost.data,(size_t)count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaEventRecord(end,stream));GPU(cudaStreamSynchronize(stream));
+    GPU(cudaEventElapsedTime(ms,begin,end));
     return 0;
 }

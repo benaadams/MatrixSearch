@@ -2,8 +2,51 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <algorithm>
+#include <mutex>
 
 namespace {
+template<int P>
+__device__ __forceinline__ int mulModSmall(int a, int b) {
+    int p = a * b;
+    if constexpr (P == 3) return p == 4 ? 1 : p;
+    else if constexpr (P == 5) {
+        // a, b in 0..4 => p in 0..16
+        int q = (p * 52) >> 8;
+        int r = p - q * 5;
+        return r >= 5 ? r - 5 : r;
+    } else return p % P;
+}
+template<int P>
+__device__ __forceinline__ int addModSmall(int a, int b) {
+    int s = a + b;
+    return s >= P ? s - P : s;
+}
+template<int P>
+__device__ __forceinline__ int subModSmall(int a, int b) {
+    int d = a - b;
+    return d < 0 ? d + P : d;
+}
+
+struct PersistentBuf {
+    unsigned char* data = nullptr;
+    size_t cap = 0;
+    cudaStream_t stream = nullptr;
+    cudaError_t ensure(size_t bytes) {
+        if (!stream) {
+            cudaError_t rc = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            if (rc != cudaSuccess) return rc;
+        }
+        if (bytes <= cap && data) return cudaSuccess;
+        if (data) { cudaFree(data); data = nullptr; cap = 0; }
+        cudaError_t rc = cudaMalloc(&data, bytes);
+        if (rc == cudaSuccess) cap = bytes;
+        return rc;
+    }
+    ~PersistentBuf() {
+        if (data) cudaFree(data);
+        if (stream) cudaStreamDestroy(stream);
+    }
+};
 // On row i of any cyclic axis the target contains an identity at
 // (4*(i%4)+x,4*y+i/4). The determinant after two rank-one changes is
 // affine in each change separately. Four evaluations give all p^2 tests.
@@ -33,21 +76,24 @@ __device__ inline int cornerDet(const unsigned char *f,const unsigned char *r,
 
 // One block per start. Half a warp cooperates on one coordinate, scoring
 // all 256 equations affected by simultaneous changes to two products.
-template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned char *source, unsigned char *starts,
-                                      int *scores, int sweeps, unsigned seed,const unsigned char *locks=nullptr,const unsigned char *weights=nullptr,int bonus=0,bool matched=false) {
+template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned char * __restrict__ source, unsigned char * __restrict__ starts,
+                                      int * __restrict__ scores, int sweeps, unsigned seed,const unsigned char * __restrict__ locks=nullptr,const unsigned char * __restrict__ weights=nullptr,int bonus=0,bool matched=false) {
     __shared__ unsigned char f[(N*48)];
     __shared__ unsigned char residual[4096];
     __shared__ int finalCount[8];
     const int tid=threadIdx.x, i=tid>>4, j=tid&15, lane=blockIdx.x;
+    const unsigned halfMask=(tid&16)?0xffff0000u:0x0000ffffu;
     const bool coupled=N==47||(lane&1)!=0;
     const bool variant=N==47&&(lane&1)!=0;
     starts+=lane*(N*48);
     for(int h=tid;h<(N*48);h+=256) f[h]=starts[h];
     __syncthreads();
     for(int h=tid;h<4096;h+=256){
+        int x=h>>8, y=(h>>4)&15, z=h&15;
         int r=source[h];
-        for(int t=0;t<(N*48);t+=48) r-=f[t+h/256]*f[t+16+h/16%16]*f[t+32+h%16];
-        residual[h]=(r+P*1024)%P;
+        #pragma unroll 4
+        for(int t=0;t<(N*48);t+=48) r-=int(f[t+x])*int(f[t+16+y])*int(f[t+32+z]);
+        residual[h]=(unsigned char)((r+P*1024)%P);
     }
     __syncthreads();
     unsigned state=seed+static_cast<unsigned>(lane/2)*2654435761U;
@@ -55,29 +101,58 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
         state=state*1664525U+1013904223U;
         int offset=state%N, stride=(state>>8)&3;
         stride=stride==0?1:stride==1?2:stride==2?4:7;
+        const bool useWeights=variant && sweep<sweeps/2;
         for(int a=0;a<3;a++){
             int axis=(a+sweep+int(state%3))%3;
             int b=(axis+1)%3, c=(axis+2)%3;
             int base=(256>>(4*axis))*i+(256>>(4*b))*j, step=256>>(4*c);
-            // Control and treatment each visit all 15 slots exactly once.
+            // Control and treatment each visit all slots exactly once.
             for(int pair=0;pair<(N+1)/2;pair++){
                 int u=48*((offset+stride*2*pair)%N),v=48*((offset+stride*(2*pair+1))%N);
                 bool both=coupled && pair<N/2;
                 int first=f[u+16*b+j], second=both?f[v+16*b+j]:0;
-                bool holdU=variant && locks[u+16*axis+i]!=0;
-                bool holdV=variant && both && locks[v+16*axis+i]!=0;
+                bool holdU=variant && __ldg(locks+u+16*axis+i)!=0;
+                bool holdV=variant && both && __ldg(locks+v+16*axis+i)!=0;
                 int votes[P*P]={};
-                #pragma unroll 1
-                for(int k=0;k<16;k++){
-                    int x=first*f[u+16*c+k]%P,y=second*f[v+16*c+k]%P;
-                    if((x|y)==0)continue;
-                    int r=residual[base+k*step];
-                    int w=variant && sweep<sweeps/2?weights[base+k*step]:1;
-                    #pragma unroll
-                    for(int d=0;d<P;d++){
-                        #pragma unroll
-                        for(int e=0;e<P;e++)
-                            votes[d*P+e]+=((d*x+e*y)%P==r)?w:0;
+                if((first|second)!=0){
+                    const unsigned char* fu=f+u+16*c;
+                    const unsigned char* fv=f+v+16*c;
+                    if constexpr(P==3){
+                        #pragma unroll 4
+                        for(int k=0;k<16;k++){
+                            int x=mulModSmall<3>(first,fu[k]), y=mulModSmall<3>(second,fv[k]);
+                            if((x|y)==0)continue;
+                            int idx=base+k*step;
+                            int r=residual[idx];
+                            int w=useWeights?int(__ldg(weights+idx)):1;
+                            int dx2=x?(3-x):0;
+                            int r0=r;
+                            int r1=subModSmall<3>(r0,y);
+                            int r2=subModSmall<3>(r1,y);
+                            votes[0]+=(r0==0)?w:0; votes[1]+=(r1==0)?w:0; votes[2]+=(r2==0)?w:0;
+                            votes[3]+=(r0==x)?w:0; votes[4]+=(r1==x)?w:0; votes[5]+=(r2==x)?w:0;
+                            votes[6]+=(r0==dx2)?w:0; votes[7]+=(r1==dx2)?w:0; votes[8]+=(r2==dx2)?w:0;
+                        }
+                    }else{
+                        #pragma unroll 1
+                        for(int k=0;k<16;k++){
+                            int x=mulModSmall<P>(first,fu[k]), y=mulModSmall<P>(second,fv[k]);
+                            if((x|y)==0)continue;
+                            int idx=base+k*step;
+                            int r=residual[idx];
+                            int w=useWeights?int(__ldg(weights+idx)):1;
+                            int re[P];
+                            re[0]=r;
+                            #pragma unroll
+                            for(int e=1;e<P;e++)re[e]=subModSmall<P>(re[e-1],y);
+                            int dx=0;
+                            #pragma unroll
+                            for(int d=0;d<P;d++){
+                                #pragma unroll
+                                for(int e=0;e<P;e++) votes[d*P+e]+=(re[e]==dx)?w:0;
+                                dx=addModSmall<P>(dx,x);
+                            }
+                        }
                     }
                 }
                 [[maybe_unused]] int t0=0,t1=0,t2=0,t3=0;
@@ -95,9 +170,7 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
                 int win=-1,du=0,dv=0;
                 #pragma unroll
                 for(int n=0;n<P*P;n++){
-                    int value=votes[n];
-                    #pragma unroll
-                    for(int l=8;l>0;l>>=1)value+=__shfl_xor_sync(0xffffffff,value,l,16);
+                    int value=__reduce_add_sync(halfMask,votes[n]);
                     if constexpr(Guard){
                         int det=t0+t1*(n/P)+t2*(n%P)+t3*(n/P)*(n%P);
                         if(det%P!=0)value+=bonus;
@@ -106,37 +179,62 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
                 }
                 if(!both)dv=0;
                 if(j==0){
-                    f[u+16*axis+i]=(f[u+16*axis+i]+du)%P;
-                    if(both)f[v+16*axis+i]=(f[v+16*axis+i]+dv)%P;
+                    if(du)f[u+16*axis+i]=addModSmall<P>(f[u+16*axis+i],du);
+                    if(both && dv)f[v+16*axis+i]=addModSmall<P>(f[v+16*axis+i],dv);
                 }
-                for(int k=0;k<16;k++){
-                    int id=base+k*step;
-                    int change=du*first*f[u+16*c+k]+dv*second*f[v+16*c+k];
-                    residual[id]=(residual[id]+P*64-change)%P;
+                int duf=mulModSmall<P>(du,first), dvs=mulModSmall<P>(dv,second);
+                if((duf|dvs)!=0){
+                    const unsigned char* fu=f+u+16*c;
+                    const unsigned char* fv=f+v+16*c;
+                    #pragma unroll 4
+                    for(int k=0;k<16;k++){
+                        int id=base+k*step;
+                        int ch=mulModSmall<P>(duf,fu[k])+mulModSmall<P>(dvs,fv[k]);
+                        int r=int(residual[id])-ch;
+                        if(r<0)r+=P;
+                        if(r<0)r+=P;
+                        residual[id]=(unsigned char)r;
+                    }
                 }
                 // The single-coordinate control visits the second product
                 // after committing the first update to its own residual row.
                 if(!coupled && pair<N/2){
                     int count[P]={};
                     int scale=f[v+16*b+j];
-                    for(int k=0;k<16;k++){
-                        int x=scale*f[v+16*c+k]%P;
-                        int r=residual[base+k*step];
-                        #pragma unroll
-                        for(int d=0;d<P;d++)count[d]+=(d*x)%P==r;
+                    if(scale!=0){
+                        const unsigned char* fv=f+v+16*c;
+                        #pragma unroll 4
+                        for(int k=0;k<16;k++){
+                            int x=mulModSmall<P>(scale,fv[k]);
+                            int r=residual[base+k*step];
+                            int dx=0;
+                            #pragma unroll
+                            for(int d=0;d<P;d++){count[d]+=(dx==r);dx=addModSmall<P>(dx,x);}
+                        }
+                    }else{
+                        #pragma unroll 4
+                        for(int k=0;k<16;k++){
+                            int z=(residual[base+k*step]==0);
+                            #pragma unroll
+                            for(int d=0;d<P;d++)count[d]+=z;
+                        }
                     }
                     win=-1;dv=0;
                     #pragma unroll
                     for(int d=0;d<P;d++){
-                        int value=count[d];
-                        #pragma unroll
-                        for(int l=8;l>0;l>>=1)value+=__shfl_xor_sync(0xffffffff,value,l,16);
+                        int value=__reduce_add_sync(halfMask,count[d]);
                         if(value>win){win=value;dv=d;}
                     }
-                    if(j==0)f[v+16*axis+i]=(f[v+16*axis+i]+dv)%P;
-                    for(int k=0;k<16;k++){
-                        int id=base+k*step;
-                        residual[id]=(residual[id]+P*16-dv*scale*f[v+16*c+k])%P;
+                    if(j==0 && dv)f[v+16*axis+i]=addModSmall<P>(f[v+16*axis+i],dv);
+                    int dvs2=mulModSmall<P>(dv,scale);
+                    if(dvs2!=0){
+                        const unsigned char* fv=f+v+16*c;
+                        #pragma unroll 4
+                        for(int k=0;k<16;k++){
+                            int id=base+k*step;
+                            int r=int(residual[id])-mulModSmall<P>(dvs2,fv[k]);
+                            residual[id]=(unsigned char)(r<0?r+P:r);
+                        }
                     }
                 }
             }
@@ -156,11 +254,12 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
             if(cornerDet<P>(f,residual,axis,(axis+1)%3,(axis+2)%3,tid%16,0,0,false,0)==0)n+=4097;
         }
     }
-    for(int l=16;l>0;l>>=1)n+=__shfl_xor_sync(0xffffffff,n,l);
-    if((tid&31)==0)finalCount[tid/32]=n;
+    n=__reduce_add_sync(0xffffffffu,n);
+    if((tid&31)==0)finalCount[tid>>5]=n;
     __syncthreads();
     if(tid==0){
         int total=0;
+        #pragma unroll
         for(int k=0;k<8;k++)total+=finalCount[k];
         scores[lane]=total;
     }
@@ -174,19 +273,22 @@ struct DeviceData {
 extern "C" EXPORT int rank_pair_repair(unsigned char *source,unsigned char *starts,
     int *scores,int p,int count,int sweeps,unsigned seed) {
     if(count<=0||count>4096||(count&1)||sweeps<=0||sweeps>32||(p!=3&&p!=5))return -1;
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     size_t size=size_t(count)*720;
     #define CHECK(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
-    CHECK(cudaMalloc(&buf.data,4096+size+count*sizeof(int)));
+    CHECK(buf.ensure(4096+size+count*sizeof(int)));
     unsigned char *f=buf.data+4096;
     int *cost=reinterpret_cast<int*>(f+size);
-    CHECK(cudaMemcpy(buf.data,source,4096,cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(f,starts,size,cudaMemcpyHostToDevice));
-    if(p==3)repair<3><<<count,256>>>(buf.data,f,cost,sweeps,seed);
-    else repair<5><<<count,256>>>(buf.data,f,cost,sweeps,seed);
+    CHECK(cudaMemcpyAsync(buf.data,source,4096,cudaMemcpyHostToDevice,buf.stream));
+    CHECK(cudaMemcpyAsync(f,starts,size,cudaMemcpyHostToDevice,buf.stream));
+    if(p==3)repair<3><<<count,256,0,buf.stream>>>(buf.data,f,cost,sweeps,seed);
+    else repair<5><<<count,256,0,buf.stream>>>(buf.data,f,cost,sweeps,seed);
     CHECK(cudaGetLastError());
-    CHECK(cudaMemcpy(starts,f,size,cudaMemcpyDeviceToHost));
-    CHECK(cudaMemcpy(scores,cost,count*sizeof(int),cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpyAsync(starts,f,size,cudaMemcpyDeviceToHost,buf.stream));
+    CHECK(cudaMemcpyAsync(scores,cost,count*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
+    CHECK(cudaStreamSynchronize(buf.stream));
     #undef CHECK
     return 0;
 }
@@ -224,17 +326,20 @@ __global__ void comm3rank(const int *data,const int *dirs,unsigned char *out,int
 }
 extern "C" EXPORT int rank_comm3(int *data,int *dirs,unsigned char *out,int m,int n){
     if(m<=0||m>3280||n<=0||n>3280)return -1;
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     #ifndef CHECK
     #define CHECK(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
     #endif
     int ds=m*168*sizeof(int),qs=n*sizeof(int);
-    CHECK(cudaMalloc(&buf.data,ds+qs+m*n));
-    CHECK(cudaMemcpy(buf.data,data,ds,cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(buf.data+ds,dirs,qs,cudaMemcpyHostToDevice));
-    comm3rank<<<dim3((n+127)/128,m),128>>>(reinterpret_cast<int*>(buf.data),reinterpret_cast<int*>(buf.data+ds),buf.data+ds+qs,n);
+    CHECK(buf.ensure((size_t)ds+qs+(size_t)m*n));
+    CHECK(cudaMemcpyAsync(buf.data,data,ds,cudaMemcpyHostToDevice,buf.stream));
+    CHECK(cudaMemcpyAsync(buf.data+ds,dirs,qs,cudaMemcpyHostToDevice,buf.stream));
+    comm3rank<<<dim3((n+127)/128,m),128,0,buf.stream>>>(reinterpret_cast<int*>(buf.data),reinterpret_cast<int*>(buf.data+ds),buf.data+ds+qs,n);
     CHECK(cudaGetLastError());
-    CHECK(cudaMemcpy(out,buf.data+ds+qs,m*n,cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpyAsync(out,buf.data+ds+qs,(size_t)m*n,cudaMemcpyDeviceToHost,buf.stream));
+    CHECK(cudaStreamSynchronize(buf.stream));
     return 0;
 }
 // Three independent warp reductions on the residual of a full 47-product batch.
@@ -288,31 +393,34 @@ __global__ void defectRanks47(const unsigned char *target,const unsigned char *d
 static int runFree47(unsigned char *source,unsigned char *starts,
     int *scores,int p,int count,int sweeps,unsigned seed,unsigned char *locks,unsigned char *weights,int bonus,bool matched=false,int *modes=nullptr){
     if(count<=0||count>4096||(count&1)||sweeps<=0||sweeps>32||(p!=3&&p!=5))return -1;
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     size_t size=size_t(count)*2256;
     #define TRY47(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
-    TRY47(cudaMalloc(&buf.data,8192+2256+size+count*sizeof(int)));
+    TRY47(buf.ensure(8192+2256+size+count*sizeof(int)));
     unsigned char *w=buf.data+4096,*l=w+4096,*f=l+2256;
     int *cost=reinterpret_cast<int*>(f+size);
-    TRY47(cudaMemcpy(buf.data,source,4096,cudaMemcpyHostToDevice));
-    TRY47(cudaMemcpy(w,weights,4096,cudaMemcpyHostToDevice));
-    TRY47(cudaMemcpy(l,locks,2256,cudaMemcpyHostToDevice));
-    TRY47(cudaMemcpy(f,starts,size,cudaMemcpyHostToDevice));
+    TRY47(cudaMemcpyAsync(buf.data,source,4096,cudaMemcpyHostToDevice,buf.stream));
+    TRY47(cudaMemcpyAsync(w,weights,4096,cudaMemcpyHostToDevice,buf.stream));
+    TRY47(cudaMemcpyAsync(l,locks,2256,cudaMemcpyHostToDevice,buf.stream));
+    TRY47(cudaMemcpyAsync(f,starts,size,cudaMemcpyHostToDevice,buf.stream));
     if(bonus>0){
-        if(p==3)repair<3,47,true><<<count,256>>>(buf.data,f,cost,sweeps,seed,l,w,bonus,matched);
-        else repair<5,47,true><<<count,256>>>(buf.data,f,cost,sweeps,seed,l,w,bonus,matched);
+        if(p==3)repair<3,47,true><<<count,256,0,buf.stream>>>(buf.data,f,cost,sweeps,seed,l,w,bonus,matched);
+        else repair<5,47,true><<<count,256,0,buf.stream>>>(buf.data,f,cost,sweeps,seed,l,w,bonus,matched);
     }
-    else if(p==3)repair<3,47><<<count,256>>>(buf.data,f,cost,sweeps,seed,l,w);
-    else repair<5,47><<<count,256>>>(buf.data,f,cost,sweeps,seed,l,w);
+    else if(p==3)repair<3,47><<<count,256,0,buf.stream>>>(buf.data,f,cost,sweeps,seed,l,w);
+    else repair<5,47><<<count,256,0,buf.stream>>>(buf.data,f,cost,sweeps,seed,l,w);
     TRY47(cudaGetLastError());
-    TRY47(cudaMemcpy(starts,f,size,cudaMemcpyDeviceToHost));
-    TRY47(cudaMemcpy(scores,cost,count*sizeof(int),cudaMemcpyDeviceToHost));
+    TRY47(cudaMemcpyAsync(starts,f,size,cudaMemcpyDeviceToHost,buf.stream));
+    TRY47(cudaMemcpyAsync(scores,cost,count*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
     if(modes){
-        if(p==3)defectRanks47<3><<<count,96>>>(buf.data,f,cost);
-        else defectRanks47<5><<<count,96>>>(buf.data,f,cost);
+        if(p==3)defectRanks47<3><<<count,96,0,buf.stream>>>(buf.data,f,cost);
+        else defectRanks47<5><<<count,96,0,buf.stream>>>(buf.data,f,cost);
         TRY47(cudaGetLastError());
-        TRY47(cudaMemcpy(modes,cost,count*sizeof(int),cudaMemcpyDeviceToHost));
+        TRY47(cudaMemcpyAsync(modes,cost,count*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
     }
+    TRY47(cudaStreamSynchronize(buf.stream));
     #undef TRY47
     return 0;
 }
@@ -375,18 +483,21 @@ template<int P> __global__ void rankShifts(const unsigned char *data,const int *
 }
 extern "C" EXPORT int rank_shifts(unsigned char *data,int *codes,int n,int prime,unsigned char *ranks){
     if(n<=0||n>65536||(prime!=3&&prime!=5&&prime!=7))return -1;
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     #define TRYSHIFT(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
-    TRYSHIFT(cudaMalloc(&buf.data,48*256+5*n));
+    TRYSHIFT(buf.ensure(48*256+(size_t)5*n));
     int *c=reinterpret_cast<int*>(buf.data+48*256);
     unsigned char *o=buf.data+48*256+4*n;
-    TRYSHIFT(cudaMemcpy(buf.data,data,48*256,cudaMemcpyHostToDevice));
-    TRYSHIFT(cudaMemcpy(c,codes,4*n,cudaMemcpyHostToDevice));
-    if(prime==3)rankShifts<3><<<(n+7)/8,128>>>(buf.data,c,n,o);
-    else if(prime==5)rankShifts<5><<<(n+7)/8,128>>>(buf.data,c,n,o);
-    else rankShifts<7><<<(n+7)/8,128>>>(buf.data,c,n,o);
+    TRYSHIFT(cudaMemcpyAsync(buf.data,data,48*256,cudaMemcpyHostToDevice,buf.stream));
+    TRYSHIFT(cudaMemcpyAsync(c,codes,(size_t)4*n,cudaMemcpyHostToDevice,buf.stream));
+    if(prime==3)rankShifts<3><<<(n+7)/8,128,0,buf.stream>>>(buf.data,c,n,o);
+    else if(prime==5)rankShifts<5><<<(n+7)/8,128,0,buf.stream>>>(buf.data,c,n,o);
+    else rankShifts<7><<<(n+7)/8,128,0,buf.stream>>>(buf.data,c,n,o);
     TRYSHIFT(cudaGetLastError());
-    TRYSHIFT(cudaMemcpy(ranks,o,n,cudaMemcpyDeviceToHost));
+    TRYSHIFT(cudaMemcpyAsync(ranks,o,n,cudaMemcpyDeviceToHost,buf.stream));
+    TRYSHIFT(cudaStreamSynchronize(buf.stream));
     #undef TRYSHIFT
     return 0;
 }
@@ -470,16 +581,19 @@ __global__ void tail3(const float *starts,const unsigned char *target,unsigned *
 }
 extern "C" EXPORT int rank_tail3(float *starts,unsigned char *target,int n,unsigned *result){
     if(n<=0||n>65536)return -1;
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     #define TRYT(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
-    size_t bytes=n*360*sizeof(float);
-    TRYT(cudaMalloc(&buf.data,bytes+512+24*n));
+    size_t bytes=(size_t)n*360*sizeof(float);
+    TRYT(buf.ensure(bytes+512+(size_t)24*n));
     auto out=reinterpret_cast<unsigned*>(buf.data+bytes+512);
-    TRYT(cudaMemcpy(buf.data,starts,bytes,cudaMemcpyHostToDevice));
-    TRYT(cudaMemcpy(buf.data+bytes,target,512,cudaMemcpyHostToDevice));
-    tail3<<<n,128>>>(reinterpret_cast<float*>(buf.data),buf.data+bytes,out);
+    TRYT(cudaMemcpyAsync(buf.data,starts,bytes,cudaMemcpyHostToDevice,buf.stream));
+    TRYT(cudaMemcpyAsync(buf.data+bytes,target,512,cudaMemcpyHostToDevice,buf.stream));
+    tail3<<<n,128,0,buf.stream>>>(reinterpret_cast<float*>(buf.data),buf.data+bytes,out);
     TRYT(cudaGetLastError());
-    TRYT(cudaMemcpy(result,out,n*24,cudaMemcpyDeviceToHost));
+    TRYT(cudaMemcpyAsync(result,out,(size_t)n*24,cudaMemcpyDeviceToHost,buf.stream));
+    TRYT(cudaStreamSynchronize(buf.stream));
     #undef TRYT
     return 0;
 }
@@ -540,22 +654,25 @@ __global__ void scanWords47(const Signed47 *data,const int *unit,int *out){
 }
 }
 extern "C" EXPORT int rank_support47(unsigned char *terms,int *unit,int *out){
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     #define SUPPORT(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
     const size_t bytes=6*6561*sizeof(Signed47);
-    SUPPORT(cudaMalloc(&buf.data,bytes+2256+(3280+24)*sizeof(int)));
+    SUPPORT(buf.ensure(bytes+2256+(3280+24)*sizeof(int)));
     auto table=reinterpret_cast<Signed47*>(buf.data);
     unsigned char *f=buf.data+bytes;
     int *directions=reinterpret_cast<int*>(f+2256);
     int *results=directions+3280;
-    SUPPORT(cudaMemcpy(f,terms,2256,cudaMemcpyHostToDevice));
-    SUPPORT(cudaMemcpy(directions,unit,3280*sizeof(int),cudaMemcpyHostToDevice));
-    SUPPORT(cudaMemset(results,0,24*sizeof(int)));
-    halfWords47<<<dim3((6561+255)/256,6),256>>>(f,table);
+    SUPPORT(cudaMemcpyAsync(f,terms,2256,cudaMemcpyHostToDevice,buf.stream));
+    SUPPORT(cudaMemcpyAsync(directions,unit,3280*sizeof(int),cudaMemcpyHostToDevice,buf.stream));
+    SUPPORT(cudaMemsetAsync(results,0,24*sizeof(int),buf.stream));
+    halfWords47<<<dim3((6561+255)/256,6),256,0,buf.stream>>>(f,table);
     SUPPORT(cudaGetLastError());
-    scanWords47<<<dim3((21523360+255)/256,3),256>>>(table,directions,results);
+    scanWords47<<<dim3((21523360+255)/256,3),256,0,buf.stream>>>(table,directions,results);
     SUPPORT(cudaGetLastError());
-    SUPPORT(cudaMemcpy(out,results,24*sizeof(int),cudaMemcpyDeviceToHost));
+    SUPPORT(cudaMemcpyAsync(out,results,24*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
+    SUPPORT(cudaStreamSynchronize(buf.stream));
     #undef SUPPORT
     return 0;
 }
@@ -675,26 +792,29 @@ __global__ void watch47(const unsigned char *target,unsigned char *starts,const 
 extern "C" EXPORT int rank_watch47(unsigned char *parent,int *unit,unsigned char *target,
     unsigned char *starts,int count,int *selected,int *scores,unsigned seed,int strength,int steps){
     if(count<2||count>4096||count%2||strength< -256||strength>256||steps<1||steps>1024)return -1;
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     #define WATCH(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
     size_t tableBytes=6*6561*sizeof(Signed47);
     int bytes=4*(3+3*watchCap);
     size_t work=tableBytes+2256+4*3280+bytes;
-    size_t lanes=4096+2256*count+4*384+8*count;
-    WATCH(cudaMalloc(&buf.data,work>lanes?work:lanes));
+    size_t lanes=4096+(size_t)2256*count+4*384+(size_t)8*count;
+    WATCH(buf.ensure(work>lanes?work:lanes));
     auto table=reinterpret_cast<Signed47*>(buf.data);
     auto terms=buf.data+tableBytes;
     auto codes=reinterpret_cast<int*>(terms+2256);
     auto raw=codes+3280;
-    WATCH(cudaMemcpy(terms,parent,2256,cudaMemcpyHostToDevice));
-    WATCH(cudaMemcpy(codes,unit,3280*4,cudaMemcpyHostToDevice));
-    WATCH(cudaMemset(raw,0,12));
-    halfWords47<<<dim3((6561+255)/256,6),256>>>(terms,table);
+    WATCH(cudaMemcpyAsync(terms,parent,2256,cudaMemcpyHostToDevice,buf.stream));
+    WATCH(cudaMemcpyAsync(codes,unit,3280*4,cudaMemcpyHostToDevice,buf.stream));
+    WATCH(cudaMemsetAsync(raw,0,12,buf.stream));
+    halfWords47<<<dim3((6561+255)/256,6),256,0,buf.stream>>>(terms,table);
     WATCH(cudaGetLastError());
-    collect47<<<dim3((21523360+255)/256,3),256>>>(table,codes,raw);
+    collect47<<<dim3((21523360+255)/256,3),256,0,buf.stream>>>(table,codes,raw);
     WATCH(cudaGetLastError());
     int host[3+3*watchCap];
-    WATCH(cudaMemcpy(host,raw,bytes,cudaMemcpyDeviceToHost));
+    WATCH(cudaMemcpyAsync(host,raw,bytes,cudaMemcpyDeviceToHost,buf.stream));
+    WATCH(cudaStreamSynchronize(buf.stream));
     for(int a=0;a<3;a++){
         int *line=host+3+a*watchCap;
         int n=host[a]>watchCap?watchCap:host[a];
@@ -702,16 +822,17 @@ extern "C" EXPORT int rank_watch47(unsigned char *parent,int *unit,unsigned char
         for(int i=0;i<128;i++)selected[a*128+i]=i<n?line[n-1-i]%watchBase:0;
     }
     auto f=buf.data+4096;
-    auto list=reinterpret_cast<int*>(f+count*2256);
+    auto list=reinterpret_cast<int*>(f+(size_t)count*2256);
     auto out=list+384;
-    WATCH(cudaMemcpy(buf.data,target,4096,cudaMemcpyHostToDevice));
-    WATCH(cudaMemcpy(f,starts,count*2256,cudaMemcpyHostToDevice));
-    WATCH(cudaMemcpy(list,selected,384*4,cudaMemcpyHostToDevice));
-    WATCH(cudaMemset(out,0,8*count));
-    watch47<<<count,256>>>(buf.data,f,list,out,seed,strength,steps);
+    WATCH(cudaMemcpyAsync(buf.data,target,4096,cudaMemcpyHostToDevice,buf.stream));
+    WATCH(cudaMemcpyAsync(f,starts,(size_t)count*2256,cudaMemcpyHostToDevice,buf.stream));
+    WATCH(cudaMemcpyAsync(list,selected,384*4,cudaMemcpyHostToDevice,buf.stream));
+    WATCH(cudaMemsetAsync(out,0,(size_t)8*count,buf.stream));
+    watch47<<<count,256,0,buf.stream>>>(buf.data,f,list,out,seed,strength,steps);
     WATCH(cudaGetLastError());
-    WATCH(cudaMemcpy(starts,f,count*2256,cudaMemcpyDeviceToHost));
-    WATCH(cudaMemcpy(scores,out,count*8,cudaMemcpyDeviceToHost));
+    WATCH(cudaMemcpyAsync(starts,f,(size_t)count*2256,cudaMemcpyDeviceToHost,buf.stream));
+    WATCH(cudaMemcpyAsync(scores,out,(size_t)count*8,cudaMemcpyDeviceToHost,buf.stream));
+    WATCH(cudaStreamSynchronize(buf.stream));
     #undef WATCH
     return 0;
 }
@@ -724,7 +845,16 @@ extern "C" EXPORT int rank_watch47(unsigned char *parent,int *unit,unsigned char
 // by matrices of rank <= r-d+1. Enumerate projective directions once.
 namespace {
 template<int P>
-__global__ void sliceLines(const unsigned char* input,int* output){
+__device__ __forceinline__ int invSmallP(int a) {
+    if constexpr (P == 3) return a;
+    else if constexpr (P == 5) return a == 2 ? 3 : a == 3 ? 2 : a;
+    else { // P == 7
+        constexpr int tbl[7] = {0, 1, 4, 5, 2, 3, 6};
+        return tbl[a];
+    }
+}
+template<int P>
+__global__ void sliceLines(const unsigned char* __restrict__ input,int* __restrict__ output){
     int task=blockIdx.y;
     auto data=input+1004*task;
     int d=data[0],rows=data[1],cols=data[2],cap=data[3];
@@ -734,31 +864,53 @@ __global__ void sliceLines(const unsigned char* input,int* output){
     __syncthreads();
     int limit=0;
     for(int i=0;i<d;i++)limit=limit*P+1;
+    // Pack up to 3 basis rows (10 cols x 3 bits = 30 bits each) into 3 uint32_t registers -> 0 B stack frame!
     for(int id=blockIdx.x*blockDim.x+threadIdx.x;id<limit;id+=blockDim.x*gridDim.x){
         int n=id,power=1;
         while(n>=power){n-=power;power*=P;}
         int code=power+n;
-        int line[10],basis[30],pivot[3],rank=0;
+        unsigned basis0=0,basis1=0,basis2=0;
+        int piv0=0,piv1=0,piv2=0,rank=0;
         for(int j=0;j<rows&&rank<=cap;j++){
-            #pragma unroll
-            for(int k=0;k<10;k++)line[k]=0;
+            unsigned line=0;
+            // Compute raw combination mod P per column (up to 10 cols, 3 bits each).
+            int c0=0,c1=0,c2=0,c3=0,c4=0,c5=0,c6=0,c7=0,c8=0,c9=0;
             int z=code;
             for(int i=0;z;i++,z/=P){
                 int v=z%P;
-                if(v)for(int k=0;k<cols;k++)line[k]+=v*cube[(i*rows+j)*cols+k];
+                if(v){
+                    const unsigned char* row=cube+(i*rows+j)*cols;
+                    if(cols>0)c0+=v*row[0]; if(cols>1)c1+=v*row[1]; if(cols>2)c2+=v*row[2]; if(cols>3)c3+=v*row[3]; if(cols>4)c4+=v*row[4];
+                    if(cols>5)c5+=v*row[5]; if(cols>6)c6+=v*row[6]; if(cols>7)c7+=v*row[7]; if(cols>8)c8+=v*row[8]; if(cols>9)c9+=v*row[9];
+                }
             }
-            for(int i=0;i<rank;i++){
-                int w=line[pivot[i]]%P;
-                if(w)for(int k=0;k<cols;k++)line[k]+=(P-w)*basis[10*i+k];
-            }
-            int h=0;
-            while(h<cols&&line[h]%P==0)h++;
+            c0%=P; c1%=P; c2%=P; c3%=P; c4%=P; c5%=P; c6%=P; c7%=P; c8%=P; c9%=P;
+            auto elim=[&](unsigned b,int pv){
+                int w=(pv==0?c0:pv==1?c1:pv==2?c2:pv==3?c3:pv==4?c4:pv==5?c5:pv==6?c6:pv==7?c7:pv==8?c8:c9);
+                if(!w)return;
+                int f=P-w;
+                c0=(c0+f*int((b>>0)&7u))%P;  c1=(c1+f*int((b>>3)&7u))%P;  c2=(c2+f*int((b>>6)&7u))%P;
+                c3=(c3+f*int((b>>9)&7u))%P;  c4=(c4+f*int((b>>12)&7u))%P; c5=(c5+f*int((b>>15)&7u))%P;
+                c6=(c6+f*int((b>>18)&7u))%P; c7=(c7+f*int((b>>21)&7u))%P; c8=(c8+f*int((b>>24)&7u))%P;
+                c9=(c9+f*int((b>>27)&7u))%P;
+            };
+            if(rank>0)elim(basis0,piv0);
+            if(rank>1)elim(basis1,piv1);
+            if(rank>2)elim(basis2,piv2);
+            int h=cols;
+            if(0<cols&&c0)h=0; else if(1<cols&&c1)h=1; else if(2<cols&&c2)h=2; else if(3<cols&&c3)h=3; else if(4<cols&&c4)h=4;
+            else if(5<cols&&c5)h=5; else if(6<cols&&c6)h=6; else if(7<cols&&c7)h=7; else if(8<cols&&c8)h=8; else if(9<cols&&c9)h=9;
             if(h==cols)continue;
             if(rank==cap){rank++;break;}
-            int inv=1;
-            while((inv*line[h])%P!=1)inv++;
-            pivot[rank]=h;
-            for(int k=0;k<cols;k++)basis[10*rank+k]=line[k]*inv%P;
+            int hv=(h==0?c0:h==1?c1:h==2?c2:h==3?c3:h==4?c4:h==5?c5:h==6?c6:h==7?c7:h==8?c8:c9);
+            int inv=invSmallP<P>(hv);
+            line=(unsigned)((c0*inv)%P)     | ((unsigned)((c1*inv)%P)<<3)  | ((unsigned)((c2*inv)%P)<<6)
+               | ((unsigned)((c3*inv)%P)<<9) | ((unsigned)((c4*inv)%P)<<12) | ((unsigned)((c5*inv)%P)<<15)
+               | ((unsigned)((c6*inv)%P)<<18)| ((unsigned)((c7*inv)%P)<<21) | ((unsigned)((c8*inv)%P)<<24)
+               | ((unsigned)((c9*inv)%P)<<27);
+            if(rank==0){basis0=line;piv0=h;}
+            else if(rank==1){basis1=line;piv1=h;}
+            else{basis2=line;piv2=h;}
             rank++;
         }
         if(rank<=cap){
@@ -779,19 +931,22 @@ extern "C" EXPORT int rank_slice_lines(unsigned char* input,int* output,int coun
         for(int j=0;j<data[0];j++)n=n*p+1;
         if(n>biggest)biggest=n;
     }
-    DeviceData buf;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static PersistentBuf buf;
     int bytes=count*1004,results=count*257*sizeof(int);
     #define SLINE(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
-    SLINE(cudaMalloc(&buf.data,bytes+results));
+    SLINE(buf.ensure(bytes+results));
     int* dst=reinterpret_cast<int*>(buf.data+bytes);
-    SLINE(cudaMemcpy(buf.data,input,bytes,cudaMemcpyHostToDevice));
-    SLINE(cudaMemset(dst,0,results));
+    SLINE(cudaMemcpyAsync(buf.data,input,bytes,cudaMemcpyHostToDevice,buf.stream));
+    SLINE(cudaMemsetAsync(dst,0,results,buf.stream));
     dim3 grid(std::min(256,(biggest+127)/128),count);
-    if(p==3)sliceLines<3><<<grid,128>>>(buf.data,dst);
-    else if(p==5)sliceLines<5><<<grid,128>>>(buf.data,dst);
-    else sliceLines<7><<<grid,128>>>(buf.data,dst);
+    if(p==3)sliceLines<3><<<grid,128,0,buf.stream>>>(buf.data,dst);
+    else if(p==5)sliceLines<5><<<grid,128,0,buf.stream>>>(buf.data,dst);
+    else sliceLines<7><<<grid,128,0,buf.stream>>>(buf.data,dst);
     SLINE(cudaGetLastError());
-    SLINE(cudaMemcpy(output,dst,results,cudaMemcpyDeviceToHost));
+    SLINE(cudaMemcpyAsync(output,dst,results,cudaMemcpyDeviceToHost,buf.stream));
+    SLINE(cudaStreamSynchronize(buf.stream));
     #undef SLINE
     return 0;
 }

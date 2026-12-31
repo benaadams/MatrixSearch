@@ -20,19 +20,21 @@ __global__ void evaluateRepairs(const int* factors, const int* residual, const i
         extra += r != 0 && !target;
         squared += (long long)r*r;
     }
-    __shared__ int m[threads], e[threads];
-    __shared__ long long s[threads];
-    m[lane] = misses; e[lane] = extra; s[lane] = squared;
-    for (int step = threads/2; step; step /= 2) {
-        __syncthreads();
-        if (lane < step) {
-            m[lane] += m[lane+step]; e[lane] += e[lane+step]; s[lane] += s[lane+step];
-        }
-    }
+    misses = __reduce_add_sync(0xffffffffu, misses);
+    extra = __reduce_add_sync(0xffffffffu, extra);
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) squared += __shfl_xor_sync(0xffffffffu, squared, d);
+    __shared__ int m[8], e[8];
+    __shared__ long long s[8];
+    if ((lane & 31) == 0) { m[lane >> 5] = misses; e[lane >> 5] = extra; s[lane >> 5] = squared; }
+    __syncthreads();
     if (!lane) {
-        costs[blockIdx.x*3] = m[0];
-        costs[blockIdx.x*3+1] = e[0];
-        costs[blockIdx.x*3+2] = s[0];
+        long long tm = 0, te = 0, ts = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) { tm += m[w]; te += e[w]; ts += s[w]; }
+        costs[blockIdx.x*3] = tm;
+        costs[blockIdx.x*3+1] = te;
+        costs[blockIdx.x*3+2] = ts;
     }
 }
 }
@@ -44,24 +46,28 @@ extern "C" EXPORT int rank_repair(const int* f, int rank, const int* residual,
     for (int p = 0; p < count; ++p)
         for (int i = 0; i < 2; ++i)
             if ((unsigned)moves[98*p+i] >= (unsigned)rank) return -2;
-    Buffer<int> factors, errors, proposals;
-    Buffer<long long> scores;
-    TimerEvent start, stop;
-    CHECK_CUDA(cudaEventCreate(&start.handle));
-    CHECK_CUDA(cudaEventCreate(&stop.handle));
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Buffer<int> factors, errors, proposals;
+    static Buffer<long long> scores;
+    static cudaStream_t stream = nullptr;
+    static cudaEvent_t start = nullptr, stop = nullptr;
+    if (!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (!start) CHECK_CUDA(cudaEventCreate(&start));
+    if (!stop) CHECK_CUDA(cudaEventCreate(&stop));
     CHECK_CUDA(factors.allocate(rank*48));
     CHECK_CUDA(errors.allocate(4096));
     CHECK_CUDA(proposals.allocate(count*98));
     CHECK_CUDA(scores.allocate(count*3));
-    CHECK_CUDA(cudaEventRecord(start.handle));
-    CHECK_CUDA(cudaMemcpy(factors.data,f,rank*48*sizeof(int),cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(errors.data,residual,4096*sizeof(int),cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(proposals.data,moves,count*98*sizeof(int),cudaMemcpyHostToDevice));
-    evaluateRepairs<<<count,threads>>>(factors.data,errors.data,proposals.data,scores.data);
+    CHECK_CUDA(cudaEventRecord(start, stream));
+    CHECK_CUDA(cudaMemcpyAsync(factors.data,f,rank*48*sizeof(int),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(errors.data,residual,4096*sizeof(int),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(proposals.data,moves,count*98*sizeof(int),cudaMemcpyHostToDevice,stream));
+    evaluateRepairs<<<count,threads,0,stream>>>(factors.data,errors.data,proposals.data,scores.data);
     CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaMemcpy(costs,scores.data,count*3*sizeof(long long),cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaEventRecord(stop.handle));
-    CHECK_CUDA(cudaEventSynchronize(stop.handle));
-    CHECK_CUDA(cudaEventElapsedTime(ms,start.handle,stop.handle));
+    CHECK_CUDA(cudaMemcpyAsync(costs,scores.data,count*3*sizeof(long long),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaEventRecord(stop, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaEventElapsedTime(ms,start,stop));
     return 0;
 }

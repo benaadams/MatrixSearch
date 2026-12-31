@@ -77,17 +77,23 @@ __global__ void pairNormal(const double* __restrict__ units, const double* __res
         normal[row+16*a]=v;
     }
 }
-__device__ double cgSum(double value, double* cache) {
+__device__ __forceinline__ double cgSum(double value, double* warpCache) {
     int lane = threadIdx.x;
-    cache[lane] = value;
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) value += __shfl_xor_sync(0xffffffffu, value, d);
+    if ((lane & 31) == 0) warpCache[lane >> 5] = value;
     __syncthreads();
-    for (int step = threads/2; step; step >>= 1) {
-        if (lane < step) cache[lane] += cache[lane+step];
-        __syncthreads();
+    double total = 0.0;
+    if (lane < 32) {
+        double v = lane < (threads >> 5) ? warpCache[lane] : 0.0;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (lane == 0) warpCache[0] = v;
     }
-    double result = cache[0];
     __syncthreads();
-    return result;
+    total = warpCache[0];
+    __syncthreads();
+    return total;
 }
 
 // A negative regularizer encodes projection onto the norm-budget tangent.
@@ -142,16 +148,20 @@ extern "C" EXPORT int rank_jacobian(const double* unit, const double* image, con
     if (!unit || !image || !rules || !steps || !milliseconds || rank < 1 || rank > 49 ||
         count < 1 || count > 64 || iterations < 1 || iterations > 128) return -1;
     int n = rank*48, size = count*n;
-    Buffer<double> buffer;
-    CHECK_CUDA(buffer.allocate(size*5+count*(4096+2)));
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Buffer<double> buffer;
+    static cudaStream_t stream = nullptr;
+    static cudaEvent_t begin = nullptr, finish = nullptr;
+    if (!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (!begin) CHECK_CUDA(cudaEventCreate(&begin));
+    if (!finish) CHECK_CUDA(cudaEventCreate(&finish));
+    CHECK_CUDA(buffer.allocate((size_t)size*5+(size_t)count*(4096+2)));
     double *u=buffer.data, *d=u+size, *r=d+size, *s=r+size, *v=s+size, *y=v+size, *q=y+4096*count, *norm=q+count;
-    CHECK_CUDA(cudaMemcpy(u, unit, size*sizeof(double), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(y, image, count*4096*sizeof(double), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(q, rules, count*sizeof(double), cudaMemcpyHostToDevice));
-    TimerEvent begin, finish;
-    CHECK_CUDA(cudaEventCreate(&begin.handle));
-    CHECK_CUDA(cudaEventCreate(&finish.handle));
-    CHECK_CUDA(cudaEventRecord(begin.handle));
+    CHECK_CUDA(cudaMemcpyAsync(u, unit, size*sizeof(double), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(y, image, count*4096*sizeof(double), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(q, rules, count*sizeof(double), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaEventRecord(begin, stream));
     // For small batches a contraction over pairs avoids materializing the
     // 4096-entry directional derivative. Larger batches amortize the two
     // original kernels better. The initial right-hand side is always J^T y.
@@ -159,18 +169,18 @@ extern "C" EXPORT int rank_jacobian(const double* unit, const double* image, con
     for (int i = 0; i <= iterations; i++) {
         if (i && pair) {
             dim3 grid(rank*3,count);
-            if (count <= 4) pairNormal<24><<<grid,384>>>(u,d,v,n);
-            else pairNormal<8><<<grid,128>>>(u,d,v,n);
+            if (count <= 4) pairNormal<24><<<grid,384,0,stream>>>(u,d,v,n);
+            else pairNormal<8><<<grid,128,0,stream>>>(u,d,v,n);
         } else {
-            if (i) jacobianImage<<<dim3(4096/threads,count),threads>>>(u,d,y,n);
-            jacobianTranspose<<<dim3((n+threads-1)/threads,count),threads>>>(u,y,v,n);
+            if (i) jacobianImage<<<dim3(4096/threads,count),threads,0,stream>>>(u,d,y,n);
+            jacobianTranspose<<<dim3((n+threads-1)/threads,count),threads,0,stream>>>(u,y,v,n);
         }
-        cgUpdate<<<count,threads>>>(u,v,y,q,r,d,s,norm,n,i==0,pair);
+        cgUpdate<<<count,threads,0,stream>>>(u,v,y,q,r,d,s,norm,n,i==0,pair);
         CHECK_CUDA(cudaGetLastError());
     }
-    CHECK_CUDA(cudaEventRecord(finish.handle));
-    CHECK_CUDA(cudaEventSynchronize(finish.handle));
-    CHECK_CUDA(cudaEventElapsedTime(milliseconds,begin.handle,finish.handle));
-    CHECK_CUDA(cudaMemcpy(steps,s,size*sizeof(double),cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaEventRecord(finish, stream));
+    CHECK_CUDA(cudaMemcpyAsync(steps,s,size*sizeof(double),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaEventElapsedTime(milliseconds,begin,finish));
     return 0;
 }

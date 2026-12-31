@@ -1,23 +1,31 @@
 #include "export.h"
 namespace {
 constexpr int groupPrime = 1000003;
+// Fast division-free reduction mod 1000003 for signed 64-bit |x| <= 2*10^12 using Barrett reciprocal.
+__device__ __forceinline__ int modGroupPrime(long long x) {
+    // floor(2^64 / 1000003) = 18446688733643ULL; exact for |x| < 10^15 with 1 correction step.
+    unsigned long long ax = x < 0 ? (unsigned long long)(-x) : (unsigned long long)x;
+    unsigned long long q = __umul64hi(ax, 18446688733643ULL);
+    unsigned long long r = ax - q * (unsigned long long)groupPrime;
+    if (r >= (unsigned long long)groupPrime) r -= (unsigned long long)groupPrime;
+    return x < 0 ? -(int)r : (int)r;
+}
 // Each input plane is an integer 16 x 16 projection of one unfolding.
 // Independent columns after projection certify a lower bound before projection.
-__global__ void groupFilter(const int* planes, const int* slots, int rank, int k, int* output) {
+__global__ void groupFilter(const int* __restrict__ planes, const int* __restrict__ slots, int rank, int k, int* __restrict__ output) {
     __shared__ int m[256], pivot;
-    int tid = threadIdx.x, row = tid/16, col = tid%16;
+    int tid = threadIdx.x, row = tid >> 4, col = tid & 15;
     const int* subset = slots + blockIdx.x*k;
     for (int mode = 0; mode < 3; ++mode) {
         const int* p = planes + mode*(rank+1)*256 + tid;
         int a = p[rank*256];
         for (int t = 0; t < k; ++t) a += p[subset[t]*256];
-        m[tid] = a%groupPrime;
+        m[tid] = modGroupPrime(a);
         __syncthreads();
         for (int j = 0; j <= k; ++j) {
-            if (!tid) {
-                int r = 0;
-                while (r < 16 && !m[16*r+j]) ++r;
-                pivot = r;
+            if (tid < 32) {
+                unsigned nz = __ballot_sync(0xffffffffu, tid < 16 && m[16*tid+j] != 0);
+                if (!tid) pivot = nz ? (__ffs(nz) - 1) : 16;
             }
             __syncthreads();
             int q = pivot;
@@ -30,7 +38,7 @@ __global__ void groupFilter(const int* planes, const int* slots, int rank, int k
             int w = m[row*16+j], u = m[q*16+j], b = m[q*16+col];
             __syncthreads();
             if (col > j && col <= k)
-                m[tid] = (int)(((long long)u*m[tid] - (long long)w*b)%groupPrime);
+                m[tid] = modGroupPrime((long long)u*m[tid] - (long long)w*b);
             __syncthreads();
         }
         __syncthreads();
@@ -113,19 +121,24 @@ extern "C" EXPORT int rank_groups(const int* planes, const int* slots, int rank,
     if (!planes || !slots || !result || !ms || rank < 12 || rank > 48 || k < 1 || k > 15 ||
         count < 1 || count > 65536) return -1;
     for (int i = 0; i < count*k; ++i) if ((unsigned)slots[i] >= (unsigned)rank) return -2;
-    Buffer<int> m, g, o;
-    TimerEvent start, stop;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Buffer<int> m, g, o;
+    static cudaStream_t stream = nullptr;
+    static cudaEvent_t start = nullptr, stop = nullptr;
+    if (!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (!start) CHECK_CUDA(cudaEventCreate(&start));
+    if (!stop) CHECK_CUDA(cudaEventCreate(&stop));
     int len = 768*(rank+1);
     CHECK_CUDA(m.allocate(len)); CHECK_CUDA(g.allocate(count*k)); CHECK_CUDA(o.allocate(count));
-    CHECK_CUDA(cudaEventCreate(&start.handle)); CHECK_CUDA(cudaEventCreate(&stop.handle));
-    CHECK_CUDA(cudaEventRecord(start.handle));
-    CHECK_CUDA(cudaMemcpy(m.data,planes,len*sizeof(int),cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(g.data,slots,count*k*sizeof(int),cudaMemcpyHostToDevice));
-    groupFilter<<<count,256>>>(m.data,g.data,rank,k,o.data);
+    CHECK_CUDA(cudaEventRecord(start, stream));
+    CHECK_CUDA(cudaMemcpyAsync(m.data,planes,len*sizeof(int),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(g.data,slots,count*k*sizeof(int),cudaMemcpyHostToDevice,stream));
+    groupFilter<<<count,256,0,stream>>>(m.data,g.data,rank,k,o.data);
     CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaMemcpy(result,o.data,count*sizeof(int),cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaEventRecord(stop.handle)); CHECK_CUDA(cudaEventSynchronize(stop.handle));
-    CHECK_CUDA(cudaEventElapsedTime(ms,start.handle,stop.handle));
+    CHECK_CUDA(cudaMemcpyAsync(result,o.data,count*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaEventRecord(stop, stream)); CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaEventElapsedTime(ms,start,stop));
     return 0;
 }
 
@@ -133,22 +146,27 @@ extern "C" EXPORT int rank_group_fit(float* starts, const float* target, float* 
         int x, int y, int z, int count, int sweeps, float* ms) {
     if (!starts || !target || !loss || !ms || k < 1 || k > 32 || x < 1 || x > 16 || y < 1 || y > 16 ||
         z < 1 || z > 16 || count < 1 || count > 4096 || sweeps < 1 || sweeps > 96) return -1;
-    Buffer<float> a,b,c;
-    TimerEvent begin, end;
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Buffer<float> a,b,c;
+    static cudaStream_t stream = nullptr;
+    static cudaEvent_t begin = nullptr, end = nullptr;
+    if (!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (!begin) CHECK_CUDA(cudaEventCreate(&begin));
+    if (!end) CHECK_CUDA(cudaEventCreate(&end));
     int len = count*k*48;
     CHECK_CUDA(a.allocate(len)); CHECK_CUDA(b.allocate(x*y*z)); CHECK_CUDA(c.allocate(count));
-    CHECK_CUDA(cudaEventCreate(&begin.handle)); CHECK_CUDA(cudaEventCreate(&end.handle));
-    CHECK_CUDA(cudaEventRecord(begin.handle));
-    CHECK_CUDA(cudaMemcpy(a.data,starts,len*sizeof(float),cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(b.data,target,x*y*z*sizeof(float),cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaEventRecord(begin, stream));
+    CHECK_CUDA(cudaMemcpyAsync(a.data,starts,len*sizeof(float),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(b.data,target,x*y*z*sizeof(float),cudaMemcpyHostToDevice,stream));
     if (x==8 && y==8 && z==8)
-        fitGroup<8><<<count,64>>>(a.data,b.data,c.data,k,x,y,z,sweeps);
+        fitGroup<8><<<count,64,0,stream>>>(a.data,b.data,c.data,k,x,y,z,sweeps);
     else
-        fitGroup<16><<<count,256>>>(a.data,b.data,c.data,k,x,y,z,sweeps);
+        fitGroup<16><<<count,256,0,stream>>>(a.data,b.data,c.data,k,x,y,z,sweeps);
     CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaMemcpy(starts,a.data,len*sizeof(float),cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(loss,c.data,count*sizeof(float),cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaEventRecord(end.handle)); CHECK_CUDA(cudaEventSynchronize(end.handle));
-    CHECK_CUDA(cudaEventElapsedTime(ms,begin.handle,end.handle));
+    CHECK_CUDA(cudaMemcpyAsync(starts,a.data,len*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaMemcpyAsync(loss,c.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaEventRecord(end, stream)); CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaEventElapsedTime(ms,begin,end));
     return 0;
 }

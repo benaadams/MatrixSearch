@@ -5,7 +5,7 @@
 namespace couple {
 using Word = unsigned;
 static constexpr unsigned ALL=0xffffffffu;
-__device__ __forceinline__ Word neg(Word x){return (x<<16)|(x>>16);}
+__device__ __forceinline__ Word neg(Word x){return __funnelshift_l(x,x,16);}
 __device__ __forceinline__ Word add(Word x, Word y){
     Word both=x&y;
     return (x&~(y|neg(y)))|(y&~(x|neg(x)))|neg(both);
@@ -18,16 +18,34 @@ struct Plane {
     Word v[8];
     __device__ __forceinline__ void update(Word a,Word b,Word c,int lane){
         Word row=times(c,a,lane&15);
+        Word nRow=neg(row);
         int off=(lane>>4)*8;
+        unsigned bAny=(b|(b>>16))&0xffffu;
+        unsigned bFold=(bAny|(bAny>>8))&0xffu;
+        unsigned bPos=(b>>off)&0xffu, bNeg=(b>>(16+off))&0xffu;
         #pragma unroll
-        for(int j=0;j<8;j++)v[j]=add(v[j],times(row,b,off+j));
+        for(int j=0;j<8;j++){
+            // Warp-uniform skip when neither lane half has a nonzero entry in b at j or j+8.
+            if(bFold&(1u<<j)){
+                Word term=(row&-((bPos>>j)&1u))|(nRow&-((bNeg>>j)&1u));
+                v[j]=add(v[j],term);
+            }
+        }
     }
     __device__ __forceinline__ Word vote(Word a,Word b,Word c,int lane,int size,int rule,int tie,int* fee=nullptr,Word forbidden=0,bool exclude=false,int* price=nullptr){
         int pos=0,negatives=0,off=(lane>>4)*8;
+        Word nc=neg(c);
+        unsigned bAny=(b|(b>>16))&0xffffu;
+        unsigned bFold=(bAny|(bAny>>8))&0xffu;
+        unsigned bPos=(b>>off)&0xffu, bNeg=(b>>(16+off))&0xffu;
         #pragma unroll
         for(int j=0;j<8;j++){
-            Word y=times(c,b,off+j);
-            pos+=__popc(y&v[j]);negatives+=__popc(neg(y)&v[j]);
+            if(bFold&(1u<<j)){
+                Word pm=-((bPos>>j)&1u), nm=-((bNeg>>j)&1u);
+                Word y=(c&pm)|(nc&nm);
+                Word ny=(nc&pm)|(c&nm);
+                pos+=__popc(y&v[j]);negatives+=__popc(ny&v[j]);
+            }
         }
         pos+=__shfl_xor_sync(ALL,pos,16);
         negatives+=__shfl_xor_sync(ALL,negatives,16);
@@ -86,7 +104,9 @@ struct Plane {
     }
 };
 // Factor masks have +1 in bits 0..15 and -1 in bits 16..31.
-__global__ void solve(Word* starts,const Word* target,int* report,int count,int rank,int sweeps,int rounds,int tie){
+// Simple == true handles rounds <= sweeps (no adapt/divers/triple/lock), dropping regs ~96 -> ~56!
+template<bool Simple>
+__global__ void solve(Word* __restrict__ starts,const Word* __restrict__ target,int* __restrict__ report,int count,int rank,int sweeps,int rounds,int tie){
     int id=(blockIdx.x*blockDim.x+threadIdx.x)>>5;
     if(id>=count)return;
     int lane=threadIdx.x&31;
@@ -95,51 +115,56 @@ __global__ void solve(Word* starts,const Word* target,int* report,int count,int 
     Plane u,v,w;
     #pragma unroll
     for(int i=0;i<8;i++){
-        u.v[i]=target[i*32+lane];
-        v.v[i]=target[256+i*32+lane];
-        w.v[i]=target[512+i*32+lane];
+        u.v[i]=__ldg(target+i*32+lane);
+        v.v[i]=__ldg(target+256+i*32+lane);
+        w.v[i]=__ldg(target+512+i*32+lane);
     }
     for(int i=0;i<rank;i++){
         Word a=__shfl_sync(ALL,x,i),b=__shfl_sync(ALL,y,i),c=__shfl_sync(ALL,z,i);
         u.update(neg(a),b,c,lane);v.update(neg(b),c,a,lane);w.update(neg(c),a,b,lane);
     }
-    // Each band of 'sweeps' requests a different constraint. In band four,
-    // the first eleven slots replace four triples. Bands above seven hold
-    // their BC factors until warm-up ends, then free a rotating subset.
-    bool five=rounds>18*sweeps;
-    if(five)rounds-=11*sweeps;
-    int frozen=five?14:11;
-    int freeCount=rounds>7*sweeps?(rounds-1)/sweeps-7:0;
-    bool lock=rounds>7*sweeps;
-    if(lock)rounds=(rounds-1)%sweeps+1+(five?5:4)*sweeps;
-    int span=sweeps&&rounds>3*sweeps?8+3*((rounds-1)/sweeps-3):0;
-    bool triple=span>0;
-    if(triple)rounds=(rounds-1)%sweeps+1+2*sweeps;
-    bool divers=rounds>2*sweeps;
-    if(divers)rounds-=sweeps;
-    bool adapt=rounds>sweeps;
-    int warm=adapt?2*sweeps-rounds:0;
-    int penalty=lane<rank?0:10000,change=penalty;
-    Word ob=divers&&lane<24?target[768+lane*3+1]:0;
-    Word oc=divers&&lane<24?target[768+lane*3+2]:0;
+    [[maybe_unused]] bool five=false,lock=false,triple=false,divers=false,adapt=false;
+    [[maybe_unused]] int frozen=11,freeCount=0,span=0,warm=0;
+    [[maybe_unused]] int penalty=0,change=0;
+    [[maybe_unused]] Word ob=0,oc=0;
+    if constexpr(!Simple){
+        five=rounds>18*sweeps;
+        if(five)rounds-=11*sweeps;
+        frozen=five?14:11;
+        freeCount=rounds>7*sweeps?(rounds-1)/sweeps-7:0;
+        lock=rounds>7*sweeps;
+        if(lock)rounds=(rounds-1)%sweeps+1+(five?5:4)*sweeps;
+        span=sweeps&&rounds>3*sweeps?8+3*((rounds-1)/sweeps-3):0;
+        triple=span>0;
+        if(triple)rounds=(rounds-1)%sweeps+1+2*sweeps;
+        divers=rounds>2*sweeps;
+        if(divers)rounds-=sweeps;
+        adapt=rounds>sweeps;
+        warm=adapt?2*sweeps-rounds:0;
+        penalty=lane<rank?0:10000;change=penalty;
+        ob=divers&&lane<24?target[768+lane*3+1]:0;
+        oc=divers&&lane<24?target[768+lane*3+2]:0;
+    }
     int initial=u.errors(),cost=initial;
     for(int pass=0;pass<sweeps&&cost!=0;pass++){
         Word enforce=15;
-        if(adapt&&pass>=warm){
-            enforce=0;
-            for(int m=0;m<4;m++){
-                int q=((enforce>>lane)&1)||(triple&&lane<span)?1000000:penalty*32+((lane+tie+id+pass)&31);
-                int v=__reduce_min_sync(ALL,q);
-                enforce|=__ballot_sync(ALL,q==v);
+        [[maybe_unused]] Word different=0;
+        if constexpr(!Simple){
+            if(adapt&&pass>=warm){
+                enforce=0;
+                for(int m=0;m<4;m++){
+                    int q=((enforce>>lane)&1)||(triple&&lane<span)?1000000:penalty*32+((lane+tie+id+pass)&31);
+                    int mv=__reduce_min_sync(ALL,q);
+                    enforce|=__ballot_sync(ALL,q==mv);
+                }
             }
-        }
-        Word different=0;
-        if(triple&&pass>=warm)different=(1u<<span)-1;
-        else if(divers&&pass>=warm){
-            for(int m=0;m<8;m++){
-                int q=((enforce|different)>>lane)&1?1000000:change*32+((lane+tie+id+pass)&31);
-                int v=__reduce_min_sync(ALL,q);
-                different|=__ballot_sync(ALL,q==v);
+            if(triple&&pass>=warm)different=(1u<<span)-1;
+            else if(divers&&pass>=warm){
+                for(int m=0;m<8;m++){
+                    int q=((enforce|different)>>lane)&1?1000000:change*32+((lane+tie+id+pass)&31);
+                    int mv=__reduce_min_sync(ALL,q);
+                    different|=__ballot_sync(ALL,q==mv);
+                }
             }
         }
         for(int j=0;j<rank;j++){
@@ -147,16 +172,23 @@ __global__ void solve(Word* starts,const Word* target,int* report,int count,int 
             Word a=__shfl_sync(ALL,x,k),b=__shfl_sync(ALL,y,k),c=__shfl_sync(ALL,z,k);
             u.update(a,b,c,lane);v.update(b,c,a,lane);w.update(c,a,b,lane);
             int t=tie+k+pass+id;
-            int fee=0;
-            bool must=(adapt?pass>=warm:pass<rounds)&&((enforce>>k)&1u);
-            a=u.vote(a,b,c,lane,16,must,t,adapt?&fee:nullptr);
-            if(lane==k)penalty=fee;
-            if(!lock||k>=frozen||(pass>=warm&&((k+tie+id)%frozen)<freeCount))b=v.vote(b,c,a,lane,12,0,t+1);
-            Word blocked=0;
-            if(divers)blocked=__reduce_or_sync(ALL,(b==ob||neg(b)==ob)?oc:0u);
-            int price=0;
-            if(!lock||k>=frozen||(pass>=warm&&((k+tie+id)%frozen)<freeCount))c=w.vote(c,a,b,lane,12,0,t+2,nullptr,blocked,(different>>k)&1,divers?&price:nullptr);
-            if(lane==k)change=price;
+            if constexpr(Simple){
+                bool must=(pass<rounds)&&((enforce>>k)&1u);
+                a=u.vote(a,b,c,lane,16,must,t);
+                b=v.vote(b,c,a,lane,12,0,t+1);
+                c=w.vote(c,a,b,lane,12,0,t+2);
+            }else{
+                int fee=0;
+                bool must=(adapt?pass>=warm:pass<rounds)&&((enforce>>k)&1u);
+                a=u.vote(a,b,c,lane,16,must,t,adapt?&fee:nullptr);
+                if(lane==k)penalty=fee;
+                if(!lock||k>=frozen||(pass>=warm&&((k+tie+id)%frozen)<freeCount))b=v.vote(b,c,a,lane,12,0,t+1);
+                Word blocked=0;
+                if(divers)blocked=__reduce_or_sync(ALL,(b==ob||neg(b)==ob)?oc:0u);
+                int price=0;
+                if(!lock||k>=frozen||(pass>=warm&&((k+tie+id)%frozen)<freeCount))c=w.vote(c,a,b,lane,12,0,t+2,nullptr,blocked,(different>>k)&1,divers?&price:nullptr);
+                if(lane==k)change=price;
+            }
             u.update(neg(a),b,c,lane);v.update(neg(b),c,a,lane);w.update(neg(c),a,b,lane);
             if(lane==k){x=a;y=b;z=c;}
         }
@@ -170,21 +202,27 @@ __global__ void solve(Word* starts,const Word* target,int* report,int count,int 
 }
 extern "C" EXPORT int coupled_fit(unsigned* seeds,const unsigned* target,int* scores,int count,int rank,int passes,int force,int tie){
     if(!seeds||!target||!scores||count<=0||count>65536||rank<1||rank>32||passes<0||passes>100||force<0||force>32*passes||(force>3*passes&&rank!=23)||tie<0||tie>1000000)return -1;
-    size_t a=sizeof(unsigned)*3*rank*count,b=sizeof(unsigned)*(force>2*passes?840:768),c=sizeof(int)*count*3;
-    unsigned* buf=nullptr;cudaError_t rc=cudaMalloc(&buf,a+b+c);
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Allocation<unsigned> buf;
+    static cudaStream_t stream=nullptr;
+    if(!stream){cudaError_t rc=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
+    size_t nSeeds=(size_t)3*rank*count, nTarget=(force>2*passes?840:768), nRep=(size_t)count*3;
+    cudaError_t rc=buf.ensure(nSeeds+nTarget+nRep);
     if(rc!=cudaSuccess)return (int)rc;
-    auto goal=buf+3*rank*count;
-    auto report=reinterpret_cast<int*>(goal+(force>2*passes?840:768));
-    rc=cudaMemcpy(buf,seeds,a,cudaMemcpyHostToDevice);
-    if(rc==cudaSuccess)rc=cudaMemcpy(goal,target,b,cudaMemcpyHostToDevice);
+    unsigned* goal=buf.data+nSeeds;
+    int* report=reinterpret_cast<int*>(goal+nTarget);
+    rc=cudaMemcpyAsync(buf.data,seeds,nSeeds*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(goal,target,nTarget*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess){
-        couple::solve<<<(count+3)/4,128>>>(buf,goal,report,count,rank,passes,force,tie);
+        if(force<=passes) couple::solve<true><<<(count+3)/4,128,0,stream>>>(buf.data,goal,report,count,rank,passes,force,tie);
+        else couple::solve<false><<<(count+3)/4,128,0,stream>>>(buf.data,goal,report,count,rank,passes,force,tie);
         rc=cudaGetLastError();
     }
-    if(rc==cudaSuccess)rc=cudaMemcpy(scores,report,c,cudaMemcpyDeviceToHost);
-    if(rc==cudaSuccess)rc=cudaMemcpy(seeds,buf,a,cudaMemcpyDeviceToHost);
-    auto released=cudaFree(buf);
-    return rc==cudaSuccess?(int)released:(int)rc;
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(scores,report,nRep*sizeof(int),cudaMemcpyDeviceToHost,stream);
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(seeds,buf.data,nSeeds*sizeof(unsigned),cudaMemcpyDeviceToHost,stream);
+    if(rc==cudaSuccess)rc=cudaStreamSynchronize(stream);
+    return (int)rc;
 }
 
 namespace couple {
@@ -205,9 +243,9 @@ struct Column {
     }
 };
 // Eliminate paired columns and then count the remaining independent
-// target slices. The fourth pass instead adds the original BC columns.
+// target slices. Splitting phase 0 and phase 1 frees x's registers early (0 spills).
 template<int dim,bool quotient>
-__global__ void rankCheck(const Word* data,const Word* target,int* report,int count,int rank,int slot){
+__global__ void rankCheck(const Word* __restrict__ data,const Word* __restrict__ target,int* __restrict__ report,int count,int rank,int slot){
     int id=(blockIdx.x*blockDim.x+threadIdx.x)>>5;
     if(id>=count)return;
     int lane=threadIdx.x&31;
@@ -227,44 +265,63 @@ __global__ void rankCheck(const Word* data,const Word* target,int* report,int co
         for(int j=0;j<16;j++)t.v[j]=lane<16?target[256*dim+(j&7)*32+(j>>3)*16+lane]:0;
     }
     int rx=0,rt=0;
-    for(int phase=0;phase<2;phase++){
-        for(int k=0;k<32;k++){
-            int first=phase?t.pivot():x.pivot();
-            Word active=__ballot_sync(ALL,first!=0);
-            if(!active)break;
-            int src=__ffs(active)-1;
-            int pivot=__shfl_sync(ALL,first,src)-1;
-            int f=phase?0:x.factor(pivot),g=t.factor(pivot);
-            #pragma unroll
-            for(int j=0;j<16;j++){
-                Word v=__shfl_sync(ALL,phase?t.v[j]:x.v[j],src);
-                if(!phase)x.v[j]=add(x.v[j],f==1?v:f==-1?neg(v):0);
-                t.v[j]=add(t.v[j],g==1?v:g==-1?neg(v):0);
-            }
-            if(phase)rt++;else rx++;
+    // Phase 0: eliminate x and reduce t against x's pivots.
+    for(int k=0;k<32;k++){
+        int first=x.pivot();
+        Word active=__ballot_sync(ALL,first!=0);
+        if(!active)break;
+        int src=__ffs(active)-1;
+        int pivot=__shfl_sync(ALL,first,src)-1;
+        int f=x.factor(pivot),g=t.factor(pivot);
+        #pragma unroll
+        for(int j=0;j<16;j++){
+            Word v=__shfl_sync(ALL,x.v[j],src);
+            x.v[j]=add(x.v[j],f==1?v:f==-1?neg(v):0);
+            t.v[j]=add(t.v[j],g==1?v:g==-1?neg(v):0);
         }
+        rx++;
+    }
+    // Phase 1: x is now dead -> eliminate remaining t pivots cleanly.
+    for(int k=0;k<32;k++){
+        int first=t.pivot();
+        Word active=__ballot_sync(ALL,first!=0);
+        if(!active)break;
+        int src=__ffs(active)-1;
+        int pivot=__shfl_sync(ALL,first,src)-1;
+        int g=t.factor(pivot);
+        #pragma unroll
+        for(int j=0;j<16;j++){
+            Word v=__shfl_sync(ALL,t.v[j],src);
+            t.v[j]=add(t.v[j],g==1?v:g==-1?neg(v):0);
+        }
+        rt++;
     }
     if(!lane)report[slot*count+id]=quotient?rx+rt-24:rt+32*rx;
 }
 }
 extern "C" EXPORT int coupled_stats(unsigned* seeds,const unsigned* target,int* scores,int count,int rank){
     if(!seeds||!target||!scores||count<=0||count>65536||rank<1||rank>32)return -1;
-    size_t a=sizeof(unsigned)*3*rank*count,b=sizeof(unsigned)*840,c=sizeof(int)*count*4;
-    unsigned* buf=nullptr;cudaError_t rc=cudaMalloc(&buf,a+b+c);
+    static std::mutex gate;
+    std::lock_guard<std::mutex> lock(gate);
+    static Allocation<unsigned> buf;
+    static cudaStream_t stream=nullptr;
+    if(!stream){cudaError_t rc=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
+    size_t nSeeds=(size_t)3*rank*count, nTarget=840, nRep=(size_t)count*4;
+    cudaError_t rc=buf.ensure(nSeeds+nTarget+nRep);
     if(rc!=cudaSuccess)return (int)rc;
-    auto goal=buf+3*rank*count;
-    auto report=reinterpret_cast<int*>(goal+840);
-    rc=cudaMemcpy(buf,seeds,a,cudaMemcpyHostToDevice);
-    if(rc==cudaSuccess)rc=cudaMemcpy(goal,target,b,cudaMemcpyHostToDevice);
+    unsigned* goal=buf.data+nSeeds;
+    int* report=reinterpret_cast<int*>(goal+nTarget);
+    rc=cudaMemcpyAsync(buf.data,seeds,nSeeds*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(goal,target,nTarget*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess){
         int groups=(count+3)/4;
-        couple::rankCheck<0,false><<<groups,128>>>(buf,goal,report,count,rank,0);
-        couple::rankCheck<1,false><<<groups,128>>>(buf,goal,report,count,rank,1);
-        couple::rankCheck<2,false><<<groups,128>>>(buf,goal,report,count,rank,2);
-        couple::rankCheck<0,true><<<groups,128>>>(buf,goal,report,count,rank,3);
+        couple::rankCheck<0,false><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,0);
+        couple::rankCheck<1,false><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,1);
+        couple::rankCheck<2,false><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,2);
+        couple::rankCheck<0,true><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,3);
         rc=cudaGetLastError();
     }
-    if(rc==cudaSuccess)rc=cudaMemcpy(scores,report,c,cudaMemcpyDeviceToHost);
-    auto released=cudaFree(buf);
-    return rc==cudaSuccess?(int)released:(int)rc;
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(scores,report,nRep*sizeof(int),cudaMemcpyDeviceToHost,stream);
+    if(rc==cudaSuccess)rc=cudaStreamSynchronize(stream);
+    return (int)rc;
 }
