@@ -222,7 +222,7 @@ internal static partial class RankGpu
                 long visit = lane.Visits;
                 bool burst = lane.PendingBurst > 0;
                 bool finishBurst = burst && lane.PendingBurst == 1;
-                int axis = (int)((visit + visit / 6 + (laneInFlight ? s + 1 : 0)) % 3);
+                int axis = (int)((visit + visit / 6 + (laneInFlight ? (s & 1) + 1 : 0)) % 3);
                 int[] anchor = lane.Current;
                 bool anchorKnownFeasible = false;
                 bool fresh = false, useAnchor = false, perturb = false, cleanGuard = false, atCrossFloor = false;
@@ -346,6 +346,19 @@ internal static partial class RankGpu
             }
 
             return new PrimeBatchPlan(rank, seed, trials, startDispatches, simDispatches, slots);
+        }
+
+        internal void SetInFlightLanesForTest(params PrimeLane[] lanes)
+        {
+            EnsurePrimeLaneIndex();
+            lastPlannedPrimeIndices.Clear();
+            lastPlannedPrimeLanes.Clear();
+            foreach (var l in lanes)
+            {
+                if (l.CachedLaneIndex >= 0)
+                    lastPlannedPrimeIndices.Add(l.CachedLaneIndex);
+                lastPlannedPrimeLanes.Add(l);
+            }
         }
 
         internal (PrimeLane Lane, bool UseAnchor, bool IsContinuation, int Axis)[] PlanPrimeSlotsForTest(

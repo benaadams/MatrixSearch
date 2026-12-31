@@ -651,7 +651,7 @@ internal static partial class RankGpu
 
             lock (crossTransferGate)
             {
-                if (crossTransferPending.Count >= 64)
+                if (suppressNewBackgroundCpu || crossTransferPending.Count >= 64)
                     return;
                 crossTransferPending.Enqueue(item);
                 crossTransferWorker ??= Task.Run(RunCrossPrimeTransferLoop);
@@ -660,18 +660,35 @@ internal static partial class RankGpu
 
         private void RunCrossPrimeTransferLoop()
         {
-            while (true)
+            bool retired = false;
+            try
             {
-                CrossPrimeTransferWorkItem item;
-                lock (crossTransferGate)
+                while (true)
                 {
-                    if (!crossTransferPending.TryDequeue(out item))
+                    CrossPrimeTransferWorkItem item;
+                    lock (crossTransferGate)
                     {
-                        crossTransferWorker = null;
-                        return;
+                        if (!crossTransferPending.TryDequeue(out item))
+                        {
+                            crossTransferWorker = null;
+                            retired = true;
+                            return;
+                        }
+                    }
+                    crossTransferDone.Enqueue(ExecuteCrossPrimeTransferWorkItem(item));
+                }
+            }
+            finally
+            {
+                if (!retired)
+                {
+                    lock (crossTransferGate)
+                    {
+                        crossTransferWorker = crossTransferPending.Count > 0
+                            ? Task.Run(RunCrossPrimeTransferLoop)
+                            : null;
                     }
                 }
-                crossTransferDone.Enqueue(ExecuteCrossPrimeTransferWorkItem(item));
             }
         }
 
@@ -912,7 +929,15 @@ internal static partial class RankGpu
                 Task? worker;
                 lock (crossTransferGate)
                     worker = crossTransferWorker;
-                worker?.GetAwaiter().GetResult();
+                if (worker != null)
+                {
+                    worker.GetAwaiter().GetResult();
+                    lock (crossTransferGate)
+                    {
+                        if (ReferenceEquals(crossTransferWorker, worker) && crossTransferPending.Count == 0)
+                            crossTransferWorker = null;
+                    }
+                }
             }
             while (crossTransferDone.TryDequeue(out var batch))
             {

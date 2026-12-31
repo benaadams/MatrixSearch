@@ -240,22 +240,22 @@ internal static partial class RankGpu
                         int cleanScore = l.HasActiveProtectedClean ? l.CleanBestErrors : l.FeasibleErrors;
                         key = (busy, notBurst, notClean, sessVis, 0, cleanScore, l.Visits);
                     }
-                    else if (turnMode == 2 && sessVis == 0)
-                    {
-                        key = (busy, notBurst, 0, 0L, visitedFlag, l.FeasibleErrors, l.Visits);
-                    }
                     else
                     {
-                        bool focused = l.FeasibleErrors <= 36 + 8 * (47 - l.Rank) ||
+                        bool unvisitedTurn = turnMode == 2 && sessVis == 0;
+                        bool focused = unvisitedTurn ||
+                            l.FeasibleErrors <= 36 + 8 * (47 - l.Rank) ||
                             l.HasActiveProtectedClean ||
                             l.BlockBestDeficient == 0 ||
                             l.CrossBestMinRank >= l.Rank + 3 ||
                             l.ExactBlockBestCount >= 16;
+                        int tier = unvisitedTurn ? 0 : focused ? 1 : 2;
+                        int subBusy = unvisitedTurn ? busy : 0;
                         int weight = l.EffectiveRecentWeight;
                         // Soft virtual-visit penalty (+16 visits) prefers idle lanes when merit is close,
                         // without blocking high-weight frontier leaders behind two-deep pipeline reservation.
-                        long meritRatio = (sessVis + (busy != 0 ? 16L : 0L)) / weight;
-                        key = (notBurst, focused ? 0 : 1, 0, meritRatio, visitedFlag, l.FeasibleErrors, sessVis);
+                        long meritRatio = unvisitedTurn ? 0L : (sessVis + (busy != 0 ? 16L : 0L)) / weight;
+                        key = (notBurst, tier, subBusy, meritRatio, visitedFlag, l.FeasibleErrors, unvisitedTurn ? l.Visits : sessVis);
                     }
 
                     if (chosen == null || key.CompareTo(bestKey) < 0)

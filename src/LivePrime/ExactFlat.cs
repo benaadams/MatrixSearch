@@ -117,16 +117,27 @@ internal static partial class RankGpu
         // whose legs already lie inside the Tucker mode spans (U_S, V_S, W_S) of G_S and overlap G_S,
         // and swap out boundary products s in S with fewest residual touches so G_{S'} compresses or cancels rank.
         internal static bool TryExchangeDeadJointWindowByTuckerCore(
-            int[] x, int p, ReadOnlySpan<int> curIds, ulong strictNonlinearMask, Random rng, out int[] viableIds)
+            int[] x, int p, ReadOnlySpan<int> curIds, ulong strictNonlinearMask, Random rng, out int[] viableIds) =>
+            TryExchangeDeadJointWindowByTuckerCore(x, p, curIds, strictNonlinearMask, rng, out viableIds, out _);
+
+        internal static bool TryExchangeDeadJointWindowByTuckerCore(
+            int[] x, int p, ReadOnlySpan<int> curIds, ulong strictNonlinearMask, Random rng,
+            out int[] viableIds, out FlatVerdict settledVerdict, Func<ulong, bool>? acceptMask = null)
         {
             viableIds = [];
+            settledVerdict = FlatVerdict.Dead;
             int k = curIds.Length, n = x.Length / Width;
-            if (k < 2 || k >= n || k > FlatMaxProducts || !PrimeFieldSimd.IsSmallPrime(p))
+            if (k < 2 || k >= n || n > 64 || k > FlatMaxProducts || !PrimeFieldSimd.IsSmallPrime(p))
                 return false;
 
             ulong mask = 0;
             for (int i = 0; i < k; i++)
-                mask |= 1UL << curIds[i];
+            {
+                int id = curIds[i];
+                if ((uint)id >= (uint)n)
+                    return false;
+                mask |= 1UL << id;
+            }
 
             var tbl = PrimeFieldSimd.GetSmallTable(p);
             int[] resArr = ArrayPool<int>.Shared.Rent(4096);
@@ -301,13 +312,18 @@ internal static partial class RankGpu
                 for (int ri = 0; ri < maxRem && probes < 6; ri++)
                 {
                     int slot = remSlots[ri];
+                    ulong swappedMask = (mask & ~(1UL << curIds[slot])) | (1UL << inProd);
+                    if (acceptMask != null && !acceptMask(swappedMask))
+                        continue;
                     int origStart = trialStarts[slot];
                     trialStarts[slot] = inProd * Width;
                     probes++;
-                    if (CheckJointWindow(x, p, trialStarts) != FlatVerdict.Dead)
+                    var verdict = CheckJointWindow(x, p, trialStarts);
+                    if (verdict != FlatVerdict.Dead)
                     {
                         viableIds = curIds.ToArray();
                         viableIds[slot] = inProd;
+                        settledVerdict = verdict;
                         Interlocked.Increment(ref FlatWindowCoreExchanged);
                         return true;
                     }
@@ -435,7 +451,15 @@ internal static partial class RankGpu
                 Task? worker;
                 lock (flatGate)
                     worker = flatWorker;
-                worker?.GetAwaiter().GetResult();
+                if (worker != null)
+                {
+                    worker.GetAwaiter().GetResult();
+                    lock (flatGate)
+                    {
+                        if (ReferenceEquals(flatWorker, worker) && flatPending.Count == 0)
+                            flatWorker = null;
+                    }
+                }
             }
             (int P, int[] Factors)[] fresh;
             lock (flatRepairsGate)
