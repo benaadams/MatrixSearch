@@ -93,7 +93,8 @@ API int orders_batch(const Order* orders,Bounds* bounds,int count,int variant,fl
         }
         Power* tmp=nullptr;
         ORD_CHECK(cudaMalloc(&tmp,powers.size()*sizeof(Power)));
-        cudaError_t rc=cudaMemcpy(tmp,powers.data(),powers.size()*sizeof(Power),cudaMemcpyHostToDevice);
+        cudaError_t rc=cudaMemcpyAsync(tmp,powers.data(),powers.size()*sizeof(Power),cudaMemcpyHostToDevice,ws.stream);
+        if(rc==cudaSuccess)rc=cudaStreamSynchronize(ws.stream);
         if(rc!=cudaSuccess){cudaFree(tmp);return int(rc);}
         ws.devicePowers=tmp;
     }
