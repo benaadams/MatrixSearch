@@ -84,3 +84,37 @@ This repository is public. Whenever you prove a mathematical result, port a Pyth
    - Whenever a Python research, audit, or proof-replay script is ported to `.NET 11` C# (e.g., under `tools/Rank47/Corrections/*.cs` or `proofs/`), update [`README.md`](README.md), [`proofs/README.md`](proofs/README.md), [`docs/theorems/`](docs/theorems/README.md), [`tools/Rank47/README.md`](tools/Rank47/README.md), and [`tools/Rank47/Corrections/README.md`](tools/Rank47/Corrections/README.md) so command blocks lead with `dotnet run --file ...` (retaining Python scripts only as optional independent cross-checks where useful).
 4. **Sync operational docs with code changes:**
    - Changes to engine shares, floors, batch sizes, CP-SAT wire protocols, loop/orbit solvers, or CLI flags must be reflected in [`docs/rank-search.md`](docs/rank-search.md), [`docs/running.md`](docs/running.md), and [`tools/Rank47/README.md`](tools/Rank47/README.md).
+
+---
+
+## 4. Performance, SIMD, and allocation guidelines
+
+Hot CPU paths in `src/` and `tools/` feed GPU and SAT workers and should remain allocation-minimized and tuned across **AVX-512, AVX2, ARM64 Neon / SSE (128-bit), and scalar**:
+
+1. **Prefer safe SIMD over `unsafe` and `Unsafe`:**
+   - Use `Span<T>` / `ReadOnlySpan<T>` with `MemoryMarshal.Cast<T, Vector512<T>>` (and `Vector256<T>` / `Vector128<T>`), slicing all loop spans to the same `[..vecLen]` before `for (int i = 0; i < vecLen; i++)`. RyuJIT eliminates every inner-loop bounds check and fuses memory operands (`vfmadd231pd`, `vpshufb`, `vpmuludq`) without `unsafe` pointers or `Unsafe` helpers.
+   - Only retain `unsafe` where interop requires it (for example P/Invoke `fixed` pinning to CUDA libraries).
+2. **Maintain cross-ISA parity (AVX-512, AVX2, Neon / SSE, scalar):**
+   - Always guard `Vector512`, `Vector256`, and `Vector128` code behind `*.IsHardwareAccelerated` or specific ISA `IsSupported` checks (`Avx512F`, `Avx512BW`, `Avx2`, `Fma`, `Ssse3`, `Sse2`, `AdvSimd.Arm64`); never execute `Vector512` unconditionally on non-AVX-512 hosts.
+   - Prefer single-instruction lane permutes (`Avx512F.Shuffle`, `Avx.Permute`, `Avx2.Permute4x64`, `Sse2.Shuffle`, `AdvSimd.ExtractVector128`) and lookup-table shuffles (`vpshufb` / `pshufb` / Neon `TBL` via [`PrimeFieldSimd.SmallModTable`](src/PrimeFieldSimd.cs)) over `Vector512.Shuffle` / `Vector256.Shuffle` with runtime index vectors, which emit multi-instruction masked permutes.
+   - Verify correctness across all four ISA tiers before committing:
+     ```sh
+     dotnet test tests/MatrixSearch.Tests -c Release --no-build
+     DOTNET_EnableAVX512=0 dotnet test tests/MatrixSearch.Tests -c Release --no-build
+     DOTNET_EnableAVX2=0 dotnet test tests/MatrixSearch.Tests -c Release --no-build
+     DOTNET_EnableHWIntrinsic=0 dotnet test tests/MatrixSearch.Tests -c Release --no-build
+     ```
+3. **Allocation and scratch-buffer discipline:**
+   - Use small `[InlineArray]` structs (`InlineBuf4`/`8`/`16`/`32`/`48`/`64`/`256<T>` in [`src/PrimeFieldSimd.cs`](src/PrimeFieldSimd.cs)) instead of `stackalloc` for small fixed scratch buffers to avoid GS security cookies and dynamic stack probes.
+   - Do **not** place large `[InlineArray]` structs (e.g., 4,096 elements) with `= default` on hot paths—the stack probe and prologue zeroing hurt throughput; rent from `ArrayPool<T>.Shared` or reuse a caller-owned workspace instead.
+   - Return `ArrayPool<T>.Shared` rentals directly on the normal path without wrapping them in `try`/`finally`. Avoiding exception-handling funclets prevents register-spilling barriers on hot paths, and letting the pool replace an array on an exceptional abort is negligible compared to exception overhead.
+   - Keep steady-state inner loops at **0 B** managed allocation (no per-call LINQ, delegates/closures, jagged `T[][]`, or temporary `BigInteger` allocations when `int`/`long`/`Int128` or pooled buffers suffice).
+4. **Algorithmic and arithmetic best practices:**
+   - **Eliminate `% p` integer division in inner loops:** use [`PrimeFieldSimd`](src/PrimeFieldSimd.cs) small-prime shuffle tables for $p \le 15$, shift-add Mersenne reduction for $p = 2^{31} - 1$, Granlund–Montgomery odd inverses for divisibility tests, and precomputed magic reciprocals for general primes.
+   - **Eliminate cache and bandwidth walls first:** favor cache/register blocking (e.g., Compact-WY blocked Householder QR, multi-fibre register-resident tensor contractions, 64-byte-aligned hybrid sparse/dense elimination, symmetric Gram construction) over isolated micro-tweaks.
+   - **Preserve numerical and exactness contracts:** never introduce FMA into bit-exact replay/verification routines (such as `LiveQR.Replay`), never alter documented trajectory reduction orders (such as `LiveSchedule.Als`), and never replace numerically required Householder QR with ill-conditioned normal equations.
+5. **Measure, inspect JIT assembly, and respect RyuJIT limits:**
+   - Benchmark every optimization before and after with `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '<pattern>' --job short`, and check the generated disassembly (`FullOpts`) to verify hoisted constants, eliminated bounds checks, zero unexpected register spills, and proper inlining.
+   - Keep hot methods compact and split cold ISA fallbacks, slow overflow paths, or rare `BigInteger` paths into `[MethodImpl(MethodImplOptions.NoInlining)]` helpers so RyuJIT does not exhaust its inline budget; mark tiny SIMD primitives `[MethodImpl(MethodImplOptions.AggressiveInlining)]`.
+   - Always trust measurements over intuition—revert changes that regress benchmark timing even if they look shorter in source or assembly (for example, cross-lane `vhaddpd` reductions can regress on Zen 5 compared to `Vector512.Sum`).
+   - Update the CPU benchmark table in [`docs/running.md`](docs/running.md) whenever optimizations materially move the reported numbers.
