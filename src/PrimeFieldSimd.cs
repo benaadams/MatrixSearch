@@ -19,6 +19,7 @@ internal static class PrimeFieldSimd
     {
         internal readonly int P;
         internal readonly ushort MagicUInt16;
+        internal readonly ushort MagicExactUInt16;
         internal readonly byte[] Inv;
         internal readonly byte[] Neg;
         internal readonly byte[] ModP;
@@ -27,7 +28,12 @@ internal static class PrimeFieldSimd
         internal readonly Vector128<byte> Mod128;
         internal readonly Vector256<byte> Mod256;
         internal readonly Vector512<byte> Mod512;
+        internal readonly Vector128<ushort> MagicExact128;
+        internal readonly Vector128<ushort> ModUShort128;
+        internal readonly Vector256<ushort> MagicExact256;
+        internal readonly Vector256<ushort> ModUShort256;
         internal readonly Vector128<byte>[] MulLut128;
+        internal readonly Vector128<byte>[] NegMulLut128;
         internal readonly Vector256<byte>[] MulLut256;
         internal readonly Vector512<byte>[] MulLut512;
 
@@ -35,6 +41,7 @@ internal static class PrimeFieldSimd
         {
             P = p;
             MagicUInt16 = (ushort)(65536 / p);
+            MagicExactUInt16 = (ushort)((65536 + p - 1) / p);
             Inv = new byte[16];
             InvInt = new int[p];
             Neg = new byte[16];
@@ -56,8 +63,13 @@ internal static class PrimeFieldSimd
             Mod128 = Vector128.Create((byte)p);
             Mod256 = Vector256.Create((byte)p);
             Mod512 = Vector512.Create((byte)p);
+            MagicExact128 = Vector128.Create(MagicExactUInt16);
+            ModUShort128 = Vector128.Create((ushort)p);
+            MagicExact256 = Vector256.Create(MagicExactUInt16);
+            ModUShort256 = Vector256.Create((ushort)p);
 
             MulLut128 = new Vector128<byte>[16];
+            NegMulLut128 = new Vector128<byte>[16];
             MulLut256 = new Vector256<byte>[16];
             MulLut512 = new Vector512<byte>[16];
             Span<byte> lane = stackalloc byte[16];
@@ -71,6 +83,8 @@ internal static class PrimeFieldSimd
                 MulLut256[s] = v256;
                 MulLut512[s] = Vector512.Create(v256, v256);
             }
+            for (int v = 1; v < p; v++)
+                NegMulLut128[v] = MulLut128[Neg[v]];
         }
     }
 
@@ -548,5 +562,262 @@ internal static class PrimeFieldSimd
         }
         for (; i < len; i++)
             Unsafe.Add(ref dRef, i) = (byte)Unsafe.Add(ref sRef, i);
+    }
+
+    /// <summary>Returns <see langword="true"/> iff all 16 consecutive ints at <paramref name="src"/> lie in <c>[0, limit - 1]</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool AllCanonical16(ref int src, int limit)
+    {
+        uint uLimit = (uint)limit;
+        ref uint uSrc = ref Unsafe.As<int, uint>(ref src);
+        if (Vector512.IsHardwareAccelerated)
+            return !Vector512.GreaterThanOrEqualAny(Vector512.LoadUnsafe(ref uSrc), Vector512.Create(uLimit));
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var m = Vector256.Max(Vector256.LoadUnsafe(ref uSrc), Vector256.LoadUnsafe(ref uSrc, 8));
+            return !Vector256.GreaterThanOrEqualAny(m, Vector256.Create(uLimit));
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var m0 = Vector128.Max(Vector128.LoadUnsafe(ref uSrc), Vector128.LoadUnsafe(ref uSrc, 4));
+            var m1 = Vector128.Max(Vector128.LoadUnsafe(ref uSrc, 8), Vector128.LoadUnsafe(ref uSrc, 12));
+            return !Vector128.GreaterThanOrEqualAny(Vector128.Max(m0, m1), Vector128.Create(uLimit));
+        }
+        for (int i = 0; i < 16; i++)
+            if (Unsafe.Add(ref uSrc, i) >= uLimit)
+                return false;
+        return true;
+    }
+
+    /// <summary>Returns a 16-bit mask with bit <c>i</c> set iff lane <c>i</c> of <paramref name="v"/> is nonzero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint NonZeroMaskBytes16(Vector128<byte> v)
+    {
+        if (Vector128.IsHardwareAccelerated)
+            return (~Vector128.Equals(v, Vector128<byte>.Zero).ExtractMostSignificantBits()) & 0xFFFFu;
+        uint mask = 0;
+        for (int i = 0; i < 16; i++)
+            if (v.GetElement(i) != 0)
+                mask |= 1u << i;
+        return mask;
+    }
+
+    /// <summary>Returns a 64-bit mask with bit <c>i</c> set iff byte <c>i</c> of <paramref name="row"/> is nonzero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong NonZeroMaskBytes64(ref byte row)
+    {
+        if (Vector512.IsHardwareAccelerated)
+            return ~Vector512.Equals(Vector512.LoadUnsafe(ref row), Vector512<byte>.Zero).ExtractMostSignificantBits();
+        if (Vector256.IsHardwareAccelerated)
+        {
+            ulong lo = Vector256.Equals(Vector256.LoadUnsafe(ref row), Vector256<byte>.Zero).ExtractMostSignificantBits();
+            ulong hi = Vector256.Equals(Vector256.LoadUnsafe(ref row, 32), Vector256<byte>.Zero).ExtractMostSignificantBits();
+            return ~(lo | (hi << 32));
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            ulong m0 = Vector128.Equals(Vector128.LoadUnsafe(ref row), Vector128<byte>.Zero).ExtractMostSignificantBits();
+            ulong m1 = Vector128.Equals(Vector128.LoadUnsafe(ref row, 16), Vector128<byte>.Zero).ExtractMostSignificantBits();
+            ulong m2 = Vector128.Equals(Vector128.LoadUnsafe(ref row, 32), Vector128<byte>.Zero).ExtractMostSignificantBits();
+            ulong m3 = Vector128.Equals(Vector128.LoadUnsafe(ref row, 48), Vector128<byte>.Zero).ExtractMostSignificantBits();
+            return ~(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
+        }
+        ulong mask = 0;
+        for (int i = 0; i < 64; i++)
+            if (Unsafe.Add(ref row, i) != 0)
+                mask |= 1UL << i;
+        return mask;
+    }
+
+    /// <summary>Extracts byte <paramref name="index"/> (in 0..15) from <paramref name="v"/> without spilling to memory.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int GetByteElement16(Vector128<byte> v, int index)
+    {
+        if (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported)
+            return ShuffleBytes16(v, Vector128.CreateScalar((uint)index).AsByte()).ToScalar();
+        return v.GetElement(index);
+    }
+
+    /// <summary>
+    /// Computes elementwise <c>(a[i] * b[i]) % p</c> for 16 canonical byte lanes (<c>0 &lt;= a[i], b[i] &lt; p &lt;= 15</c>).
+    /// Uses exact ceiling magic multiply <c>q = (prod * ceil(65536/p)) &gt;&gt; 16</c> with zero correction branch.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<byte> MultiplyBytes16ModSmall(Vector128<byte> a, Vector128<byte> b, SmallModTable tbl)
+    {
+        if (Avx2.IsSupported)
+        {
+            var prod = Avx2.ConvertToVector256Int16(a).AsUInt16() * Avx2.ConvertToVector256Int16(b).AsUInt16();
+            var rem = prod - Avx2.MultiplyHigh(prod, tbl.MagicExact256) * tbl.ModUShort256;
+            if (Avx512BW.VL.IsSupported)
+                return Avx512BW.VL.ConvertToVector128Byte(rem);
+            return Sse2.PackUnsignedSaturate(rem.GetLower().AsInt16(), rem.GetUpper().AsInt16());
+        }
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            var lo = AdvSimd.MultiplyWideningLower(a.GetLower(), b.GetLower());
+            var hi = AdvSimd.MultiplyWideningUpper(a, b);
+            var rLo = lo - MultiplyHighUInt16(lo, tbl.MagicExact128) * tbl.ModUShort128;
+            var rHi = hi - MultiplyHighUInt16(hi, tbl.MagicExact128) * tbl.ModUShort128;
+            return AdvSimd.ExtractNarrowingUpper(
+                AdvSimd.ExtractNarrowingLower(rLo), rHi);
+        }
+        if (Sse2.IsSupported)
+        {
+            var (aLo, aHi) = Vector128.Widen(a);
+            var (bLo, bHi) = Vector128.Widen(b);
+            var pLo = aLo * bLo;
+            var pHi = aHi * bHi;
+            var rLo = pLo - Sse2.MultiplyHigh(pLo, tbl.MagicExact128) * tbl.ModUShort128;
+            var rHi = pHi - Sse2.MultiplyHigh(pHi, tbl.MagicExact128) * tbl.ModUShort128;
+            return Sse2.PackUnsignedSaturate(rLo.AsInt16(), rHi.AsInt16());
+        }
+        ref byte mulMod = ref MemoryMarshal.GetArrayDataReference(tbl.MulMod);
+        return Vector128.Create(
+            Unsafe.Add(ref mulMod, (a.GetElement(0) << 4) | b.GetElement(0)),
+            Unsafe.Add(ref mulMod, (a.GetElement(1) << 4) | b.GetElement(1)),
+            Unsafe.Add(ref mulMod, (a.GetElement(2) << 4) | b.GetElement(2)),
+            Unsafe.Add(ref mulMod, (a.GetElement(3) << 4) | b.GetElement(3)),
+            Unsafe.Add(ref mulMod, (a.GetElement(4) << 4) | b.GetElement(4)),
+            Unsafe.Add(ref mulMod, (a.GetElement(5) << 4) | b.GetElement(5)),
+            Unsafe.Add(ref mulMod, (a.GetElement(6) << 4) | b.GetElement(6)),
+            Unsafe.Add(ref mulMod, (a.GetElement(7) << 4) | b.GetElement(7)),
+            Unsafe.Add(ref mulMod, (a.GetElement(8) << 4) | b.GetElement(8)),
+            Unsafe.Add(ref mulMod, (a.GetElement(9) << 4) | b.GetElement(9)),
+            Unsafe.Add(ref mulMod, (a.GetElement(10) << 4) | b.GetElement(10)),
+            Unsafe.Add(ref mulMod, (a.GetElement(11) << 4) | b.GetElement(11)),
+            Unsafe.Add(ref mulMod, (a.GetElement(12) << 4) | b.GetElement(12)),
+            Unsafe.Add(ref mulMod, (a.GetElement(13) << 4) | b.GetElement(13)),
+            Unsafe.Add(ref mulMod, (a.GetElement(14) << 4) | b.GetElement(14)),
+            Unsafe.Add(ref mulMod, (a.GetElement(15) << 4) | b.GetElement(15)));
+    }
+
+    /// <summary>
+    /// Inserts a 16-byte canonical column vector into a pivot-indexed <c>16 x 16</c> byte echelon basis over <c>F_p</c> (<c>p &lt;= 15</c>).
+    /// Overload taking loop-invariant hoisted table references to eliminate per-iteration pointer reloads.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryInsertColumn16ModSmall(
+        Vector128<byte> col,
+        ref byte basisRef,
+        ref uint basisMask,
+        Vector128<byte> mod128,
+        ref Vector128<byte> mulLutRef,
+        ref Vector128<byte> negMulLutRef,
+        ref byte invRef,
+        bool skipStoreOnLast,
+        int currentRank,
+        int targetRank)
+    {
+        uint nz = NonZeroMaskBytes16(col);
+        if (nz == 0)
+            return false;
+        while (true)
+        {
+            int piv = BitOperations.TrailingZeroCount(nz);
+            uint bit = 1u << piv;
+            if ((basisMask & bit) == 0)
+            {
+                basisMask |= bit;
+                if (!skipStoreOnLast || currentRank + 1 < targetRank)
+                {
+                    int val = GetByteElement16(col, piv);
+                    int inv = Unsafe.Add(ref invRef, val);
+                    if (inv != 1)
+                        col = ShuffleBytes16(Unsafe.Add(ref mulLutRef, inv), col);
+                    col.StoreUnsafe(ref basisRef, (nuint)(piv << 4));
+                }
+                return true;
+            }
+            int v = GetByteElement16(col, piv);
+            var prod = ShuffleBytes16(Unsafe.Add(ref negMulLutRef, v), Vector128.LoadUnsafe(ref basisRef, (nuint)(piv << 4)));
+            var sum = col + prod;
+            col = Vector128.Min(sum, sum - mod128);
+            nz = NonZeroMaskBytes16(col);
+            if (nz == 0)
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Inserts a 16-byte canonical column vector into a pivot-indexed <c>16 x 16</c> byte echelon basis over <c>F_p</c> (<c>p &lt;= 15</c>).
+    /// Returns <see langword="true"/> iff the column increased the rank.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryInsertColumn16ModSmall(
+        Vector128<byte> col,
+        ref byte basisRef,
+        ref uint basisMask,
+        SmallModTable tbl,
+        bool skipStoreOnLast,
+        int currentRank,
+        int targetRank) =>
+        TryInsertColumn16ModSmall(
+            col,
+            ref basisRef,
+            ref basisMask,
+            tbl.Mod128,
+            ref MemoryMarshal.GetArrayDataReference(tbl.MulLut128),
+            ref MemoryMarshal.GetArrayDataReference(tbl.NegMulLut128),
+            ref MemoryMarshal.GetArrayDataReference(tbl.Inv),
+            skipStoreOnLast,
+            currentRank,
+            targetRank);
+
+    /// <summary>
+    /// Scalar fallback for inserting a 16-byte canonical column into a pivot-indexed <c>16 x 16</c> byte echelon basis (<c>p &lt;= 15</c>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryInsertColumn16ModSmallScalar(
+        ref byte colRef,
+        uint nz,
+        ref byte basisRef,
+        ref uint basisMask,
+        SmallModTable tbl,
+        bool skipStoreOnLast,
+        int currentRank,
+        int targetRank)
+    {
+        if (nz == 0)
+            return false;
+        ref byte modPRef = ref MemoryMarshal.GetArrayDataReference(tbl.ModP);
+        ref byte mulModRef = ref MemoryMarshal.GetArrayDataReference(tbl.MulMod);
+        ref byte negRef = ref MemoryMarshal.GetArrayDataReference(tbl.Neg);
+        ref byte invRef = ref MemoryMarshal.GetArrayDataReference(tbl.Inv);
+        while (nz != 0)
+        {
+            int piv = BitOperations.TrailingZeroCount(nz);
+            uint bit = 1u << piv;
+            ref byte bRow = ref Unsafe.Add(ref basisRef, piv << 4);
+            if ((basisMask & bit) == 0)
+            {
+                basisMask |= bit;
+                if (!skipStoreOnLast || currentRank + 1 < targetRank)
+                {
+                    int scale = Unsafe.Add(ref invRef, Unsafe.Add(ref colRef, piv));
+                    ref byte mulRow = ref Unsafe.Add(ref mulModRef, scale << 4);
+                    Unsafe.Add(ref bRow, piv) = 1;
+                    for (int j = piv + 1; j < 16; j++)
+                        Unsafe.Add(ref bRow, j) = Unsafe.Add(ref mulRow, Unsafe.Add(ref colRef, j));
+                }
+                return true;
+            }
+            int mult = Unsafe.Add(ref negRef, Unsafe.Add(ref colRef, piv));
+            Unsafe.Add(ref colRef, piv) = 0;
+            nz &= nz - 1;
+            for (int j = piv + 1; j < 16; j++)
+            {
+                byte bv = Unsafe.Add(ref bRow, j);
+                if (bv == 0)
+                    continue;
+                byte nv = Unsafe.Add(ref modPRef, Unsafe.Add(ref colRef, j) + mult * bv);
+                Unsafe.Add(ref colRef, j) = nv;
+                if (nv != 0)
+                    nz |= 1u << j;
+                else
+                    nz &= ~(1u << j);
+            }
+        }
+        return false;
     }
 }
