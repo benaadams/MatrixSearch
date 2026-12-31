@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <limits.h>
+#include <cstring>
 #include <map>
 #include "discovery_walk.cuh"
 
@@ -21,8 +22,11 @@ template<int P> constexpr unsigned Ceil=P==3?0x55555556u:P==5?0x33333334u:P==7?0
 // Residue of a 16-bit lane pair: x - P * ((x * Magic) >> Shift) is exact up to Top.
 template<int P> constexpr int Magic=P==3?171:P==5?205:P==7?293:41528;
 template<int P> constexpr int Shift=P==3?9:P==5?10:P==7?11:22;
-// Rows per thread at launch time.
-template<int P> constexpr int Rows=2;
+// Rows per thread at launch time:
+// P=7: R=4 (T=64, 2 warps/block, 128 regs -> 8 blocks/SM vs 6 at R=2, 2x fewer warps/barrier & prow loads).
+// P=3,5: R=2 (T=128, 64 regs -> 8 blocks/SM, 1024 threads/SM).
+// P=101: R=2 (T=128, <=114 regs -> 4 blocks/SM, 0 spills).
+template<int P> constexpr int Rows = P == 7 ? 4 : 2;
 
 template<int P> __device__ inline int mod(unsigned x){ return int(x-P*__umulhi(x,Ceil<P>)); }
 
@@ -64,49 +68,69 @@ template<int P> __device__ inline unsigned normalize(unsigned z,int inverse){
 
 }
 
+// Compile-time multiplicative inverse table for defect<101>; avoids per-block trial division and SMEM usage.
+struct Inv101Table {
+    unsigned char v[101];
+    __host__ __device__ constexpr Inv101Table() : v{} {
+        for(int a=1;a<101;++a)
+            for(int x=1;x<101;++x)
+                if((a*x)%101==1){v[a]=static_cast<unsigned char>(x);break;}
+    }
+};
+static __constant__ const Inv101Table c_inv101{};
+template<int P> __device__ __forceinline__ int defectInv(int a){
+    if constexpr(P==101) return int(c_inv101.v[a]);
+    else return int((inverseNibbles<P>()>>(4*a))&15u);
+}
+
 // Form [B (columnwise Kronecker) C | T] over F_P: 256 rows and at most 64 columns. After
 // eliminating the first r columns count pivots in the last 16. Thread t keeps rows
 // t + s*T in registers, R per thread and Lanes entries per word. Column k elects the
 // lowest live row with a nonzero entry, the warp of that row publishes it reduced and
 // normalized, and every other row then takes one multiply-add per remaining word. The
 // kernel is issue bound, so most of the gain comes from one multiply-add per word and little else.
-template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds__(256/R) defect(const unsigned char *input,int *result,int r){
+template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds__(256/R) defect(const unsigned char * __restrict__ input,int * __restrict__ result,int r){
     constexpr int T=256/R,L=Lanes<P>,W=Words<P>,bits=32/L;
     constexpr unsigned unit=L==4?0x01010101u:0x00010001u,lanemask=L==4?0xFFu:0xFFFFu,kunit=K<P>*unit;
     // The A slices reduced modulo P: byte lanes for P=3, whose sums stay below 256, halfwords otherwise.
-    constexpr int entry=P==3?4:2,width=32/entry,per=16/entry;
-    __shared__ __align__(16) struct {unsigned raw[32],prow[32],atab[48*per];int pivot[2],errors,inv[P],pinv;} sh;
+    constexpr int entry=P==3?4:2,width=32/entry,per=16/entry,NumWarps=T/32;
+    __shared__ __align__(16) struct {unsigned raw[32],prow[32],atab[48*per],wmin[NumWarps];int errors,pinv;} sh;
     unsigned *const raw=sh.raw,*const prow=sh.prow,*const atab=sh.atab;
     const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
     const int axis=cyclic?blockIdx.y:0,ia=16*axis,ib=16*((axis+1)%3),ic=16*((axis+2)%3);
-    const unsigned char *src=input+blockIdx.x*r*48;
-    if(!tid){sh.errors=0;sh.pivot[0]=sh.pivot[1]=256;}
-    for(int i=tid+1;i<P;i+=T){int x=1;while(x*i%P!=1)x++;sh.inv[i]=x;}
+    const unsigned char * __restrict__ src=input+blockIdx.x*r*48;
+    if(!tid)sh.errors=0;
     for(int i=tid;i<r*per;i+=T){
         int t=i/per,q=i%per,word=0;
-        for(int l=0;l<entry;l++)word|=mod<P>(src[48*t+ia+entry*q+l])<<width*l;
+        #pragma unroll
+        for(int l=0;l<entry;l++)word|=mod<P>(__ldg(src+48*t+ia+entry*q+l))<<width*l;
         atab[i]=word;
     }
     __syncthreads();
     unsigned z[R][32],acc[R][8],pack[R];
-    int b[R],c[R],m=0;
+    // T = 256/R is a multiple of 16, so all R rows owned by thread tid share c0 = tid & 15.
+    const int c0=tid&15,b0=tid>>4;
+    int m=0;
     #pragma unroll
     for(int s=0;s<R;s++){
-        b[s]=(tid+s*T)>>4;c[s]=(tid+s*T)&15;pack[s]=0;
+        int bs=b0+s*(T>>4);
+        pack[s]=0;
         #pragma unroll
         for(int q=0;q<8;q++)acc[s][q]=0;
         // A row with a target column keeps lane col%L of its word one below K. Written,
         // never read back: a read here makes clang keep the whole array in local memory.
-        int col=r+4*(c[s]%4)+b[s]/4;
+        int col=r+4*(c0%4)+bs/4;
         #pragma unroll
-        for(int q=0;q<W;q++)z[s][q]=kunit-(b[s]%4==c[s]/4&&q==col/L?1u<<bits*(col%L):0u);
+        for(int q=0;q<W;q++)z[s][q]=kunit-(bs%4==c0/4&&q==col/L?1u<<bits*(col%L):0u);
     }
     for(int t=0;t<r;t++){
         int v[R];unsigned nz=0;
+        unsigned cv=__ldg(src+48*t+ic+c0);
         #pragma unroll
         for(int s=0;s<R;s++){
-            unsigned x=src[48*t+ib+b[s]]*src[48*t+ic+c[s]];
-            v[s]=mod<P>(x);nz|=unsigned(v[s]);
+            int bs=b0+s*(T>>4);
+            v[s]=mod<P>(unsigned(__ldg(src+48*t+ib+bs))*cv);
+            nz|=unsigned(v[s]);
             pack[s]|=unsigned(K<P>-v[s])<<bits*(t%L);
         }
         // Most entries are zero on real data, so a warp usually skips the sums as a whole.
@@ -147,8 +171,9 @@ template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds_
     int bad=0;
     #pragma unroll
     for(int s=0;s<R;s++){
-        bool sel=b[s]%4==c[s]/4;
-        int a0=4*(c[s]%4)+b[s]/4;
+        int bs=b0+s*(T>>4);
+        bool sel=bs%4==c0/4;
+        int a0=4*(c0%4)+bs/4;
         if constexpr(P==3){
             // Entries 0 and 2 of a word share the even 16-bit lanes, 1 and 3 the odd ones.
             #pragma unroll
@@ -166,8 +191,8 @@ template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds_
     unsigned total=__reduce_add_sync(~0u,unsigned(bad));
     if(!lane)atomicAdd(&sh.errors,total);
 
-    // Two pivot slots alternate. Thread 0 clears the slot of the next column after every
-    // thread has read it in the previous step, which the second barrier guarantees.
+    // Single-barrier per-column elimination: warp reduction picks the lowest-index
+    // alive row and broadcasts its pivot directly into sh.prow[slot].
     unsigned alive=(1u<<R)-1;
     int d=0,pivots=0;
     for(m=0;m<W;m++){
@@ -188,23 +213,23 @@ template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds_
                 if(!(alive>>s&1)||!e[s])e[s]=0;
                 else{int row=tid+s*T;if(row<mine)mine=row;}
             }
-            // Every lane offers its own candidate: cheaper than a warp reduction plus electing a speaker.
-            atomicMin(&sh.pivot[k&1],mine);
+            unsigned wmin=__reduce_min_sync(~0u,mine);
+            if(!lane)sh.wmin[warp]=wmin;
             __syncthreads();
-            int j=sh.pivot[k&1];
-            if(!tid)sh.pivot[(k+1)&1]=256;
+            unsigned best=sh.wmin[0];
+            #pragma unroll
+            for(int w=1;w<NumWarps;w++)best=min(best,sh.wmin[w]);
+            int j=int(best);
             int owner=j%T,slot=j/T;
             bool hit=j!=256;
-            if(hit&&warp==owner>>5){
-                // The owner's warp shares out the row, so one thread never reduces 64 lanes.
+            if(hit&&warp==(owner>>5)){
                 if(lane==(owner&31)){
                     alive&=~(1u<<slot);
-                    // Constant indices only: a rolled loop would move z to local memory.
                     #pragma unroll
                     for(int i=0;i<R;i++)if(slot==i){
                         #pragma unroll
                         for(int w=0;w<W;w++)raw[w]=z[i][w];
-                        raw[m]=cur[i];sh.pinv=sh.inv[e[i]];
+                        raw[m]=cur[i];sh.pinv=defectInv<P>(e[i]);
                     }
                 }
                 __syncwarp();
@@ -228,7 +253,6 @@ template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds_
             #pragma unroll
             for(int s=0;s<R;s++)cur[s]+=e[s]*prow[m];
             if(hit&&pivots%Group<P> ==0){
-                // Earlier words are final. Later ones, and the dead lanes of this group, stay in range.
                 #pragma unroll
                 for(int g=W/4-1;g>=0;g--)if(m<4*(g+1)){
                     #pragma unroll
@@ -252,8 +276,8 @@ template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds_
 }
 
 // One block per proposal (and axis), 256/R threads.
-template<int P,bool cyclic> static void launchDefect(dim3 grid,const unsigned char *input,int *scores,int rank){
-    defect<P,Rows<P>,cyclic><<<grid,256/Rows<P> >>>(input,scores,rank);
+template<int P,bool cyclic> static void launchDefect(dim3 grid,const unsigned char *input,int *scores,int rank,cudaStream_t stream=nullptr){
+    defect<P,Rows<P>,cyclic><<<grid,256/Rows<P>,0,stream>>>(input,scores,rank);
 }
 
 template<class T> struct Buffer{
@@ -279,22 +303,38 @@ struct Workspace{
     Buffer<int> scores,index;
     Buffer<WalkStats> stats;
     Buffer<uint64_t> known;
+    cudaStream_t stream=nullptr;
     cudaEvent_t begin=nullptr,end=nullptr,upload=nullptr;
+    int *h_scores=nullptr;
+    size_t h_scoresCap=0;
     int count=0,p=0;
     ~Workspace(){
+        if(h_scores)cudaFreeHost(h_scores);
         if(begin)cudaEventDestroy(begin);
         if(end)cudaEventDestroy(end);
         if(upload)cudaEventDestroy(upload);
+        if(stream)cudaStreamDestroy(stream);
     }
-    int start(){
-        if(!begin)CHECK(cudaEventCreate(&begin));
-        if(!end)CHECK(cudaEventCreate(&end));
-        CHECK(cudaEventRecord(begin));
+    int ensureStream(){
+        if(!stream)CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
         return 0;
     }
-    int finish(float *ms){
+    int ensureHostScores(size_t n){
+        if(n<=h_scoresCap)return 0;
+        if(h_scores){cudaFreeHost(h_scores);h_scores=nullptr;h_scoresCap=0;}
+        CHECK(cudaMallocHost(&h_scores,n*sizeof(int)));
+        h_scoresCap=n;
+        return 0;
+    }
+    int start(cudaStream_t s=nullptr){
+        if(!begin)CHECK(cudaEventCreate(&begin));
+        if(!end)CHECK(cudaEventCreate(&end));
+        CHECK(cudaEventRecord(begin,s));
+        return 0;
+    }
+    int finish(float *ms,cudaStream_t s=nullptr){
         CHECK(cudaGetLastError());
-        CHECK(cudaEventRecord(end));
+        CHECK(cudaEventRecord(end,s));
         CHECK(cudaEventSynchronize(end));
         CHECK(cudaEventElapsedTime(ms,begin,end));
         return 0;
@@ -326,21 +366,32 @@ extern "C" EXPORT int discover_defect3(int p,int rank,int count,
     if(p!=3 && p!=5 && p!=7 && p!=101)return -3;
     int device;
     CHECK(cudaGetDevice(&device));
-    auto &w=workspaces[device*2];
+    // Dedicated workspace slot for non-blocking defect3 stream (isolated from legacy stream-0 walk/discover).
+    auto &w=workspaces[device*3+2];
+    int rc=w.ensureStream();if(rc)return rc;
     size_t forms=size_t(count)*rank*3;
     CHECK(w.input.reserve(forms));
     CHECK(w.scores.reserve(3*count));
+    rc=w.ensureHostScores(size_t(3)*count);if(rc)return rc;
     if(!w.upload)CHECK(cudaEventCreate(&w.upload));
-    CHECK(cudaEventRecord(w.upload));
-    CHECK(cudaMemcpy(w.input.ptr,input,forms*sizeof(Form),cudaMemcpyHostToDevice));
-    int rc=w.start();if(rc)return rc;
+    if(!w.begin)CHECK(cudaEventCreate(&w.begin));
+    if(!w.end)CHECK(cudaEventCreate(&w.end));
+    struct DefectDrain { cudaStream_t s; ~DefectDrain(){ if(s) cudaStreamSynchronize(s); } } drain{w.stream};
+    CHECK(cudaEventRecord(w.upload,w.stream));
+    CHECK(cudaMemcpyAsync(w.input.ptr,input,forms*sizeof(Form),cudaMemcpyHostToDevice,w.stream));
+    CHECK(cudaEventRecord(w.begin,w.stream));
     dim3 grid(count,3);
-    #define DEFECT3(P) case P: launchDefect<P,true>(grid,(const unsigned char*)w.input.ptr,w.scores.ptr,rank);break
+    #define DEFECT3(P) case P: launchDefect<P,true>(grid,(const unsigned char*)w.input.ptr,w.scores.ptr,rank,w.stream);break
     switch(p){DEFECT3(3);DEFECT3(5);DEFECT3(7);DEFECT3(101);}
     #undef DEFECT3
-    rc=w.finish(kernelMs);if(rc)return rc;
+    CHECK(cudaGetLastError());
+    CHECK(cudaEventRecord(w.end,w.stream));
+    CHECK(cudaMemcpyAsync(w.h_scores,w.scores.ptr,size_t(3)*count*sizeof(int),cudaMemcpyDeviceToHost,w.stream));
+    CHECK(cudaStreamSynchronize(w.stream));
+    drain.s=nullptr;
+    CHECK(cudaEventElapsedTime(kernelMs,w.begin,w.end));
     CHECK(cudaEventElapsedTime(uploadMs,w.upload,w.begin));
-    CHECK(cudaMemcpy(scores,w.scores.ptr,3*count*sizeof(int),cudaMemcpyDeviceToHost));
+    std::memcpy(scores,w.h_scores,size_t(3)*count*sizeof(int));
     return 0;
 }
 
@@ -350,7 +401,7 @@ static int runWalk(int p,int rank,int limit,int steps,int paired,int count,int s
        (paired!=0 && (paired!=1 || rank%2))||!input||!out||!stats||!ms)return -1;
     int device;
     CHECK(cudaGetDevice(&device));
-    auto &w=workspaces[device*2+(mode!=Full)];
+    auto &w=workspaces[device*3+(mode!=Full)];
     if(mode>=Continue && (w.count!=count || w.p!=p))return -4;
     size_t forms=size_t(seeds)*rank*3;
     CHECK(w.input.reserve(forms));
@@ -378,9 +429,15 @@ static int runWalk(int p,int rank,int limit,int steps,int paired,int count,int s
     for(int64_t base=0;base<steps;base+=1024)
     for(int offset=0;offset<count;offset+=16384){
         int end=offset+16384<count?offset+16384:count;
-        #define WALK(P) case P: walk<P><<<(end-offset+3)/4,128>>>(w.input.ptr,w.state.ptr,w.stats.ptr,rank,limit,steps,paired,end,seeds,random+unsigned(base),mode,w.known.ptr,rows,sample,offset,int(base));break
-        switch(p){WALK(-1);WALK(0);WALK(2);WALK(3);WALK(5);WALK(7);default:return -2;}
-        #undef WALK
+        if(paired){
+            #define WALKP(P) case P: walk<P,false,false,true><<<(end-offset+3)/4,128>>>(w.input.ptr,w.state.ptr,w.stats.ptr,rank,limit,steps,paired,end,seeds,random+unsigned(base),mode,w.known.ptr,rows,sample,offset,int(base));break
+            switch(p){WALKP(-1);WALKP(0);WALKP(2);WALKP(3);WALKP(5);WALKP(7);default:return -2;}
+            #undef WALKP
+        }else{
+            #define WALK0(P) case P: walk<P,false,false,false><<<(end-offset+3)/4,128>>>(w.input.ptr,w.state.ptr,w.stats.ptr,rank,limit,steps,paired,end,seeds,random+unsigned(base),mode,w.known.ptr,rows,sample,offset,int(base));break
+            switch(p){WALK0(-1);WALK0(0);WALK0(2);WALK0(3);WALK0(5);WALK0(7);default:return -2;}
+            #undef WALK0
+        }
         CHECK(cudaGetLastError());
     }
     if(mode!=Full){
@@ -426,7 +483,7 @@ extern "C" EXPORT int discover(int p,int rank,int limit,int steps,int paired,
     if(count<1||seeds<1||rank<2||limit<rank||limit>64||rank>48||!input||!stats||!ms)return -1;
     int device;
     CHECK(cudaGetDevice(&device));
-    auto &w=workspaces[device*2];
+    auto &w=workspaces[device*3];
     size_t forms=size_t(count)*rank*3;
     CHECK(w.input.reserve(forms));
     CHECK(w.scores.reserve(count));

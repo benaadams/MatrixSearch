@@ -1,134 +1,359 @@
 #include "export.h"
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstring>
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 #define API extern "C" EXPORT
 using Word=unsigned long long;
 struct Triple {Word a,b,c;};
 
-__device__ unsigned nextRandom(unsigned& state){state^=state<<13;state^=state>>17;state^=state<<5;return state;}
-template<bool Packed> __device__ int nonzero(Word value){if constexpr(Packed)return __popc((unsigned)value);else {int count=0;for(int index=0;index<16;index++)count+=((value>>(4*index))&15)!=0;return count;}}
-template<bool Packed> __device__ Word negate(Word value){if constexpr(Packed)return ((value&65535)<<16)|((value>>16)&65535);else{Word result=0;for(int index=0;index<16;index++){int entry=(value>>(4*index))&15;result|=(Word)((-entry)&15)<<(4*index);}return result;}}
-template<bool Packed> __device__ bool negative(Word value){if constexpr(Packed){unsigned mask=(unsigned)((value&65535)|(value>>16));return mask&&(((value>>16)>>( __ffs(mask)-1))&1);}else{for(int index=0;index<16;index++){int entry=(value>>(4*index))&15;if(entry)return entry>=8;}return false;}}
-template<bool Packed> __device__ Word sum(Word left,Word right,int sign,int bound,bool& allowed){
+__device__ __forceinline__ int warpReduceAdd(int v){
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu,v);
+#else
+    #pragma unroll
+    for(int off=16;off;off>>=1)v+=__shfl_xor_sync(0xffffffffu,v,off);
+    return v;
+#endif
+}
+
+__device__ __forceinline__ unsigned nextRandom(unsigned& state){state^=state<<13;state^=state>>17;state^=state<<5;return state;}
+__device__ __forceinline__ Word nibbleNzMask(Word v){
+    return (v|(v>>1)|(v>>2)|(v>>3))&0x1111111111111111ULL;
+}
+template<bool Packed> __device__ __forceinline__ int nonzero(Word value){
+    if constexpr(Packed)return __popc((unsigned)value);
+    else return __popcll(nibbleNzMask(value));
+}
+template<bool Packed> __device__ __forceinline__ Word negate(Word value){
+    if constexpr(Packed)return ((value&65535ULL)<<16)|((value>>16)&65535ULL);
+    else{
+        Word nz=nibbleNzMask(value);
+        return ((~value)&(nz*15ULL))+nz;
+    }
+}
+template<bool Packed> __device__ __forceinline__ bool negative(Word value){
+    if constexpr(Packed){
+        unsigned mask=(unsigned)((value&65535ULL)|(value>>16));
+        return mask&&(((value>>16)>>(__ffs(mask)-1))&1);
+    }else{
+        if(!value)return false;
+        int nib=(__ffsll(value)-1)&~3;
+        return ((value>>(nib+3))&1ULL)!=0;
+    }
+}
+template<bool Packed> __device__ __forceinline__ Word sum(Word left,Word right,int sign,int bound,bool& allowed){
     if(sign<0)right=negate<Packed>(right);
-    if constexpr(Packed){unsigned positiveLeft=left&65535,negativeLeft=(left>>16)&65535,positiveRight=right&65535,negativeRight=(right>>16)&65535;
+    if constexpr(Packed){
+        unsigned positiveLeft=left&65535u,negativeLeft=(left>>16)&65535u,positiveRight=right&65535u,negativeRight=(right>>16)&65535u;
         allowed=((positiveLeft&positiveRight)|(negativeLeft&negativeRight))==0;
         return ((positiveLeft&~negativeRight)|(positiveRight&~negativeLeft))|((Word)((negativeLeft&~positiveRight)|(negativeRight&~positiveLeft))<<16);
-    }else{Word result=0;allowed=true;for(int index=0;index<16;index++){int first=(left>>(4*index))&15,second=(right>>(4*index))&15;if(first>=8)first-=16;if(second>=8)second-=16;int value=first+second;if(value>bound||value< -bound)allowed=false;result|=(Word)(value&15)<<(4*index);}return result;}
+    }else{
+        // O(1) 16-nibble SWAR signed 4-bit addition with exact overflow and [-bound, +bound] check.
+        constexpr Word loMask=0x7777777777777777ULL,hiMask=0x8888888888888888ULL,ones=0x1111111111111111ULL;
+        Word res=((left&loMask)+(right&loMask))^((left^right)&hiMask);
+        Word ovf=(~(left^right)&(left^res))&hiMask;
+        Word biased=res^hiMask;
+        Word loBad=~(biased|((biased&loMask)+Word(bound)*ones))&hiMask;
+        Word hiBad=0;
+        if(bound<7){
+            Word invB=~biased;
+            hiBad=~(invB|((invB&loMask)+Word(bound+1)*ones))&hiMask;
+        }
+        allowed=(ovf|loBad|hiBad)==0ULL;
+        return res;
+    }
 }
-template<bool Packed> __device__ Word component(Word value,unsigned random){
-    int population=nonzero<Packed>(value);if(population==0)return 0;int chosen=random%population;
-    for(int index=0;index<16;index++){
-        Word part;if constexpr(Packed)part=value&((1ULL<<index)|(1ULL<<(16+index)));else part=value&(15ULL<<(4*index));
-        if(part&&chosen--==0)return part;
-    }return 0;
+template<bool Packed> __device__ __forceinline__ Word component(Word value,unsigned random){
+    if constexpr(Packed){
+        unsigned m=(unsigned)(value&65535ULL)|(unsigned)(value>>16);
+        int pop=__popc(m);
+        if(!pop)return 0;
+        int chosen=int(random%unsigned(pop));
+        while(chosen--)m&=m-1;
+        int idx=__ffs(m)-1;
+        return value&((1ULL<<idx)|(1ULL<<(16+idx)));
+    }else{
+        Word nz=nibbleNzMask(value);
+        int pop=__popcll(nz);
+        if(!pop)return 0;
+        int chosen=int(random%unsigned(pop));
+        while(chosen--)nz&=nz-1;
+        int bit=__ffsll(nz)-1;
+        return value&(15ULL<<bit);
+    }
 }
-__device__ Triple rotate(Triple value,int pivot){return pivot==0?value:(pivot==1?Triple{value.b,value.c,value.a}:Triple{value.c,value.a,value.b});}
-__device__ Triple unrotate(Triple value,int pivot){return pivot==0?value:(pivot==1?Triple{value.c,value.a,value.b}:Triple{value.b,value.c,value.a});}
+__device__ __forceinline__ Triple rotate(Triple value,int pivot){return pivot==0?value:(pivot==1?Triple{value.b,value.c,value.a}:Triple{value.c,value.a,value.b});}
+__device__ __forceinline__ Triple unrotate(Triple value,int pivot){return pivot==0?value:(pivot==1?Triple{value.c,value.a,value.b}:Triple{value.b,value.c,value.a});}
 
-template<bool Packed> __global__ void walks(const Triple* initial,Triple* winners,unsigned long long* statistics,int rank,int dimension,int steps,unsigned seed,int bound,bool plus){
-    unsigned lane=threadIdx.x&31,walk=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+template<bool Packed> __global__ void __launch_bounds__(128) walks(const Triple* __restrict__ initial,Triple* __restrict__ winners,unsigned long long* __restrict__ statistics,int rank,int dimension,int steps,unsigned seed,int bound,bool plus){
+    unsigned lane=threadIdx.x&31,walk=(blockIdx.x*blockDim.x+threadIdx.x)>>5;
     unsigned state=seed^((walk+1)*747796405U)^((lane+1)*2891336453U);if(!state)state=1;
+    if constexpr(Packed){
+        struct T32 { unsigned a, b, c; };
+        auto neg32 = [](unsigned v) -> unsigned { return __funnelshift_l(v, v, 16); };
+        auto isNeg32 = [](unsigned v) -> bool {
+            unsigned mask = (v & 65535u) | (v >> 16);
+            return mask && (((v >> 16) >> (__ffs(mask) - 1)) & 1u);
+        };
+        auto sum32 = [&](unsigned l, unsigned r, int sign, bool& allowed) -> unsigned {
+            if (sign < 0) r = neg32(r);
+            unsigned pl = l & 65535u, nl = l >> 16, pr = r & 65535u, nr = r >> 16;
+            allowed = ((pl & pr) | (nl & nr)) == 0u;
+            return ((pl & ~nr) | (pr & ~nl)) | (((nl & ~pr) | (nr & ~pl)) << 16);
+        };
+        auto rot32 = [](T32 v, int p) -> T32 { return p == 0 ? v : (p == 1 ? T32{v.b, v.c, v.a} : T32{v.c, v.a, v.b}); };
+        auto unrot32 = [](T32 v, int p) -> T32 { return p == 0 ? v : (p == 1 ? T32{v.c, v.a, v.b} : T32{v.b, v.c, v.a}); };
+        Triple i0 = initial[lane], i1 = initial[lane + 32];
+        T32 first = {(unsigned)i0.a, (unsigned)i0.b, (unsigned)i0.c};
+        T32 second = {(unsigned)i1.a, (unsigned)i1.b, (unsigned)i1.c};
+        int rankF = (first.a && first.b && first.c);
+        int addF = __popc(first.a) + __popc(first.b) + __popc(first.c);
+        int rankS = (second.a && second.b && second.c);
+        int addS = __popc(second.a) + __popc(second.b) + __popc(second.c);
+        int bestScore = 100000000, accepted = 0;
+        for (int step = 0; step <= steps; step++) {
+            int totalRank = warpReduceAdd(rankF + rankS);
+            int totalAdd = warpReduceAdd(addF + addS);
+            int score = totalRank * 100000 + totalAdd;
+            if (score < bestScore) {
+                bestScore = score;
+                winners[walk * 64 + lane] = {first.a, first.b, first.c};
+                winners[walk * 64 + lane + 32] = {second.a, second.b, second.c};
+            }
+            if (step == steps) break;
+            unsigned random = nextRandom(state), shared = __shfl_sync(0xffffffffu, random, 0);
+            if (plus && ((step & 127) == 127) && totalRank < rank + 2) {
+                unsigned emptyFirst = __ballot_sync(0xffffffffu, !rankF), emptySecond = __ballot_sync(0xffffffffu, !rankS);
+                bool sourceSecond = (shared & 1) != 0;
+                T32 sourceValue = sourceSecond ? second : first;
+                unsigned active = __ballot_sync(0xffffffffu, sourceSecond ? rankS : rankF);
+                unsigned sh32 = shared & 31u;
+                unsigned rotated = sh32 ? ((active >> sh32) | (active << (32u - sh32))) : active;
+                int source = (__ffs(rotated) - 1 + int(sh32)) & 31;
+                int destination = emptyFirst ? __ffs(emptyFirst) - 1 : __ffs(emptySecond) - 1;
+                bool destinationSecond = !emptyFirst;
+                T32 donor = {__shfl_sync(0xffffffffu, sourceValue.a, source), __shfl_sync(0xffffffffu, sourceValue.b, source), __shfl_sync(0xffffffffu, sourceValue.c, source)};
+                if (active && (emptyFirst || emptySecond)) {
+                    unsigned part = (unsigned)component<true>(donor.a, shared >> 5);
+                    bool allowed;
+                    unsigned rest = sum32(donor.a, part, -1, allowed);
+                    if (rest && part) {
+                        if ((int)lane == source) {
+                            if (sourceSecond) { second.a = rest; rankS = (second.a && second.b && second.c); addS = __popc(second.a) + __popc(second.b) + __popc(second.c); }
+                            else { first.a = rest; rankF = (first.a && first.b && first.c); addF = __popc(first.a) + __popc(first.b) + __popc(first.c); }
+                        }
+                        if ((int)lane == destination) {
+                            T32 created = {part, donor.b, donor.c};
+                            int rC = (created.a && created.b && created.c);
+                            int aC = __popc(created.a) + __popc(created.b) + __popc(created.c);
+                            if (destinationSecond) { second = created; rankS = rC; addS = aC; }
+                            else { first = created; rankF = rC; addF = aC; }
+                        }
+                    }
+                }
+            }
+            bool selectedSecond = (random & 1) != 0;
+            int pivot = int((shared >> 1) % 3u);
+            T32 value = rot32(selectedSecond ? second : first, pivot);
+            if (isNeg32(value.a)) { value.a = neg32(value.a); value.b = neg32(value.b); }
+            bool active = value.a && value.b && value.c;
+            unsigned mask = __ballot_sync(0xffffffffu, active), matches = 0;
+            if (active) matches = __match_any_sync(mask, value.a);
+            int leader = __ffs(matches) - 1, partner = leader >= 0 ? __ffs(matches & ~(1U << leader)) - 1 : -1;
+            bool modified = false;
+            if (__any_sync(0xffffffffu, partner >= 0)) {
+                int safeLeader = leader < 0 ? 0 : leader, safePartner = partner < 0 ? 0 : partner;
+                unsigned leaderB = __shfl_sync(0xffffffffu, value.b, safeLeader), leaderC = __shfl_sync(0xffffffffu, value.c, safeLeader);
+                unsigned partnerB = __shfl_sync(0xffffffffu, value.b, safePartner), partnerC = __shfl_sync(0xffffffffu, value.c, safePartner);
+                bool validB, validC; int sign = (shared & 16) ? 1 : -1;
+                unsigned changedB = sum32(leaderB, partnerB, sign, validB), changedC = sum32(partnerC, leaderC, -sign, validC);
+                if (partner >= 0 && validB && validC) {
+                    if ((int)lane == leader) { value.b = changedB; accepted++; modified = true; }
+                    if ((int)lane == partner) { value.c = changedC; modified = true; }
+                }
+            }
+            bool newActive = value.a && value.b && value.c;
+            if (!newActive) {
+                if (value.a | value.b | value.c) modified = true;
+                value = {0u, 0u, 0u};
+            }
+            value = unrot32(value, pivot);
+            if (selectedSecond) {
+                second = value;
+                if (modified) { rankS = newActive; addS = newActive ? (__popc(value.a) + __popc(value.b) + __popc(value.c)) : 0; }
+            } else {
+                first = value;
+                if (modified) { rankF = newActive; addF = newActive ? (__popc(value.a) + __popc(value.b) + __popc(value.c)) : 0; }
+            }
+        }
+        accepted = warpReduceAdd(accepted);
+        if (lane == 0) { statistics[walk * 2] = accepted; statistics[walk * 2 + 1] = bestScore; }
+        return;
+    }
     Triple first=initial[lane],second=initial[lane+32];
+    int rankF=(first.a&&first.b&&first.c);
+    int addF=nonzero<false>(first.a)+nonzero<false>(first.b)+nonzero<false>(first.c);
+    int rankS=(second.a&&second.b&&second.c);
+    int addS=nonzero<false>(second.a)+nonzero<false>(second.b)+nonzero<false>(second.c);
     int bestScore=100000000,accepted=0;
     for(int step=0;step<=steps;step++){
-        int localRank=(first.a&&first.b&&first.c)+(second.a&&second.b&&second.c);
-        int localAdd=nonzero<Packed>(first.a)+nonzero<Packed>(first.b)+nonzero<Packed>(first.c)+nonzero<Packed>(second.a)+nonzero<Packed>(second.b)+nonzero<Packed>(second.c);
-        for(int offset=16;offset;offset/=2){localRank+=__shfl_down_sync(0xffffffff,localRank,offset);localAdd+=__shfl_down_sync(0xffffffff,localAdd,offset);}
-        int totalRank=__shfl_sync(0xffffffff,localRank,0),totalAdd=__shfl_sync(0xffffffff,localAdd,0);
+        int totalRank=warpReduceAdd(rankF+rankS);
+        int totalAdd=warpReduceAdd(addF+addS);
         int score=totalRank*100000+totalAdd;
         if(score<bestScore){bestScore=score;winners[walk*64+lane]=first;winners[walk*64+lane+32]=second;}
         if(step==steps)break;
-        unsigned random=nextRandom(state),shared=__shfl_sync(0xffffffff,random,0);
-        if(plus&&(step%128==127)&&totalRank<rank+2){
-            unsigned emptyFirst=__ballot_sync(0xffffffff,!(first.a&&first.b&&first.c)),emptySecond=__ballot_sync(0xffffffff,!(second.a&&second.b&&second.c));
+        unsigned random=nextRandom(state),shared=__shfl_sync(0xffffffffu,random,0);
+        if(plus&&((step&127)==127)&&totalRank<rank+2){
+            unsigned emptyFirst=__ballot_sync(0xffffffffu,!rankF),emptySecond=__ballot_sync(0xffffffffu,!rankS);
             bool sourceSecond=(shared&1)!=0;
             Triple sourceValue=sourceSecond?second:first;
-            unsigned active=__ballot_sync(0xffffffff,sourceValue.a&&sourceValue.b&&sourceValue.c);
-            unsigned rotated=(active>>(shared%32))|(active<<((32-shared%32)%32));
-            int source=(__ffs(rotated)-1+shared%32)%32;
+            unsigned active=__ballot_sync(0xffffffffu,sourceSecond?rankS:rankF);
+            unsigned sh32=shared&31u;
+            unsigned rotated=sh32?((active>>sh32)|(active<<(32u-sh32))):active;
+            int source=(__ffs(rotated)-1+int(sh32))&31;
             int destination=emptyFirst?__ffs(emptyFirst)-1:__ffs(emptySecond)-1;
             bool destinationSecond=!emptyFirst;
-            Triple donor={__shfl_sync(0xffffffff,sourceValue.a,source),__shfl_sync(0xffffffff,sourceValue.b,source),__shfl_sync(0xffffffff,sourceValue.c,source)};
+            Triple donor={__shfl_sync(0xffffffffu,sourceValue.a,source),__shfl_sync(0xffffffffu,sourceValue.b,source),__shfl_sync(0xffffffffu,sourceValue.c,source)};
             if(active&&(emptyFirst||emptySecond)){
-                Word part=component<Packed>(donor.a,shared>>5);bool allowed;Word rest=sum<Packed>(donor.a,part,-1,bound,allowed);
+                Word part=component<false>(donor.a,shared>>5);bool allowed;Word rest=sum<false>(donor.a,part,-1,bound,allowed);
                 if(rest&&part){
-                    if((int)lane==source){if(sourceSecond)second.a=rest;else first.a=rest;}
-                    if((int)lane==destination){Triple created={part,donor.b,donor.c};if(destinationSecond)second=created;else first=created;}
+                    if((int)lane==source){
+                        if(sourceSecond){second.a=rest;rankS=(second.a&&second.b&&second.c);addS=nonzero<false>(second.a)+nonzero<false>(second.b)+nonzero<false>(second.c);}
+                        else{first.a=rest;rankF=(first.a&&first.b&&first.c);addF=nonzero<false>(first.a)+nonzero<false>(first.b)+nonzero<false>(first.c);}
+                    }
+                    if((int)lane==destination){
+                        Triple created={part,donor.b,donor.c};
+                        int rC=(created.a&&created.b&&created.c);
+                        int aC=nonzero<false>(created.a)+nonzero<false>(created.b)+nonzero<false>(created.c);
+                        if(destinationSecond){second=created;rankS=rC;addS=aC;}
+                        else{first=created;rankF=rC;addF=aC;}
+                    }
                 }
             }
         }
         bool selectedSecond=(random&1)!=0;
-        Triple value=rotate(selectedSecond?second:first,(shared>>1)%3);
-        if(negative<Packed>(value.a)){value.a=negate<Packed>(value.a);value.b=negate<Packed>(value.b);}
+        int pivot=int((shared>>1)%3u);
+        Triple value=rotate(selectedSecond?second:first,pivot);
+        if(negative<false>(value.a)){value.a=negate<false>(value.a);value.b=negate<false>(value.b);}
         bool active=value.a&&value.b&&value.c;
-        unsigned mask=__ballot_sync(0xffffffff,active),matches=0;
-        if(active){if constexpr(Packed)matches=__match_any_sync(mask,(unsigned)value.a);else matches=__match_any_sync(mask,value.a);}
+        unsigned mask=__ballot_sync(0xffffffffu,active),matches=0;
+        if(active)matches=__match_any_sync(mask,value.a);
         int leader=__ffs(matches)-1,partner=leader>=0?__ffs(matches&~(1U<<leader))-1:-1;
-        int safeLeader=leader<0?0:leader,safePartner=partner<0?0:partner;
-        Word leaderB=__shfl_sync(0xffffffff,value.b,safeLeader),leaderC=__shfl_sync(0xffffffff,value.c,safeLeader),partnerB=__shfl_sync(0xffffffff,value.b,safePartner),partnerC=__shfl_sync(0xffffffff,value.c,safePartner);
-        bool validB,validC;int sign=(shared&16)?1:-1;
-        Word changedB=sum<Packed>(leaderB,partnerB,sign,bound,validB),changedC=sum<Packed>(partnerC,leaderC,-sign,bound,validC);
-        if(partner>=0&&validB&&validC){if((int)lane==leader){value.b=changedB;accepted++;}if((int)lane==partner)value.c=changedC;}
-        if(!(value.a&&value.b&&value.c))value={0,0,0};
-        value=unrotate(value,(shared>>1)%3);
-        if(selectedSecond)second=value;else first=value;
+        bool modified=false;
+        if(__any_sync(0xffffffffu,partner>=0)){
+            int safeLeader=leader<0?0:leader,safePartner=partner<0?0:partner;
+            Word leaderB=__shfl_sync(0xffffffffu,value.b,safeLeader),leaderC=__shfl_sync(0xffffffffu,value.c,safeLeader),partnerB=__shfl_sync(0xffffffffu,value.b,safePartner),partnerC=__shfl_sync(0xffffffffu,value.c,safePartner);
+            bool validB,validC;int sign=(shared&16)?1:-1;
+            Word changedB=sum<false>(leaderB,partnerB,sign,bound,validB),changedC=sum<false>(partnerC,leaderC,-sign,bound,validC);
+            if(partner>=0&&validB&&validC){
+                if((int)lane==leader){value.b=changedB;accepted++;modified=true;}
+                if((int)lane==partner){value.c=changedC;modified=true;}
+            }
+        }
+        bool newActive=value.a&&value.b&&value.c;
+        if(!newActive){
+            if(value.a|value.b|value.c)modified=true;
+            value={0,0,0};
+        }
+        value=unrotate(value,pivot);
+        if(selectedSecond){
+            second=value;
+            if(modified){rankS=newActive;addS=newActive?(nonzero<false>(value.a)+nonzero<false>(value.b)+nonzero<false>(value.c)):0;}
+        }else{
+            first=value;
+            if(modified){rankF=newActive;addF=newActive?(nonzero<false>(value.a)+nonzero<false>(value.b)+nonzero<false>(value.c)):0;}
+        }
     }
-    for(int offset=16;offset;offset/=2)accepted+=__shfl_down_sync(0xffffffff,accepted,offset);
+    accepted=warpReduceAdd(accepted);
     if(lane==0){statistics[walk*2]=accepted;statistics[walk*2+1]=bestScore;}
 }
 
+struct FlipWorkspace {
+    Triple *deviceInitial=nullptr,*deviceWinners=nullptr,*deviceSelected=nullptr,*hostSelected=nullptr;
+    unsigned long long *deviceStatistics=nullptr,*deviceSummary=nullptr,*hostSummary=nullptr;
+    int *deviceIndices=nullptr,*hostIndices=nullptr;
+    int capacity=0;
+    cudaStream_t stream=nullptr;
+    cudaEvent_t start=nullptr,stop=nullptr;
+};
+struct FlipDrain { cudaStream_t s; ~FlipDrain(){ if(s) cudaStreamSynchronize(s); } };
+static std::mutex flipGate;
+static std::map<int,FlipWorkspace> flipWorkspaces;
+
 API int flip_batch(const Triple* initial,Triple* winners,unsigned long long* statistics,int rank,int dimension,int steps,int count,unsigned seed,int bound,int packed,int plus,float* milliseconds){
-    if(count<4||count%4||count>65536||steps<1||steps>8192||rank>62||dimension>16)return -1;
-    static Triple* deviceInitial=nullptr;static Triple* deviceWinners=nullptr;static unsigned long long* deviceStatistics=nullptr;
-    static int capacity=0;static cudaEvent_t start=nullptr,stop=nullptr;
-    cudaError_t status=cudaSuccess;
-    if(!deviceInitial){status=cudaMalloc(&deviceInitial,64*sizeof(Triple));if(status)return status;cudaEventCreate(&start);cudaEventCreate(&stop);}
-    if(capacity<count){
-        cudaFree(deviceWinners);cudaFree(deviceStatistics);deviceWinners=nullptr;deviceStatistics=nullptr;capacity=0;
-        status=cudaMalloc(&deviceWinners,count*64*sizeof(Triple));if(status)return status;
-        status=cudaMalloc(&deviceStatistics,count*2*sizeof(unsigned long long));if(status)return status;
-        capacity=count;
+    if(!initial||!winners||!statistics||!milliseconds||count<4||count%4||count>65536||steps<1||steps>8192||rank>62||dimension>16||bound<0||bound>7)return -1;
+    std::lock_guard<std::mutex> lock(flipGate);
+    #define FLIP_CHECK(call) do{cudaError_t error=(call);if(error!=cudaSuccess)return (int)error;}while(0)
+    int device;
+    FLIP_CHECK(cudaGetDevice(&device));
+    FlipWorkspace& ws=flipWorkspaces[device];
+    if(!ws.stream)FLIP_CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.deviceInitial)FLIP_CHECK(cudaMalloc(&ws.deviceInitial,64*sizeof(Triple)));
+    if(!ws.start)FLIP_CHECK(cudaEventCreate(&ws.start));
+    if(!ws.stop)FLIP_CHECK(cudaEventCreate(&ws.stop));
+    if(ws.capacity<count){
+        if(ws.deviceWinners){cudaFree(ws.deviceWinners);ws.deviceWinners=nullptr;}
+        if(ws.deviceStatistics){cudaFree(ws.deviceStatistics);ws.deviceStatistics=nullptr;}
+        ws.capacity=0;
+        FLIP_CHECK(cudaMalloc(&ws.deviceWinners,size_t(count)*64*sizeof(Triple)));
+        FLIP_CHECK(cudaMalloc(&ws.deviceStatistics,size_t(count)*2*sizeof(unsigned long long)));
+        ws.capacity=count;
     }
-    status=cudaMemcpy(deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice);
-    cudaEventRecord(start);
-    if(status==cudaSuccess){if(packed)walks<true><<<count/4,128>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);else walks<false><<<count/4,128>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);}
-    cudaEventRecord(stop);status=cudaEventSynchronize(stop);cudaEventElapsedTime(milliseconds,start,stop);
-    if(status==cudaSuccess)status=cudaMemcpy(winners,deviceWinners,count*64*sizeof(Triple),cudaMemcpyDeviceToHost);
-    if(status==cudaSuccess)status=cudaMemcpy(statistics,deviceStatistics,count*2*sizeof(unsigned long long),cudaMemcpyDeviceToHost);
-    return status;
+    FlipDrain drain{ws.stream};
+    FLIP_CHECK(cudaMemcpyAsync(ws.deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice,ws.stream));
+    FLIP_CHECK(cudaEventRecord(ws.start,ws.stream));
+    if(packed)walks<true><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    else walks<false><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    FLIP_CHECK(cudaGetLastError());
+    FLIP_CHECK(cudaEventRecord(ws.stop,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(winners,ws.deviceWinners,size_t(count)*64*sizeof(Triple),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(statistics,ws.deviceStatistics,size_t(count)*2*sizeof(unsigned long long),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    FLIP_CHECK(cudaEventElapsedTime(milliseconds,ws.start,ws.stop));
+    #undef FLIP_CHECK
+    return 0;
 }
 
-__global__ void selectWinners(const Triple* winners,const unsigned long long* statistics,Triple* selected,int* indices,unsigned long long* summary,int count,unsigned sample){
-    __shared__ unsigned long long scores[1024],moves[256];
+__global__ void selectWinners(const Triple* __restrict__ winners,const unsigned long long* __restrict__ statistics,Triple* __restrict__ selected,int* __restrict__ indices,unsigned long long* __restrict__ summary,int count,unsigned sample){
+    __shared__ unsigned long long scores[1024],warpMoves[8];
     __shared__ int candidates[1024],chosen[5];
     unsigned long long bestScores[4]={~0ULL,~0ULL,~0ULL,~0ULL},accepted=0;
     int bestIndices[4]={count,count,count,count};
     for(int index=threadIdx.x;index<count;index+=blockDim.x){
         accepted+=statistics[index*2];
         unsigned long long score=statistics[index*2+1];int candidate=index;
+        #pragma unroll
         for(int slot=0;slot<4;slot++)if(score<bestScores[slot]||(score==bestScores[slot]&&candidate<bestIndices[slot])){
             unsigned long long previousScore=bestScores[slot];int previousIndex=bestIndices[slot];
             bestScores[slot]=score;bestIndices[slot]=candidate;score=previousScore;candidate=previousIndex;
         }
     }
+    #pragma unroll
     for(int slot=0;slot<4;slot++){scores[threadIdx.x*4+slot]=bestScores[slot];candidates[threadIdx.x*4+slot]=bestIndices[slot];}
-    moves[threadIdx.x]=accepted;
+    #pragma unroll
+    for(int offset=16;offset;offset>>=1)accepted+=__shfl_xor_sync(0xffffffffu,accepted,offset);
+    if(!(threadIdx.x&31))warpMoves[threadIdx.x>>5]=accepted;
     __syncthreads();
-    for(int offset=128;offset;offset/=2){if(threadIdx.x<offset)moves[threadIdx.x]+=moves[threadIdx.x+offset];__syncthreads();}
     if(threadIdx.x==0){
+        unsigned long long totalMoves=0;
+        #pragma unroll
+        for(int w=0;w<8;w++)totalMoves+=warpMoves[w];
         unsigned long long finalScores[4]={~0ULL,~0ULL,~0ULL,~0ULL};int finalIndices[4]={count,count,count,count};
         for(int index=0;index<1024;index++){
             unsigned long long score=scores[index];int candidate=candidates[index];
+            #pragma unroll
             for(int slot=0;slot<4;slot++)if(score<finalScores[slot]||(score==finalScores[slot]&&candidate<finalIndices[slot])){
                 unsigned long long previousScore=finalScores[slot];int previousIndex=finalIndices[slot];
                 finalScores[slot]=score;finalIndices[slot]=candidate;score=previousScore;candidate=previousIndex;
             }
         }
         for(int slot=0;slot<4;slot++)chosen[slot]=indices[slot]=finalIndices[slot];
-        chosen[4]=indices[4]=sample%count;summary[0]=moves[0];
+        chosen[4]=indices[4]=sample%count;summary[0]=totalMoves;
     }
     __syncthreads();
     for(int index=threadIdx.x;index<320;index+=blockDim.x)selected[index]=winners[chosen[index/64]*64+index%64];
@@ -141,29 +366,46 @@ API int flip_device_info(int* multiprocessors,int* maximumThreads){
 }
 
 API int flip_batch_selected(const Triple* initial,Triple* winners,int* indices,unsigned long long* summary,int rank,int dimension,int steps,int count,unsigned seed,int bound,int packed,int plus,float* milliseconds){
-    if(count<4||count%4||count>65536||steps<1||steps>8192||rank<1||rank>62||dimension<1||dimension>16||bound<1||bound>3)return -1;
-    static Triple* deviceInitial=nullptr;static Triple* deviceWinners=nullptr;static Triple* deviceSelected=nullptr;
-    static unsigned long long* deviceStatistics=nullptr;static unsigned long long* deviceSummary=nullptr;static int* deviceIndices=nullptr;
-    static int capacity=0;static cudaEvent_t start=nullptr,stop=nullptr;
+    if(!initial||!winners||!indices||!summary||!milliseconds||count<4||count%4||count>65536||steps<1||steps>8192||rank<1||rank>62||dimension<1||dimension>16||bound<1||bound>3)return -1;
+    std::lock_guard<std::mutex> lock(flipGate);
     #define FLIP_CHECK(call) do{cudaError_t error=(call);if(error!=cudaSuccess)return (int)error;}while(0)
-    if(!deviceInitial){
-        FLIP_CHECK(cudaMalloc(&deviceInitial,64*sizeof(Triple)));FLIP_CHECK(cudaMalloc(&deviceSelected,320*sizeof(Triple)));
-        FLIP_CHECK(cudaMalloc(&deviceSummary,sizeof(unsigned long long)));FLIP_CHECK(cudaMalloc(&deviceIndices,5*sizeof(int)));
-        FLIP_CHECK(cudaEventCreate(&start));FLIP_CHECK(cudaEventCreate(&stop));
+    int device;
+    FLIP_CHECK(cudaGetDevice(&device));
+    FlipWorkspace& ws=flipWorkspaces[device];
+    if(!ws.stream)FLIP_CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.deviceInitial)FLIP_CHECK(cudaMalloc(&ws.deviceInitial,64*sizeof(Triple)));
+    if(!ws.deviceSelected)FLIP_CHECK(cudaMalloc(&ws.deviceSelected,320*sizeof(Triple)));
+    if(!ws.deviceSummary)FLIP_CHECK(cudaMalloc(&ws.deviceSummary,sizeof(unsigned long long)));
+    if(!ws.deviceIndices)FLIP_CHECK(cudaMalloc(&ws.deviceIndices,5*sizeof(int)));
+    if(!ws.hostSelected)FLIP_CHECK(cudaMallocHost(&ws.hostSelected,320*sizeof(Triple)));
+    if(!ws.hostIndices)FLIP_CHECK(cudaMallocHost(&ws.hostIndices,5*sizeof(int)));
+    if(!ws.hostSummary)FLIP_CHECK(cudaMallocHost(&ws.hostSummary,sizeof(unsigned long long)));
+    if(!ws.start)FLIP_CHECK(cudaEventCreate(&ws.start));
+    if(!ws.stop)FLIP_CHECK(cudaEventCreate(&ws.stop));
+    if(ws.capacity<count){
+        if(ws.deviceWinners){cudaFree(ws.deviceWinners);ws.deviceWinners=nullptr;}
+        if(ws.deviceStatistics){cudaFree(ws.deviceStatistics);ws.deviceStatistics=nullptr;}
+        ws.capacity=0;
+        FLIP_CHECK(cudaMalloc(&ws.deviceWinners,size_t(count)*64*sizeof(Triple)));
+        FLIP_CHECK(cudaMalloc(&ws.deviceStatistics,size_t(count)*2*sizeof(unsigned long long)));
+        ws.capacity=count;
     }
-    if(capacity<count){
-        FLIP_CHECK(cudaFree(deviceWinners));FLIP_CHECK(cudaFree(deviceStatistics));deviceWinners=nullptr;deviceStatistics=nullptr;capacity=0;
-        FLIP_CHECK(cudaMalloc(&deviceWinners,count*64*sizeof(Triple)));FLIP_CHECK(cudaMalloc(&deviceStatistics,count*2*sizeof(unsigned long long)));capacity=count;
-    }
-    FLIP_CHECK(cudaMemcpy(deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice));FLIP_CHECK(cudaEventRecord(start));
-    if(packed)walks<true><<<count/4,128>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
-    else walks<false><<<count/4,128>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    FlipDrain drain{ws.stream};
+    FLIP_CHECK(cudaMemcpyAsync(ws.deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice,ws.stream));FLIP_CHECK(cudaEventRecord(ws.start,ws.stream));
+    if(packed)walks<true><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    else walks<false><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
     FLIP_CHECK(cudaGetLastError());
-    selectWinners<<<1,256>>>(deviceWinners,deviceStatistics,deviceSelected,deviceIndices,deviceSummary,count,seed);
-    FLIP_CHECK(cudaGetLastError());FLIP_CHECK(cudaEventRecord(stop));FLIP_CHECK(cudaEventSynchronize(stop));FLIP_CHECK(cudaEventElapsedTime(milliseconds,start,stop));
-    FLIP_CHECK(cudaMemcpy(winners,deviceSelected,320*sizeof(Triple),cudaMemcpyDeviceToHost));
-    FLIP_CHECK(cudaMemcpy(indices,deviceIndices,5*sizeof(int),cudaMemcpyDeviceToHost));
-    FLIP_CHECK(cudaMemcpy(summary,deviceSummary,sizeof(unsigned long long),cudaMemcpyDeviceToHost));
+    selectWinners<<<1,256,0,ws.stream>>>(ws.deviceWinners,ws.deviceStatistics,ws.deviceSelected,ws.deviceIndices,ws.deviceSummary,count,seed);
+    FLIP_CHECK(cudaGetLastError());FLIP_CHECK(cudaEventRecord(ws.stop,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(ws.hostSelected,ws.deviceSelected,320*sizeof(Triple),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(ws.hostIndices,ws.deviceIndices,5*sizeof(int),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(ws.hostSummary,ws.deviceSummary,sizeof(unsigned long long),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    FLIP_CHECK(cudaEventElapsedTime(milliseconds,ws.start,ws.stop));
+    std::memcpy(winners,ws.hostSelected,320*sizeof(Triple));
+    std::memcpy(indices,ws.hostIndices,5*sizeof(int));
+    *summary=*ws.hostSummary;
     #undef FLIP_CHECK
     return 0;
 }

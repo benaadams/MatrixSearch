@@ -9,11 +9,13 @@ struct PlannedWalk {
     int count=0,prime=0,nextOffset=0,ceiling=0;
     bool extended=false;
     int flags=0;
+    cudaStream_t stream=nullptr;
     cudaEvent_t begin=nullptr,end=nullptr;
     ~PlannedWalk(){
         if(data)cudaFree(data);
         if(begin)cudaEventDestroy(begin);
         if(end)cudaEventDestroy(end);
+        if(stream)cudaStreamDestroy(stream);
     }
 };
 static thread_local std::map<int,PlannedWalk> plannedWalks,replayWalks;
@@ -29,6 +31,7 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
        seeds<1 || seeds>64 || mode<Start || mode>Reinforce || (logical<0 && (offset==0)!=(mode==Start)) ||
        offset<0 || offset>65536 || descent<1 || descent>65536 || !input || !out || !stats || !ms || !index ||
        (p==2?(!known || rows<48 || rows>INT_MAX/48):rows!=0))return -1;
+    if(!(flags&3) && p!=0 && p!=2 && p!=3 && p!=5 && p!=7 && p!=11 && p!=13)return -2;
     int device;
     PLAN_CHECK(cudaGetDevice(&device));
     auto &w=(logical<0?plannedWalks:replayWalks)[device];
@@ -49,8 +52,8 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
     int chunk=metrics && p>=3?4096:16384;
     size_t slots=metrics && p>=3 ? std::min(chunk,count) : 0;
     constexpr int shifts[]={12,7,6,8}; // legacy, 128, 64, 256
-    size_t wideOffset=bytes;
-    bytes+=slots*wideBytes;
+    size_t wideOffset=(bytes+15)&~size_t(15);
+    bytes=wideOffset+slots*wideBytes;
     if(bytes>w.capacity){
         Form *next=nullptr;
         size_t capacity=bytes+(1<<20);
@@ -72,10 +75,15 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
     Form *snapshots=src+inForms;
     auto table=reinterpret_cast<uint64_t*>(snapshots+capture);
     auto ids=reinterpret_cast<int*>(table+size_t(rows)*48);
-    PLAN_CHECK(cudaMemcpy(src,input,inForms*sizeof(Form),cudaMemcpyHostToDevice));
-    if(rows)PLAN_CHECK(cudaMemcpy(table,known,size_t(rows)*48*sizeof(uint64_t),cudaMemcpyHostToDevice));
+    if(!w.stream)PLAN_CHECK(cudaStreamCreateWithFlags(&w.stream,cudaStreamNonBlocking));
+    if(!w.begin)PLAN_CHECK(cudaEventCreate(&w.begin));
+    if(!w.end)PLAN_CHECK(cudaEventCreate(&w.end));
+    cudaStream_t stream=w.stream;
+    struct PlanDrain { cudaStream_t s; ~PlanDrain(){ if(s) cudaStreamSynchronize(s); } } drain{stream};
+    PLAN_CHECK(cudaMemcpyAsync(src,input,inForms*sizeof(Form),cudaMemcpyHostToDevice,stream));
+    if(rows)PLAN_CHECK(cudaMemcpyAsync(table,known,size_t(rows)*48*sizeof(uint64_t),cudaMemcpyHostToDevice,stream));
     auto detail=ids+indices+6;
-    PLAN_CHECK(cudaMemset(ids,0,(indices+6+eventWords+traceWords)*sizeof(int)));
+    PLAN_CHECK(cudaMemsetAsync(ids,0,(indices+6+eventWords+traceWords)*sizeof(int),stream));
     WalkPlan plan{offset,descent,rows?reinterpret_cast<unsigned*>(ids+count+33):nullptr,
         metrics?cursor:nullptr,metrics?packed:nullptr,metrics?reinterpret_cast<unsigned*>(ids+indices):nullptr,
         events?detail:nullptr,early?snapshots:nullptr,
@@ -83,38 +91,38 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
         (flags&4)?detail+34+rows+count:nullptr,
         slots?reinterpret_cast<unsigned char*>(w.data)+wideOffset:nullptr,
         shifts[(flags>>3)&3],flags&32,logical+1};
-    if(!w.begin)PLAN_CHECK(cudaEventCreate(&w.begin));
-    if(!w.end)PLAN_CHECK(cudaEventCreate(&w.end));
-    PLAN_CHECK(cudaEventRecord(w.begin));
+    PLAN_CHECK(cudaEventRecord(w.begin,stream));
     for(int first=0;first<count;first+=chunk){
         int stop=first+chunk<count?first+chunk:count;
-        #define PLANNED(P) case P: walk<P><<<(stop-first+3)/4,128>>>(src,state,meta,rank,limit,steps,0,stop,seeds,random,mode,table,rows,nullptr,first,0,plan);break
-        if(flags&1)walk<2,true><<<(stop-first+3)/4,128>>>(src,state,meta,rank,limit,steps,0,stop,seeds,random,mode,table,rows,nullptr,first,0,plan);
-        else if(flags&2)walk<2,false,true><<<(stop-first+3)/4,128>>>(src,state,meta,rank,limit,steps,0,stop,seeds,random,mode,table,rows,nullptr,first,0,plan);
+        #define PLANNED(P) case P: walk<P><<<(stop-first+3)/4,128,0,stream>>>(src,state,meta,rank,limit,steps,0,stop,seeds,random,mode,table,rows,nullptr,first,0,plan);break
+        if(flags&1)walk<2,true><<<(stop-first+3)/4,128,0,stream>>>(src,state,meta,rank,limit,steps,0,stop,seeds,random,mode,table,rows,nullptr,first,0,plan);
+        else if(flags&2)walk<2,false,true><<<(stop-first+3)/4,128,0,stream>>>(src,state,meta,rank,limit,steps,0,stop,seeds,random,mode,table,rows,nullptr,first,0,plan);
         else switch(p){PLANNED(0);PLANNED(2);PLANNED(3);PLANNED(5);PLANNED(7);PLANNED(11);PLANNED(13);default:return -2;}
         #undef PLANNED
         PLAN_CHECK(cudaGetLastError());
     }
-    compact<<<(count+127)/128,128>>>(meta,count,ids);
-    gather<<<count+32,128>>>(state,meta,count,packed,ids);
+    compact<<<(count+127)/128,128,0,stream>>>(meta,count,ids);
+    gather<<<count+32,128,0,stream>>>(state,meta,count,packed,ids);
     PLAN_CHECK(cudaGetLastError());
-    PLAN_CHECK(cudaEventRecord(w.end));
-    PLAN_CHECK(cudaEventSynchronize(w.end));
+    PLAN_CHECK(cudaEventRecord(w.end,stream));
+    PLAN_CHECK(cudaMemcpyAsync(stats,meta,count*sizeof(WalkStats),cudaMemcpyDeviceToHost,stream));
+    PLAN_CHECK(cudaMemcpyAsync(index,ids,indices*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    PLAN_CHECK(cudaStreamSynchronize(stream));
     PLAN_CHECK(cudaEventElapsedTime(ms,w.begin,w.end));
-    PLAN_CHECK(cudaMemcpy(stats,meta,count*sizeof(WalkStats),cudaMemcpyDeviceToHost));
-    PLAN_CHECK(cudaMemcpy(index,ids,indices*sizeof(int),cudaMemcpyDeviceToHost));
     if(index[0]<0 || index[0]>count)return -5;
-    PLAN_CHECK(cudaMemcpy(out,packed,size_t(index[0]+32)*192*sizeof(Form),cudaMemcpyDeviceToHost));
+    PLAN_CHECK(cudaMemcpyAsync(out,packed,size_t(index[0]+32)*192*sizeof(Form),cudaMemcpyDeviceToHost,stream));
     // A matched known return can end a partial replay at 47. Normal
     // compaction would omit it, so return the lane itself in slot zero.
     if(logical>=0){
-        PLAN_CHECK(cudaMemcpy(out,state,3*stats[0].n*sizeof(Form),cudaMemcpyDeviceToHost));
+        PLAN_CHECK(cudaMemcpyAsync(out,state,3*stats[0].n*sizeof(Form),cudaMemcpyDeviceToHost,stream));
         index[1]=0;
     }
-    if(metrics)PLAN_CHECK(cudaMemcpy(metrics,ids+indices,6*sizeof(unsigned),cudaMemcpyDeviceToHost));
-    if(events)PLAN_CHECK(cudaMemcpy(events,detail,eventWords*sizeof(int),cudaMemcpyDeviceToHost));
-    if(early)PLAN_CHECK(cudaMemcpy(early,snapshots,capture*sizeof(Form),cudaMemcpyDeviceToHost));
-    if(trace)PLAN_CHECK(cudaMemcpy(trace,detail+eventWords,traceWords*sizeof(unsigned),cudaMemcpyDeviceToHost));
+    if(metrics)PLAN_CHECK(cudaMemcpyAsync(metrics,ids+indices,6*sizeof(unsigned),cudaMemcpyDeviceToHost,stream));
+    if(events)PLAN_CHECK(cudaMemcpyAsync(events,detail,eventWords*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    if(early)PLAN_CHECK(cudaMemcpyAsync(early,snapshots,capture*sizeof(Form),cudaMemcpyDeviceToHost,stream));
+    if(trace)PLAN_CHECK(cudaMemcpyAsync(trace,detail+eventWords,traceWords*sizeof(unsigned),cudaMemcpyDeviceToHost,stream));
+    PLAN_CHECK(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     w.flags=flags;
     w.extended=metrics!=nullptr;
     w.count=count;w.prime=p;w.nextOffset=offset+steps;w.ceiling=limit;

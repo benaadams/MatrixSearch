@@ -56,16 +56,31 @@ __global__ void contractRanks(const unsigned short* input,const unsigned short* 
 extern "C" EXPORT int core_contracts(const unsigned short* input,int m,int n,int limit,int* output){
     if(!input||!output||m<6||m>9||n<1||n>364||limit<1||limit>4)return -1;
     int count=1;for(int i=0;i<m;i++)count*=3;
-    Allocation<unsigned short> a,sums;Allocation<int> best;
-    GPU(cudaMalloc(&a.data,(m+n)*16));
-    GPU(cudaMalloc(&sums.data,count*16));
-    GPU(cudaMalloc(&best.data,n*4));
-    GPU(cudaMemcpy(a.data,input,(m+n)*16,cudaMemcpyHostToDevice));
-    GPU(cudaMemset(best.data,0x7f,n*4));
-    visibleSums<<<(count+127)/128,128>>>(a.data,sums.data,m,count);
+    struct ContractsWs {
+        Allocation<unsigned short> a,sums;
+        Allocation<int> best;
+        cudaStream_t stream=nullptr;
+    };
+    static std::mutex gate;
+    static std::map<int,ContractsWs> workspaces;
+    std::lock_guard<std::mutex> lock(gate);
+    int device;
+    GPU(cudaGetDevice(&device));
+    ContractsWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    GPU(ws.a.ensure((size_t)(m+n)*8));
+    GPU(ws.sums.ensure((size_t)count*8));
+    GPU(ws.best.ensure(n));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaMemcpyAsync(ws.a.data,input,(size_t)(m+n)*16,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemsetAsync(ws.best.data,0x7f,(size_t)n*4,stream));
+    visibleSums<<<(count+127)/128,128,0,stream>>>(ws.a.data,ws.sums.data,m,count);
     GPU(cudaGetLastError());
-    contractRanks<<<dim3((count+127)/128,n),128>>>(a.data+m*8,sums.data,best.data,count,limit);
+    contractRanks<<<dim3((count+127)/128,n),128,0,stream>>>(ws.a.data+m*8,ws.sums.data,ws.best.data,count,limit);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpy(output,best.data,n*4,cudaMemcpyDeviceToHost));
+    GPU(cudaMemcpyAsync(output,ws.best.data,(size_t)n*4,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     return 0;
 }

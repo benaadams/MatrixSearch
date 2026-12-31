@@ -96,57 +96,62 @@ __global__ void combineSeven(const float* products,float* output,const int* coef
 }
 
 template<int TILE>
-__global__ void tiled(const float* left,const float* right,float* output,int side){
-    __shared__ float tileLeft[TILE][TILE],tileRight[TILE][TILE];
+__global__ void tiled(const float* __restrict__ left,const float* __restrict__ right,float* __restrict__ output,int side){
+    __shared__ float tileLeft[TILE][TILE+1],tileRight[TILE][TILE+1];
     int row=blockIdx.y*TILE+threadIdx.y,column=blockIdx.x*TILE+threadIdx.x;
     float value=0;
     for(int inner=0;inner<side;inner+=TILE){
-        tileLeft[threadIdx.y][threadIdx.x]=(row<side&&inner+threadIdx.x<side)?left[row*side+inner+threadIdx.x]:0;
-        tileRight[threadIdx.y][threadIdx.x]=(column<side&&inner+threadIdx.y<side)?right[(inner+threadIdx.y)*side+column]:0;
+        tileLeft[threadIdx.y][threadIdx.x]=(row<side&&inner+threadIdx.x<side)?__ldg(left+row*side+inner+threadIdx.x):0;
+        tileRight[threadIdx.y][threadIdx.x]=(column<side&&inner+threadIdx.y<side)?__ldg(right+(inner+threadIdx.y)*side+column):0;
         __syncthreads();
+        #pragma unroll
         for(int index=0;index<TILE;index++)value=fmaf(tileLeft[threadIdx.y][index],tileRight[index][threadIdx.x],value);
         __syncthreads();
     }
     if(row<side&&column<side)output[row*side+column]=value;
 }
 
-__global__ void packFour(const float* left, const float* right, float* packedLeft, float* packedRight, const float* coefficients, int side, int rank) {
+__global__ void packFour(const float* __restrict__ left, const float* __restrict__ right, float* __restrict__ packedLeft, float* __restrict__ packedRight, const float* __restrict__ coefficients, int side, int rank) {
     int small = (side + 3) / 4;
     int entry = blockIdx.x * blockDim.x + threadIdx.x;
     if (entry >= small * small) return;
+    int erow = entry / small, ecol = entry % small;
     float inputsLeft[16], inputsRight[16];
     #pragma unroll
     for (int block = 0; block < 16; block++) {
-        int row = (block / 4) * small + entry / small, column = (block % 4) * small + entry % small;
+        int row = (block >> 2) * small + erow, column = (block & 3) * small + ecol;
         bool inside = row < side && column < side;
-        inputsLeft[block] = inside ? left[row * side + column] : 0;
-        inputsRight[block] = inside ? right[row * side + column] : 0;
+        inputsLeft[block] = inside ? __ldg(left + row * side + column) : 0.0f;
+        inputsRight[block] = inside ? __ldg(right + row * side + column) : 0.0f;
     }
     for (int term = 0; term < rank; term++) {
-        float sumLeft = 0, sumRight = 0;
+        float sumLeft = 0.0f, sumRight = 0.0f;
+        const float* coeff = coefficients + term * 48;
         #pragma unroll
         for (int block = 0; block < 16; block++) {
-            sumLeft += inputsLeft[block] * coefficients[term * 48 + block];
-            sumRight += inputsRight[block] * coefficients[term * 48 + 16 + block];
+            sumLeft = fmaf(inputsLeft[block], __ldg(coeff + block), sumLeft);
+            sumRight = fmaf(inputsRight[block], __ldg(coeff + 16 + block), sumRight);
         }
         packedLeft[term * small * small + entry] = sumLeft;
         packedRight[term * small * small + entry] = sumRight;
     }
 }
 
-__global__ void combineFour(const float* products, float* output, const float* coefficients, int side, int rank) {
+__global__ void combineFour(const float* __restrict__ products, float* __restrict__ output, const float* __restrict__ coefficients, int side, int rank) {
     int small = (side + 3) / 4;
     int entry = blockIdx.x * blockDim.x + threadIdx.x;
     if (entry >= small * small) return;
+    int erow = entry / small, ecol = entry % small;
     float sums[16] = {};
     for (int term = 0; term < rank; term++) {
-        float value = products[term * small * small + entry];
+        float value = __ldg(products + term * small * small + entry);
+        const float* coeff = coefficients + term * 48 + 32;
         #pragma unroll
-        for (int block = 0; block < 16; block++) sums[block] += value * coefficients[term * 48 + 32 + block];
+        for (int block = 0; block < 16; block++) sums[block] = fmaf(value, __ldg(coeff + block), sums[block]);
     }
     #pragma unroll
     for (int block = 0; block < 16; block++) {
-        int row = (block % 4) * small + entry / small, column = (block / 4) * small + entry % small;
+        int row = (block & 3) * small + erow, column = (block >> 2) * small + ecol;
         if (row < side && column < side) output[row * side + column] = sums[block];
     }
 }

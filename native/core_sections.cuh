@@ -68,23 +68,37 @@ __global__ void lines(const Plane* atlas,const Word* codes,Word* output,int size
 }
 extern "C" EXPORT int section_scan(const unsigned* q,const unsigned* codes,int size,int batches,unsigned* dst,int stride){
     if(!q||!codes||!dst||size<1||size>265720||batches<1||batches>128||stride<2||stride>265721)return -1;
-    unsigned* base=nullptr;
-    size_t a=288*batches,b=2592*batches,c=size,e=stride*batches;
-    cudaError_t rc=cudaMalloc(&base,4*(a+b+c+e));if(rc!=cudaSuccess)return (int)rc;
+    struct SecWs {
+        Allocation<unsigned> buf;
+        cudaStream_t stream=nullptr;
+    };
+    static std::mutex gate;
+    static std::map<int,SecWs> workspaces;
+    std::lock_guard<std::mutex> lock(gate);
+    int device;
+    cudaError_t rc=cudaGetDevice(&device);
+    if(rc!=cudaSuccess)return (int)rc;
+    SecWs& ws=workspaces[device];
+    if(!ws.stream){rc=cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
+    size_t a=288*(size_t)batches,b=2592*(size_t)batches,c=(size_t)size,e=(size_t)stride*batches;
+    rc=ws.buf.ensure(a+b+c+e);if(rc!=cudaSuccess)return (int)rc;
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    unsigned* base=ws.buf.data;
     unsigned* atlas=base+a;unsigned* list=atlas+b;unsigned* out=list+c;
-    rc=cudaMemcpy(base,q,4*a,cudaMemcpyHostToDevice);
-    if(rc==cudaSuccess)rc=cudaMemcpy(list,codes,4*c,cudaMemcpyHostToDevice);
-    if(rc==cudaSuccess)rc=cudaMemset(out,0,4*e);
+    rc=cudaMemcpyAsync(base,q,4*a,cudaMemcpyHostToDevice,stream);
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(list,codes,4*c,cudaMemcpyHostToDevice,stream);
+    if(rc==cudaSuccess)rc=cudaMemsetAsync(out,0,4*e,stream);
     if(rc==cudaSuccess){
-        section::atlas<<<batches*4,352>>>((section::Plane*)base,(section::Plane*)atlas);
+        section::atlas<<<batches*4,352,0,stream>>>((section::Plane*)base,(section::Plane*)atlas);
         rc=cudaGetLastError();
     }
     if(rc==cudaSuccess){
-        section::lines<<<dim3((size+255)/256,batches),256>>>((section::Plane*)atlas,list,out,size,stride);
+        section::lines<<<dim3((size+255)/256,batches),256,0,stream>>>((section::Plane*)atlas,list,out,size,stride);
         rc=cudaGetLastError();
     }
-    if(rc==cudaSuccess)rc=cudaMemcpy(dst,out,4*e,cudaMemcpyDeviceToHost);
-    cudaError_t end=cudaFree(base);
-    return (int)(rc==cudaSuccess?end:rc);
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(dst,out,4*e,cudaMemcpyDeviceToHost,stream);
+    if(rc==cudaSuccess){rc=cudaStreamSynchronize(stream);if(rc==cudaSuccess)drain.s=nullptr;}
+    return (int)rc;
 }
 

@@ -2,6 +2,23 @@
 #include "discovery_walk_math.cuh"
 #include "discovery_walk_kr.cuh"
 
+// Exact floor((2^32-1)/n) reciprocals for n in 1..64: replaces 30-cycle runtime `% n`
+// divisions in walk's inner loop with 4 ALU instructions (bit-exact for all uint32 inputs).
+struct DivFloor64 {
+    unsigned v[65];
+    __host__ __device__ constexpr DivFloor64() : v{} {
+        for(int n=1;n<=64;++n) v[n]=0xffffffffu/unsigned(n);
+    }
+};
+static __constant__ const DivFloor64 c_divFloor{};
+
+__device__ __forceinline__ int fastModN(unsigned r,int n){
+    unsigned un=unsigned(n);
+    unsigned q=__umulhi(r,c_divFloor.v[n]);
+    unsigned rem=r-q*un;
+    return int(rem>=un?rem-un:rem);
+}
+
 __device__ unsigned next(unsigned &s){
     s^=s<<13;s^=s>>17;s^=s<<5;return s;
 }
@@ -74,23 +91,23 @@ struct WalkPlan {
 // Expand a saved binary term exactly, including the product ordering
 // needed by later random choices and by replay.
 __device__ __noinline__ void restoreTerm(Sum &s,int i,uint64_t word){
+    #pragma unroll
     for(int a=0;a<3;a++){
-        unsigned key=unsigned(word>>(16*a))&65535;
-        Form f{};
-        #pragma unroll
-        for(int h=0;h<16;h++)((unsigned char*)&f)[h]=(key>>h)&1;
-        s.key[a][i]=key;s.f[a][i]=f;
+        unsigned key=unsigned(word>>(16*a))&65535u;
+        uint64_t lo=((((uint64_t(key&255u)*0x0101010101010101ULL)&0x8040201008040201ULL)+0x00406070787C7E7FULL)>>7)&0x0101010101010101ULL;
+        uint64_t hi=((((uint64_t(key>>8)*0x0101010101010101ULL)&0x8040201008040201ULL)+0x00406070787C7E7FULL)>>7)&0x0101010101010101ULL;
+        s.key[a][i]=key;s.f[a][i]={lo,hi};
     }
 }
 
 // One winner per bucket in each time window. Keep the capture separate
 // from the live sum and the packed output used for terminal hits.
-__device__ __noinline__ void take48(const Sum &s,WalkPlan plan,int lane,int id,int step){
+__device__ __noinline__ void take48(const Sum &s,int *events,Form *early,int lane,int id,int step){
     int slot=(id%16)+(step<32?0:16);
     int won=0;
-    if(!lane)won=atomicCAS(plan.events+2+slot,0,((step+1)<<16)|id)==0;
+    if(!lane)won=atomicCAS(events+2+slot,0,((step+1)<<16)|id)==0;
     if(__shfl_sync(~0u,won,0)){
-        for(int h=lane;h<144;h+=32)plan.early[slot*144+h]=s.f[h%3][h/3];
+        for(int h=lane;h<144;h+=32)early[slot*144+h]=s.f[h%3][h/3];
         __syncwarp();
     }
 }
@@ -120,13 +137,54 @@ __device__ bool reduction(const Sum &s,int n,int lane,int first,int second,int &
     int l=lane+32<n?lane+32:lane;
     unsigned x=s.key[0][lane],y=s.key[1][lane],z=s.key[2][lane];
     unsigned u=s.key[0][l],v=s.key[1][l],w=s.key[2][l];
-    for(int k=0;k<(first<0?n:2);k++){
-        int q=first<0?k:(k?second:first);
+    bool hasLo=lane<n,hasHi=lane+32<n;
+    if(first<0){
+        int k=0;
+        for(;k+4<=n;k+=4){
+            uint4 k0=*(const uint4*)(s.key[0]+k),k1=*(const uint4*)(s.key[1]+k),k2=*(const uint4*)(s.key[2]+k);
+            bool h0=(hasLo && lane!=k && (int(x==k0.x)+int(y==k1.x)+int(z==k2.x))>=2) || (hasHi && l!=k && (int(u==k0.x)+int(v==k1.x)+int(w==k2.x))>=2);
+            bool h1=(hasLo && lane!=k+1 && (int(x==k0.y)+int(y==k1.y)+int(z==k2.y))>=2) || (hasHi && l!=k+1 && (int(u==k0.y)+int(v==k1.y)+int(w==k2.y))>=2);
+            bool h2=(hasLo && lane!=k+2 && (int(x==k0.z)+int(y==k1.z)+int(z==k2.z))>=2) || (hasHi && l!=k+2 && (int(u==k0.z)+int(v==k1.z)+int(w==k2.z))>=2);
+            bool h3=(hasLo && lane!=k+3 && (int(x==k0.w)+int(y==k1.w)+int(z==k2.w))>=2) || (hasHi && l!=k+3 && (int(u==k0.w)+int(v==k1.w)+int(w==k2.w))>=2);
+            if(__any_sync(~0u,h0|h1|h2|h3)){
+                unsigned mask;
+                int c=3;
+                if((mask=__ballot_sync(~0u,h0)))c=0;
+                else if((mask=__ballot_sync(~0u,h1)))c=1;
+                else if((mask=__ballot_sync(~0u,h2)))c=2;
+                else mask=__ballot_sync(~0u,h3);
+                int q=k+c;
+                unsigned a=s.key[0][q],b=s.key[1][q],cc=s.key[2][q];
+                bool left=hasLo && lane!=q && (int(x==a)+int(y==b)+int(z==cc))>=2;
+                int winner=__ffs(mask)-1;
+                i=__shfl_sync(~0u,left?lane:l,winner);j=q;
+                axis=s.key[0][i]==a?0:1;
+                return true;
+            }
+        }
+        for(;k<n;k++){
+            unsigned a=s.key[0][k],b=s.key[1][k],c=s.key[2][k];
+            int lo=int(x==a)+int(y==b)+int(z==c);
+            int hi=int(u==a)+int(v==b)+int(w==c);
+            bool left=hasLo && lane!=k && lo>=2;
+            unsigned mask=__ballot_sync(~0u,left || (hasHi && l!=k && hi>=2));
+            if(mask){
+                int winner=__ffs(mask)-1;
+                i=__shfl_sync(~0u,left?lane:l,winner);j=k;
+                axis=s.key[0][i]==a?0:1;
+                return true;
+            }
+        }
+        return false;
+    }
+    #pragma unroll
+    for(int k=0;k<2;k++){
+        int q=k?second:first;
         unsigned a=s.key[0][q],b=s.key[1][q],c=s.key[2][q];
         int lo=int(x==a)+int(y==b)+int(z==c);
         int hi=int(u==a)+int(v==b)+int(w==c);
-        bool left=lane<n && lane!=q && lo>=2;
-        unsigned mask=__ballot_sync(~0u,left || (lane+32<n && l!=q && hi>=2));
+        bool left=hasLo && lane!=q && lo>=2;
+        unsigned mask=__ballot_sync(~0u,left || (hasHi && l!=q && hi>=2));
         if(mask){
             int winner=__ffs(mask)-1;
             i=__shfl_sync(~0u,left?lane:l,winner);j=q;
@@ -156,8 +214,9 @@ template<bool Delay> __device__ __forceinline__ bool edgeOf(int bits,bool valid,
 // two legs wins over it. Four terms go through three vector loads and one vote whenever
 // the rotation is aligned, which leaves one vote per position, and the shared legs, only
 // when one of them hits. Terms paired by the walk are never partners of each other.
-template<bool Delay,int Pairs> __device__ __forceinline__ unsigned partners(const Sum &s,int n,int i,int start,
-        int axis,bool prefer,bool hold,int &j,int &a){
+// Cold prefer=true variant kept out-of-line so walk<P>'s hot loop stays compact.
+template<bool Delay,int Pairs> __device__ __noinline__ unsigned partnersPrefer(const Sum &s,int n,int i,int start,
+        int axis,bool hold,int &j,int &a){
     unsigned x=s.key[0][i],y=s.key[1][i],z=s.key[2][i],mask=0;
     int q=start;
     for(int done=0;done<n;){
@@ -171,7 +230,7 @@ template<bool Delay,int Pairs> __device__ __forceinline__ unsigned partners(cons
                 if constexpr(Delay)e[c]=edgeOf<Delay>(sharedLegs(x,y,z,a0,a1,a2),(i>>Pairs)!=((q+c)>>Pairs),hold,n);
                 else e[c]=(i>>Pairs)!=((q+c)>>Pairs) && shares(x,y,z,a0,a1,a2);
             }
-            if(__ballot_sync(~0u,e[0]||e[1]||e[2]||e[3])){
+            if(__any_sync(~0u,e[0]|e[1]|e[2]|e[3])){
                 #pragma unroll
                 for(int c=0;c<4;c++){
                     unsigned active=__ballot_sync(~0u,e[c]);
@@ -179,9 +238,9 @@ template<bool Delay,int Pairs> __device__ __forceinline__ unsigned partners(cons
                     unsigned a0=c==0?k0.x:c==1?k0.y:c==2?k0.z:k0.w,a1=c==0?k1.x:c==1?k1.y:c==2?k1.z:k1.w,
                         a2=c==0?k2.x:c==1?k2.y:c==2?k2.z:k2.w;
                     int b=sharedLegs(x,y,z,a0,a1,a2);
-                    unsigned best=prefer?__ballot_sync(~0u,e[c] && (b&(b-1))):0;
+                    unsigned best=__ballot_sync(~0u,e[c] && (b&(b-1)));
                     if(!mask || best){j=q+c;a=(b&(1<<axis))?axis:__ffs(b)-1;mask=best?best:active;}
-                    if(best || !prefer)return mask;
+                    if(best)return mask;
                 }
             }
             q+=4;done+=4;if(q==n)q=0;
@@ -191,21 +250,62 @@ template<bool Delay,int Pairs> __device__ __forceinline__ unsigned partners(cons
         bool e=edgeOf<Delay>(b,(i>>Pairs)!=(q>>Pairs),hold,n);
         unsigned active=__ballot_sync(~0u,e);
         if(active){
-            unsigned best=prefer?__ballot_sync(~0u,e && (b&(b-1))):0;
+            unsigned best=__ballot_sync(~0u,e && (b&(b-1)));
             if(!mask || best){j=q;a=(b&(1<<axis))?axis:__ffs(b)-1;mask=best?best:active;}
-            if(best || !prefer)break;
+            if(best)break;
         }
         if(++q==n)q=0;
         done++;
     }
     return mask;
 }
+// Hot prefer=false variant: issues all 3 uint4 LDS.128 loads in parallel and exits immediately on first hit.
+template<bool Delay,int Pairs> __device__ __forceinline__ unsigned partnersFast(const Sum &s,int n,int i,int start,
+        int axis,bool hold,int &j,int &a){
+    unsigned x=s.key[0][i],y=s.key[1][i],z=s.key[2][i];
+    int q=start;
+    for(int done=0;done<n;){
+        if(!(q&3) && q+4<=n && done+4<=n){
+            uint4 k0=*(const uint4*)(s.key[0]+q),k1=*(const uint4*)(s.key[1]+q),k2=*(const uint4*)(s.key[2]+q);
+            bool e0,e1,e2,e3;
+            if constexpr(Delay){
+                e0=edgeOf<Delay>(sharedLegs(x,y,z,k0.x,k1.x,k2.x),(i>>Pairs)!=((q+0)>>Pairs),hold,n);
+                e1=edgeOf<Delay>(sharedLegs(x,y,z,k0.y,k1.y,k2.y),(i>>Pairs)!=((q+1)>>Pairs),hold,n);
+                e2=edgeOf<Delay>(sharedLegs(x,y,z,k0.z,k1.z,k2.z),(i>>Pairs)!=((q+2)>>Pairs),hold,n);
+                e3=edgeOf<Delay>(sharedLegs(x,y,z,k0.w,k1.w,k2.w),(i>>Pairs)!=((q+3)>>Pairs),hold,n);
+            }else{
+                e0=(i>>Pairs)!=((q+0)>>Pairs) && shares(x,y,z,k0.x,k1.x,k2.x);
+                e1=(i>>Pairs)!=((q+1)>>Pairs) && shares(x,y,z,k0.y,k1.y,k2.y);
+                e2=(i>>Pairs)!=((q+2)>>Pairs) && shares(x,y,z,k0.z,k1.z,k2.z);
+                e3=(i>>Pairs)!=((q+3)>>Pairs) && shares(x,y,z,k0.w,k1.w,k2.w);
+            }
+            if(__any_sync(~0u,e0|e1|e2|e3)){
+                unsigned active;
+                if((active=__ballot_sync(~0u,e0))){int b=sharedLegs(x,y,z,k0.x,k1.x,k2.x);j=q;a=(b&(1<<axis))?axis:__ffs(b)-1;return active;}
+                if((active=__ballot_sync(~0u,e1))){int b=sharedLegs(x,y,z,k0.y,k1.y,k2.y);j=q+1;a=(b&(1<<axis))?axis:__ffs(b)-1;return active;}
+                if((active=__ballot_sync(~0u,e2))){int b=sharedLegs(x,y,z,k0.z,k1.z,k2.z);j=q+2;a=(b&(1<<axis))?axis:__ffs(b)-1;return active;}
+                active=__ballot_sync(~0u,e3);int b=sharedLegs(x,y,z,k0.w,k1.w,k2.w);j=q+3;a=(b&(1<<axis))?axis:__ffs(b)-1;return active;
+            }
+            q+=4;done+=4;if(q==n)q=0;
+            continue;
+        }
+        int b=sharedLegs(x,y,z,s.key[0][q],s.key[1][q],s.key[2][q]);
+        bool e=edgeOf<Delay>(b,(i>>Pairs)!=(q>>Pairs),hold,n);
+        unsigned active=__ballot_sync(~0u,e);
+        if(active){j=q;a=(b&(1<<axis))?axis:__ffs(b)-1;return active;}
+        if(++q==n)q=0;
+        done++;
+    }
+    return 0;
+}
 // A warp owns one walk. Preserve RNG and scan state on long walks.
 // Rebuild the projective index cooperatively on each launch.
-template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds__(128,8) walk(const Form *input,Form *output,WalkStats *stats,int rank,
+// Templating Paired eliminates dead change<P> and partners<Delay,1> from all planned walks.
+template<int P,bool Band=false,bool Delay=false,bool Paired=false> __global__ void __launch_bounds__(128,6) walk(const Form *input,Form *output,WalkStats *stats,int rank,
     int limit,int steps,int pairs,int count,int seeds,unsigned random,int mode,
     const uint64_t *known,int rows,int *sample,int firstId,int baseStep,WalkPlan plan={}){
     __shared__ __align__(16) Sum sums[4];
+    constexpr int Pairs=Paired?1:0,stride=Paired?2:1;
     int lane=threadIdx.x%32,id=firstId+blockIdx.x*4+threadIdx.x/32;
     if(id>=count)return;
     Sum &s=sums[threadIdx.x/32];
@@ -221,7 +321,7 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
     bool resume=baseStep>0 || (mode>=Continue && !(mode==Reinforce && id%4==0) &&
         (!stats[id].hit || (P==2 && (sample || plan.returns) && stats[id].n==47)));
     if(baseStep && stats[id].hit)return;
-    int n=resume?stats[id].n:rank,stride=1+pairs;
+    int n=resume?stats[id].n:rank;
     const Form *seed=input+(id%seeds)*rank*3;
     const Form *src=resume?output+id*192:seed;
     for(int i=lane;i<n*3;i+=32)put<P>(s,i%3,i/3,src[i]);
@@ -294,9 +394,9 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
         if(collapsed){
             n-=collapsed;st.merges+=collapsed;changed=-1;
         }else if(!rebase){
-            int offset=next(rng)%n,axis=next(rng)%3,start=next(rng)%n;
+            int offset=fastModN(next(rng),n),axis=int(next(rng)%3u),start=fastModN(next(rng),n);
             int i=offset+lane,j=-1,a=-1;
-            if(i>=n)i%=n;
+            if(i>=n)i=(i<2*n)?(i-n):fastModN(unsigned(i),n);
             // Allow repeated excursions from 47 even late in a descent.
             bool descend=(plan.descent?plan.offset+step>=plan.descent:step>=steps/2) && n>47;
             // For the first 24 steps of each 32-step ascent cycle, let
@@ -309,7 +409,7 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
             }
             bool reopen=Band && (n==47 || changed==-3) && n<limit;
             if constexpr(Band)descend=!reopen && (n==51 || (n>=49 && (global&31)<8));
-            bool split=reopen || (!descend && n+stride<=limit && next(rng)%(n==47?2:11)==0);
+            bool split=reopen || (!descend && n+stride<=limit && (n==47?(next(rng)&1u):unsigned(fastModN(next(rng),11)))==0);
             // A bounded integer merge can overflow. Give a rejected pair a
             // chance to change before retrying the full scan.
             bool eager=plan.descent && descend && changed!=-2;
@@ -318,7 +418,7 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
                 // Compare a rotating set of 32 terms against the whole sum.
                 // Periodically prioritize a reduction during descent.
                 bool prefer=descend && !plan.descent && step%16==0;
-                unsigned mask=pairs?partners<Delay,1>(s,n,i,start,axis,prefer,hold,j,a):partners<Delay,0>(s,n,i,start,axis,prefer,hold,j,a);
+                unsigned mask=prefer?partnersPrefer<Delay,Pairs>(s,n,i,start,axis,hold,j,a):partnersFast<Delay,Pairs>(s,n,i,start,axis,hold,j,a);
                 if(!mask){
                     // Occasionally reopen a disconnected state during descent.
                     if(n+stride>limit || (plan.descent && descend && (plan.offset+step)%8!=0))continue;
@@ -332,15 +432,16 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
             }
             if(split){
                 i=offset;j=start;a=axis;
-                if((i>>pairs)==(j>>pairs))j=(j+stride)%n;
+                if((i>>Pairs)==(j>>Pairs)){j+=stride;if(j>=n)j-=n;}
             }
             int t=scalar<P>(rng),q=split?scalar<P>(rng):1;
             __syncwarp();
             int drop=0;
-            if constexpr(P>2){
-                if(stride==1)drop=changeWarp<P>(s,i,j,a,n,split,t,q,lane);
-                else if(lane<stride)drop=change<P>(s,i^lane,j^lane,a,n+lane,split,t,q);
-            }else if(lane<stride)drop=change<P>(s,i^lane,j^lane,a,n+lane,split,t,q);
+            if constexpr(P>2 && !Paired){
+                drop=changeWarp<P>(s,i,j,a,n,split,t,q,lane);
+            }else if(lane<stride){
+                drop=change<P>(s,i^lane,j^lane,a,n+lane,split,t,q);
+            }
             drop=__shfl_sync(~0u,drop,0);
             if(drop<0){st.rejected++;changed=reduce?-2:-1;continue;}
             if(plan.trace)move=(split?2u:drop?3u:1u)|(i<<3)|(j<<9)|(a<<15)|
@@ -355,7 +456,7 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
                     int hole=drop==1?j:(h?min(i,j):max(i,j));
                     n-=stride;st.merges+=stride;
                     __syncwarp();
-                    if(lane<3*stride && (hole>>pairs)!=(n>>pairs)){
+                    if(lane<3*stride && (hole>>Pairs)!=(n>>Pairs)){
                         int l=lane%3,to=(hole&-stride)+lane/3,from=n+lane/3;
                         s.f[l][to]=s.f[l][from];s.key[l][to]=s.key[l][from];
                     }
@@ -394,7 +495,7 @@ template<int P,bool Band=false,bool Delay=false> __global__ void __launch_bounds
         if(plan.early && n==48 && (P!=2 || !plan.profile || before>48)){
             int bit=step<32?1:2;
             if(!(windows&bit)){
-                take48(s,plan,lane,id,step);
+                take48(s,plan.events,plan.early,lane,id,step);
                 windows|=bit;
             }
         }
