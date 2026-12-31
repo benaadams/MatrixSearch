@@ -18,76 +18,20 @@ internal static partial class RankGpu
         ];
 
         // Forward basis shear M_a = H_a^{-1}: L_a^{sheared} = M_a * L_a^{orig} * M_{(a+1)%3}^{-1}.
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         internal static int[] ApplyBasisFrame(ReadOnlySpan<int> orig, int[] basisInv48, int p)
         {
             if (IsIdentityFrame48(basisInv48))
                 return orig.ToArray();
+            var hRight = ReducedCoordinates(basisInv48, p, stackalloc int[Width]);
             Span<int> mLeftAll = stackalloc int[48];
-            Span<int> aug = stackalloc int[32];
             for (int a = 0; a < 3; a++)
-            {
-                // Invert H_a to obtain M_a.
-                aug.Clear();
-                for (int i = 0; i < 4; i++)
-                {
-                    for (int j = 0; j < 4; j++)
-                        aug[8 * i + j] = Mod(basisInv48[16 * a + 4 * i + j], p);
-                    aug[8 * i + 4 + i] = 1;
-                }
-                for (int col = 0; col < 4; col++)
-                {
-                    int piv = col;
-                    while (piv < 4 && aug[8 * piv + col] == 0)
-                        piv++;
-                    if (piv == 4)
-                        return orig.ToArray();
-                    if (piv != col)
-                        for (int j = col; j < 8; j++)
-                            (aug[8 * col + j], aug[8 * piv + j]) = (aug[8 * piv + j], aug[8 * col + j]);
-                    int inv = Reciprocal(aug[8 * col + col], p);
-                    for (int j = col; j < 8; j++)
-                        aug[8 * col + j] = aug[8 * col + j] * inv % p;
-                    for (int i = 0; i < 4; i++)
-                    {
-                        if (i == col || aug[8 * i + col] == 0)
-                            continue;
-                        int f = aug[8 * i + col];
-                        for (int j = col; j < 8; j++)
-                            aug[8 * i + j] = Mod(aug[8 * i + j] - f * aug[8 * col + j], p);
-                    }
-                }
-                for (int i = 0; i < 4; i++)
-                    for (int j = 0; j < 4; j++)
-                        mLeftAll[16 * a + 4 * i + j] = aug[8 * i + 4 + j];
-            }
+                if (!TryInvert4x4Mod(hRight.Slice(16 * a, 16), mLeftAll.Slice(16 * a, 16), p))
+                    return orig.ToArray();
 
             int[] res = new int[orig.Length];
-            Span<int> tmp = stackalloc int[16];
-            for (int t = 0; t < orig.Length; t += Width)
-            {
-                for (int a = 0; a < 3; a++)
-                {
-                    var mLeft = mLeftAll.Slice(16 * a, 16);
-                    var hRight = basisInv48.AsSpan(16 * ((a + 1) % 3), 16);
-                    var mat = orig.Slice(t + 16 * a, 16);
-                    for (int i = 0; i < 4; i++)
-                        for (int j = 0; j < 4; j++)
-                        {
-                            int s = 0;
-                            for (int k = 0; k < 4; k++)
-                                s += mLeft[4 * i + k] * mat[4 * k + j];
-                            tmp[4 * i + j] = s % p;
-                        }
-                    for (int i = 0; i < 4; i++)
-                        for (int j = 0; j < 4; j++)
-                        {
-                            int s = 0;
-                            for (int k = 0; k < 4; k++)
-                                s += tmp[4 * i + k] * hRight[4 * k + j];
-                            res[t + 16 * a + 4 * i + j] = s % p;
-                        }
-                }
-            }
+            var reducedOrig = ReducedCoordinates(orig, p, res);
+            TransformFrameCanonical(reducedOrig, mLeftAll, hRight, p, res);
             return res;
         }
 

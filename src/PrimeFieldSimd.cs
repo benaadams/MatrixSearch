@@ -639,6 +639,45 @@ internal static class PrimeFieldSimd
     }
 
     /// <summary>
+    /// Narrows 16 canonical <see cref="ushort"/> lanes (each in <c>0..127</c>) to a single <see cref="Vector128{T}"/> of <see cref="byte"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<byte> NarrowUInt16ToBytes16(Vector256<ushort> v)
+    {
+        if (Avx512BW.VL.IsSupported)
+            return Avx512BW.VL.ConvertToVector128Byte(v);
+        if (Sse2.IsSupported)
+            return Sse2.PackUnsignedSaturate(v.GetLower().AsInt16(), v.GetUpper().AsInt16());
+        return Vector128.Narrow(v.GetLower(), v.GetUpper());
+    }
+
+    /// <summary>
+    /// Packs 16 canonical byte lanes (each in <c>0..15</c>) into 16 4-bit nibbles inside one <see cref="ulong"/>:
+    /// <c>sum_{i=0..15} v[i] &lt;&lt; (4 * i)</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong PackNibbles16(Vector128<byte> v)
+    {
+        if (Ssse3.IsSupported)
+        {
+            var pairs = Ssse3.MultiplyAddAdjacent(
+                v,
+                Vector128.Create((sbyte)1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16));
+            return Sse2.PackUnsignedSaturate(pairs, pairs).AsUInt64().ToScalar();
+        }
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            var even = AdvSimd.Arm64.UnzipEven(v, v);
+            var odd = AdvSimd.Arm64.UnzipOdd(v, v);
+            return (even | AdvSimd.ShiftLeftLogical(odd, 4)).AsUInt64().ToScalar();
+        }
+        ulong packed = 0;
+        for (int i = 0; i < 16; i++)
+            packed |= (ulong)v.GetElement(i) << (i << 2);
+        return packed;
+    }
+
+    /// <summary>
     /// Computes elementwise <c>(a[i] * b[i]) % p</c> for 16 canonical byte lanes (<c>0 &lt;= a[i], b[i] &lt; p &lt;= 15</c>).
     /// Uses exact ceiling magic multiply <c>q = (prod * ceil(65536/p)) &gt;&gt; 16</c> with zero correction branch.
     /// </summary>
