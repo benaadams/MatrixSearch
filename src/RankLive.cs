@@ -80,7 +80,7 @@ internal static partial class RankGpu
 
         internal bool HasPendingBackgroundCpuWork()
         {
-            if (tightLoopWork is { IsCompleted: false } || tightLoopWork != null)
+            if (tightLoopWork != null)
                 return true;
             lock (cleanPolishGate)
             {

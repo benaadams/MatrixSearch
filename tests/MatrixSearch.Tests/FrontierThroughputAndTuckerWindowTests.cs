@@ -611,7 +611,7 @@ public sealed class FrontierThroughputAndTuckerWindowTests
         // Verify RevalidateCleanAltOnPromotion considers prevStruct when prevStruct was <24 coords from old CleanBest
         // and >=24 coords from new CleanBest:
         int[] nearStruct = shearedClean.ToArray();
-        // Rescale only 1 product of shearedClean -> <= 32 coords? Wait: choose 1 product with <= 6 nonzero entries on legs 0 & 1 (< 24 coords from shearedClean, >= 24 coords from scaledVariant).
+        // Rescale one product with <= 12 nonzero entries across legs 0 and 1 (< 24 changed coordinates).
         for (int t = 0; t < rank; t++)
         {
             int nz01 = 0;
@@ -654,7 +654,7 @@ public sealed class FrontierThroughputAndTuckerWindowTests
         lane.CleanAlt = [];
         lane.CleanAltErrors = 4097;
 
-        // Promoting newClean (which is < 24 coords from old CleanBest if <= 11 nonzero? Wait: ensure old CleanBest is within <24 of newClean by starting old CleanBest near newClean!)
+        // Place old CleanBest within < 24 coordinates of newClean so only prevStruct qualifies for CleanAlt.
         int[] oldCleanNearNew = newClean.ToArray();
         for (int c = 0; c < 16; c++)
         {
