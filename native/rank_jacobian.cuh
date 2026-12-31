@@ -148,20 +148,28 @@ extern "C" EXPORT int rank_jacobian(const double* unit, const double* image, con
     if (!unit || !image || !rules || !steps || !milliseconds || rank < 1 || rank > 49 ||
         count < 1 || count > 64 || iterations < 1 || iterations > 128) return -1;
     int n = rank*48, size = count*n;
+    struct JacWs {
+        Buffer<double> buffer;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t begin = nullptr, finish = nullptr;
+    };
     static std::mutex gate;
+    static std::map<int, JacWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Buffer<double> buffer;
-    static cudaStream_t stream = nullptr;
-    static cudaEvent_t begin = nullptr, finish = nullptr;
-    if (!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    if (!begin) CHECK_CUDA(cudaEventCreate(&begin));
-    if (!finish) CHECK_CUDA(cudaEventCreate(&finish));
-    CHECK_CUDA(buffer.allocate((size_t)size*5+(size_t)count*(4096+2)));
-    double *u=buffer.data, *d=u+size, *r=d+size, *s=r+size, *v=s+size, *y=v+size, *q=y+4096*count, *norm=q+count;
+    int device;
+    CHECK_CUDA(cudaGetDevice(&device));
+    JacWs& ws = workspaces[device];
+    if (!ws.stream) CHECK_CUDA(cudaStreamCreateWithFlags(&ws.stream, cudaStreamNonBlocking));
+    if (!ws.begin) CHECK_CUDA(cudaEventCreate(&ws.begin));
+    if (!ws.finish) CHECK_CUDA(cudaEventCreate(&ws.finish));
+    CHECK_CUDA(ws.buffer.allocate((size_t)size*5+(size_t)count*(4096+2)));
+    cudaStream_t stream = ws.stream;
+    RankDrain drain{stream};
+    double *u=ws.buffer.data, *d=u+size, *r=d+size, *s=r+size, *v=s+size, *y=v+size, *q=y+4096*count, *norm=q+count;
     CHECK_CUDA(cudaMemcpyAsync(u, unit, size*sizeof(double), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(y, image, count*4096*sizeof(double), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(q, rules, count*sizeof(double), cudaMemcpyHostToDevice, stream));
-    CHECK_CUDA(cudaEventRecord(begin, stream));
+    CHECK_CUDA(cudaEventRecord(ws.begin, stream));
     // For small batches a contraction over pairs avoids materializing the
     // 4096-entry directional derivative. Larger batches amortize the two
     // original kernels better. The initial right-hand side is always J^T y.
@@ -178,9 +186,10 @@ extern "C" EXPORT int rank_jacobian(const double* unit, const double* image, con
         cgUpdate<<<count,threads,0,stream>>>(u,v,y,q,r,d,s,norm,n,i==0,pair);
         CHECK_CUDA(cudaGetLastError());
     }
-    CHECK_CUDA(cudaEventRecord(finish, stream));
+    CHECK_CUDA(cudaEventRecord(ws.finish, stream));
     CHECK_CUDA(cudaMemcpyAsync(steps,s,size*sizeof(double),cudaMemcpyDeviceToHost,stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
-    CHECK_CUDA(cudaEventElapsedTime(milliseconds,begin,finish));
+    drain.s = nullptr;
+    CHECK_CUDA(cudaEventElapsedTime(milliseconds,ws.begin,ws.finish));
     return 0;
 }

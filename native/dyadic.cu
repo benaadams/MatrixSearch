@@ -2,6 +2,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <climits>
+#include <map>
+#include <mutex>
 
 #define API extern "C" EXPORT
 #define CUDA_RETURN(call) do { cudaError_t error = (call); if (error != cudaSuccess) return (int)error; } while (0)
@@ -38,6 +40,20 @@ template<class Value> struct DeviceBuffer {
         pointer = nullptr; capacity = 0;
         if (status != cudaSuccess) return status;
         status = cudaMalloc(&pointer, count * sizeof(Value));
+        if (status == cudaSuccess) capacity = count;
+        return status;
+    }
+};
+
+// Persistent grow-only buffer for static workspaces (intentionally omits cudaFree
+// in destructor to avoid CUDA calls under Windows DLL_PROCESS_DETACH).
+template<class Value> struct PersistentDeviceBuffer {
+    Value* pointer = nullptr;
+    size_t capacity = 0;
+    cudaError_t resize(size_t count) {
+        if (capacity >= count && pointer) return cudaSuccess;
+        if (pointer) { cudaFree(pointer); pointer = nullptr; capacity = 0; }
+        cudaError_t status = cudaMalloc(&pointer, count * sizeof(Value));
         if (status == cudaSuccess) capacity = count;
         return status;
     }
@@ -82,9 +98,20 @@ __device__ __forceinline__ unsigned long long factorHash(const int* factor) {
     return result;
 }
 
+__device__ __forceinline__ unsigned warpReduceMax(unsigned val) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, val);
+#else
+    unsigned m = val;
+    #pragma unroll
+    for (int off = 16; off; off >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, off));
+    return m;
+#endif
+}
+
 __device__ __forceinline__ unsigned blockMax64(unsigned val) {
     __shared__ unsigned wmax[2];
-    unsigned m = __reduce_max_sync(0xffffffffu, val);
+    unsigned m = warpReduceMax(val);
     if ((threadIdx.x & 31) == 0) wmax[threadIdx.x >> 5] = m;
     __syncthreads();
     return max(wmax[0], wmax[1]);
@@ -625,7 +652,7 @@ __device__ void proposeBridge(const int* terms, const unsigned long long* f0Arr,
         }
         // All 12 candidates live in warp 0 (lanes 0..11), so warp-0 reduce needs zero SMEM atomics or barriers.
         if (lane < 32) {
-            unsigned winnerChoice = __reduce_max_sync(0xffffffffu, cand);
+            unsigned winnerChoice = warpReduceMax(cand);
             if (!lane) {
                 if (!winnerChoice) { operation.kind = -1; return; }
                 int winner = winnerChoice & 15;
@@ -849,38 +876,50 @@ API int dyadic_trace(const int* initial, int initialTerms, int capacity, int mag
 
 API int dyadic_batch_v3(const int* initial, int initialTerms, int walks, int capacity, int magnitude, int denominator, int steps, unsigned seed, unsigned walkOffset, int policy, int reset, int audit, unsigned sample, int* selected, int* metadata, long long* summary, float* milliseconds) {
     if (!validBounds(initialTerms, capacity, magnitude, denominator) || !validInitial(initial, initialTerms, magnitude, denominator) || policy < 0 || policy > 4 || (policy >= 3 && initialTerms > 64) || walks < 1 || walks > 8192 || steps < 1 || steps > 8192 || !selected || !metadata || !summary || !milliseconds) return -1;
-    static DeviceBuffer<int> source, current, best, output, selection;
-    static DeviceBuffer<unsigned long long> hashes;
-    static DeviceBuffer<unsigned long long> history;
-    if (policy == 4) CUDA_RETURN(history.resize((size_t)walks * historySize));
-    static DeviceBuffer<WalkState> states; static DeviceBuffer<long long> totals;
-    static int previousWalks = 0, previousCapacity = 0, previousInitial = 0, previousMagnitude = 0, previousDenominator = 0, previousPolicy = 0;
-    static unsigned previousOffset = 0;
-    static cudaStream_t stream = nullptr;
-    static cudaEvent_t start = nullptr, stop = nullptr;
-    if (!reset && (walks != previousWalks || capacity != previousCapacity || initialTerms != previousInitial || magnitude != previousMagnitude || denominator != previousDenominator || policy != previousPolicy || walkOffset != previousOffset)) return -2;
-    CUDA_RETURN(source.resize(initialTerms * 48)); CUDA_RETURN(current.resize((size_t)walks * capacity * 48)); CUDA_RETURN(best.resize((size_t)walks * initialTerms * 48));
-    CUDA_RETURN(hashes.resize((size_t)walks * capacity * 3)); CUDA_RETURN(states.resize(walks)); CUDA_RETURN(output.resize((size_t)5 * capacity * 48)); CUDA_RETURN(selection.resize(20)); CUDA_RETURN(totals.resize(16));
-    if (!stream) CUDA_RETURN(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    if (!start) { CUDA_RETURN(cudaEventCreate(&start)); CUDA_RETURN(cudaEventCreate(&stop)); }
-    CUDA_RETURN(cudaEventRecord(start, stream));
+    struct DyadicWorkspace {
+        PersistentDeviceBuffer<int> source, current, best, output, selection;
+        PersistentDeviceBuffer<unsigned long long> hashes, history;
+        PersistentDeviceBuffer<WalkState> states;
+        PersistentDeviceBuffer<long long> totals;
+        int previousWalks = 0, previousCapacity = 0, previousInitial = 0, previousMagnitude = 0, previousDenominator = 0, previousPolicy = 0;
+        unsigned previousOffset = 0;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t start = nullptr, stop = nullptr;
+    };
+    struct DyadicDrain { cudaStream_t s; ~DyadicDrain() { if (s) cudaStreamSynchronize(s); } };
+    static std::mutex gate;
+    static std::map<int, DyadicWorkspace> workspaces;
+    std::lock_guard<std::mutex> lock(gate);
+    int device;
+    CUDA_RETURN(cudaGetDevice(&device));
+    DyadicWorkspace& ws = workspaces[device];
+    if (!reset && (walks != ws.previousWalks || capacity != ws.previousCapacity || initialTerms != ws.previousInitial || magnitude != ws.previousMagnitude || denominator != ws.previousDenominator || policy != ws.previousPolicy || walkOffset != ws.previousOffset)) return -2;
+    if (policy == 4) CUDA_RETURN(ws.history.resize((size_t)walks * historySize));
+    CUDA_RETURN(ws.source.resize(initialTerms * 48)); CUDA_RETURN(ws.current.resize((size_t)walks * capacity * 48)); CUDA_RETURN(ws.best.resize((size_t)walks * initialTerms * 48));
+    CUDA_RETURN(ws.hashes.resize((size_t)walks * capacity * 3)); CUDA_RETURN(ws.states.resize(walks)); CUDA_RETURN(ws.output.resize((size_t)5 * capacity * 48)); CUDA_RETURN(ws.selection.resize(20)); CUDA_RETURN(ws.totals.resize(16));
+    if (!ws.stream) CUDA_RETURN(cudaStreamCreateWithFlags(&ws.stream, cudaStreamNonBlocking));
+    if (!ws.start) CUDA_RETURN(cudaEventCreate(&ws.start));
+    if (!ws.stop) CUDA_RETURN(cudaEventCreate(&ws.stop));
+    DyadicDrain drain{ws.stream};
+    CUDA_RETURN(cudaEventRecord(ws.start, ws.stream));
     if (reset) {
-        CUDA_RETURN(cudaMemcpyAsync(source.pointer, initial, initialTerms * 48 * sizeof(int), cudaMemcpyHostToDevice, stream));
-        initialize<<<walks, 64, 0, stream>>>(source.pointer, initialTerms, current.pointer, hashes.pointer, best.pointer, states.pointer, capacity, seed, walkOffset, policy, history.pointer); CUDA_RETURN(cudaGetLastError());
+        CUDA_RETURN(cudaMemcpyAsync(ws.source.pointer, initial, initialTerms * 48 * sizeof(int), cudaMemcpyHostToDevice, ws.stream));
+        initialize<<<walks, 64, 0, ws.stream>>>(ws.source.pointer, initialTerms, ws.current.pointer, ws.hashes.pointer, ws.best.pointer, ws.states.pointer, capacity, seed, walkOffset, policy, policy == 4 ? ws.history.pointer : nullptr); CUDA_RETURN(cudaGetLastError());
     }
     for (int begin = 0; begin < steps; begin += 256) {
-        if (policy >= 3) walkKernel<true><<<walks, 64, 0, stream>>>(current.pointer, hashes.pointer, best.pointer, states.pointer, initialTerms, capacity, magnitude, denominator, min(256, steps - begin), begin == 0, nullptr, nullptr);
-        else walkKernel<false><<<walks, 64, 0, stream>>>(current.pointer, hashes.pointer, best.pointer, states.pointer, initialTerms, capacity, magnitude, denominator, min(256, steps - begin), begin == 0, nullptr, nullptr);
+        if (policy >= 3) walkKernel<true><<<walks, 64, 0, ws.stream>>>(ws.current.pointer, ws.hashes.pointer, ws.best.pointer, ws.states.pointer, initialTerms, capacity, magnitude, denominator, min(256, steps - begin), begin == 0, nullptr, nullptr);
+        else walkKernel<false><<<walks, 64, 0, ws.stream>>>(ws.current.pointer, ws.hashes.pointer, ws.best.pointer, ws.states.pointer, initialTerms, capacity, magnitude, denominator, min(256, steps - begin), begin == 0, nullptr, nullptr);
         CUDA_RETURN(cudaGetLastError());
     }
-    selectKernel<<<1, 128, 0, stream>>>(best.pointer, current.pointer, states.pointer, walks, initialTerms, capacity, sample, audit, output.pointer, selection.pointer, totals.pointer); CUDA_RETURN(cudaGetLastError());
-    CUDA_RETURN(cudaEventRecord(stop, stream));
-    CUDA_RETURN(cudaMemcpyAsync(metadata, selection.pointer, 20 * sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_RETURN(cudaMemcpyAsync(summary, totals.pointer, 16 * sizeof(long long), cudaMemcpyDeviceToHost, stream));
-    CUDA_RETURN(cudaStreamSynchronize(stream));
-    CUDA_RETURN(cudaEventElapsedTime(milliseconds, start, stop));
-    for (int slot = 0; slot < 5; slot++) if (metadata[slot * 4 + 1]) CUDA_RETURN(cudaMemcpyAsync(selected + (size_t)slot * capacity * 48, output.pointer + (size_t)slot * capacity * 48, metadata[slot * 4 + 1] * 48 * sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_RETURN(cudaStreamSynchronize(stream));
-    previousWalks = walks; previousCapacity = capacity; previousInitial = initialTerms; previousMagnitude = magnitude; previousDenominator = denominator; previousPolicy = policy; previousOffset = walkOffset;
+    selectKernel<<<1, 128, 0, ws.stream>>>(ws.best.pointer, ws.current.pointer, ws.states.pointer, walks, initialTerms, capacity, sample, audit, ws.output.pointer, ws.selection.pointer, ws.totals.pointer); CUDA_RETURN(cudaGetLastError());
+    CUDA_RETURN(cudaEventRecord(ws.stop, ws.stream));
+    CUDA_RETURN(cudaMemcpyAsync(metadata, ws.selection.pointer, 20 * sizeof(int), cudaMemcpyDeviceToHost, ws.stream));
+    CUDA_RETURN(cudaMemcpyAsync(summary, ws.totals.pointer, 16 * sizeof(long long), cudaMemcpyDeviceToHost, ws.stream));
+    CUDA_RETURN(cudaStreamSynchronize(ws.stream));
+    CUDA_RETURN(cudaEventElapsedTime(milliseconds, ws.start, ws.stop));
+    for (int slot = 0; slot < 5; slot++) if (metadata[slot * 4 + 1]) CUDA_RETURN(cudaMemcpyAsync(selected + (size_t)slot * capacity * 48, ws.output.pointer + (size_t)slot * capacity * 48, metadata[slot * 4 + 1] * 48 * sizeof(int), cudaMemcpyDeviceToHost, ws.stream));
+    CUDA_RETURN(cudaStreamSynchronize(ws.stream));
+    drain.s = nullptr;
+    ws.previousWalks = walks; ws.previousCapacity = capacity; ws.previousInitial = initialTerms; ws.previousMagnitude = magnitude; ws.previousDenominator = denominator; ws.previousPolicy = policy; ws.previousOffset = walkOffset;
     return 0;
 }

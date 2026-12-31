@@ -198,16 +198,6 @@ __device__ __forceinline__ int firstOf(int byte){
 __device__ __forceinline__ bool allZero(int byte,int lane){
     return !__any_sync(~0u,lane<16 && byte);
 }
-// ratio() with lanes 0 to 15 testing one byte each directly from SMEM bytes.
-template<int P> __device__ __forceinline__ bool ratioWarpBytes(int x,int u,int &d,int &e,int lane){
-    d=1;e=1;
-    int a=firstOf(x),b=firstOf(u);
-    if(!a || !b)return false;
-    int invA=inverse<P>(a);
-    e=unsigned(b)<unsigned(P)?residue<P>(b*invA):(b*invA%P);
-    int v=lane<16?e*x-u:0;
-    return !__any_sync(~0u,v && residue<P>(v));
-}
 // put() on a form whose bytes lanes 0..15 hold: write bytes directly to SMEM and
 // compute the FNV-1a projective key in Horner order via a 4-step butterfly.
 // value is already reduced in [0, P-1].
@@ -220,6 +210,7 @@ template<int P> __device__ __forceinline__ void putWarpBytes(Sum &s,int a,int i,
     k=k*(m*m)+__shfl_xor_sync(~0u,k,2);
     k=k*(m*m*m*m)+__shfl_xor_sync(~0u,k,4);
     k=k*(m*m*m*m*m*m*m*m)+__shfl_xor_sync(~0u,k,8);
+    __syncwarp();
     storeByte(s.f[a][i],lane,value);
     if(!lane)s.key[a][i]=k;
     __syncwarp();
@@ -236,6 +227,7 @@ template<int P> __device__ __forceinline__ void putWarpHalf2(Sum &s,int a0,int i
     k=k*(m*m)+__shfl_xor_sync(~0u,k,2);
     k=k*(m*m*m*m)+__shfl_xor_sync(~0u,k,4);
     k=k*(m*m*m*m*m*m*m*m)+__shfl_xor_sync(~0u,k,8);
+    __syncwarp();
     signed char *dst=reinterpret_cast<signed char*>(lane<16?&s.f[a0][i0]:&s.f[a1][i1]);
     dst[lane&15]=static_cast<signed char>(val);
     if(lane==0)s.key[a0][i0]=k;
@@ -256,7 +248,7 @@ template<int P> __device__ __forceinline__ bool ratioWarpHalf(const Form &fx,con
     int a=__shfl_sync(~0u,xu,__ffs(nzX)-1);
     int b=__shfl_sync(~0u,xu,16+(__ffs(nzU)-1));
     int invA=inverse<P>(a);
-    e=unsigned(b)<unsigned(P)?residuePos<P>(unsigned(b*invA)):(b*invA%P);
+    e=unsigned(b)<unsigned(P)?residuePos<P>(unsigned(b*invA)):residue<P>(b*invA);
     int u=__shfl_xor_sync(~0u,xu,16);
     int v=lane<16?e*xu-u:0;
     return !__any_sync(~0u,v && residue<P>(v));

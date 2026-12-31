@@ -55,23 +55,32 @@ extern "C" EXPORT int rank_exterior(const int* slices,const int* slots,int rank,
                                                    int count,int* result,float* ms) {
     if(!slices || !slots || !result || !ms || rank<1 || rank>48 || k<1 || k>23 || count<1 || count>32768) return -1;
     for(int i=0;i<count*k;i++) if((unsigned)slots[i]>=(unsigned)rank) return -2;
+    struct ExtWs {
+        Buffer<int> a,b,c;
+        cudaStream_t stream=nullptr;
+        cudaEvent_t begin=nullptr,end=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,ExtWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Buffer<int> a,b,c;
-    static cudaStream_t stream=nullptr;
-    static cudaEvent_t begin=nullptr,end=nullptr;
-    if(!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    if(!begin) CHECK_CUDA(cudaEventCreate(&begin));
-    if(!end) CHECK_CUDA(cudaEventCreate(&end));
+    int device;
+    CHECK_CUDA(cudaGetDevice(&device));
+    ExtWs& ws=workspaces[device];
+    if(!ws.stream) CHECK_CUDA(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.begin) CHECK_CUDA(cudaEventCreate(&ws.begin));
+    if(!ws.end) CHECK_CUDA(cudaEventCreate(&ws.end));
     int len=(rank+1)*2304;
-    CHECK_CUDA(a.allocate(len)); CHECK_CUDA(b.allocate(count*k)); CHECK_CUDA(c.allocate(count));
-    CHECK_CUDA(cudaEventRecord(begin,stream));
-    CHECK_CUDA(cudaMemcpyAsync(a.data,slices,len*sizeof(int),cudaMemcpyHostToDevice,stream));
-    CHECK_CUDA(cudaMemcpyAsync(b.data,slots,count*k*sizeof(int),cudaMemcpyHostToDevice,stream));
-    exteriorTest<<<count,256,0,stream>>>(a.data,b.data,rank,k,c.data);
+    CHECK_CUDA(ws.a.allocate(len)); CHECK_CUDA(ws.b.allocate(count*k)); CHECK_CUDA(ws.c.allocate(count));
+    cudaStream_t stream=ws.stream;
+    RankDrain drain{stream};
+    CHECK_CUDA(cudaEventRecord(ws.begin,stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.a.data,slices,len*sizeof(int),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.b.data,slots,count*k*sizeof(int),cudaMemcpyHostToDevice,stream));
+    exteriorTest<<<count,256,0,stream>>>(ws.a.data,ws.b.data,rank,k,ws.c.data);
     CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaMemcpyAsync(result,c.data,count*sizeof(int),cudaMemcpyDeviceToHost,stream));
-    CHECK_CUDA(cudaEventRecord(end,stream)); CHECK_CUDA(cudaStreamSynchronize(stream));
-    CHECK_CUDA(cudaEventElapsedTime(ms,begin,end));
+    CHECK_CUDA(cudaMemcpyAsync(result,ws.c.data,count*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    CHECK_CUDA(cudaEventRecord(ws.end,stream)); CHECK_CUDA(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
+    CHECK_CUDA(cudaEventElapsedTime(ms,ws.begin,ws.end));
     return 0;
 }

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <map>
 #include <mutex>
 #define API extern "C" EXPORT
 struct Order {unsigned long long first,second;int length,padding;};
@@ -60,20 +61,27 @@ __global__ void orderKernel(const Order* __restrict__ orders,Bounds* __restrict_
 }
 
 API int orders_batch(const Order* orders,Bounds* bounds,int count,int variant,float* milliseconds){
-    if(count<1||count>1100000)return -1;
+    if(!orders||!bounds||!milliseconds||count<1||count>1100000)return -1;
+    struct OrderWorkspace {
+        Power* devicePowers=nullptr;
+        Order *dIn=nullptr,*hIn=nullptr;
+        Bounds *dOut=nullptr,*hOut=nullptr;
+        int cap=0;
+        cudaStream_t stream=nullptr;
+        cudaEvent_t start=nullptr,stop=nullptr;
+    };
+    struct StreamDrain { cudaStream_t s; ~StreamDrain(){ if(s) cudaStreamSynchronize(s); } };
     static std::mutex gate;
+    static std::map<int,OrderWorkspace> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Power* devicePowers=nullptr;
-    static Order *dIn=nullptr,*hIn=nullptr;
-    static Bounds *dOut=nullptr,*hOut=nullptr;
-    static int cap=0;
-    static cudaStream_t stream=nullptr;
-    static cudaEvent_t start=nullptr,stop=nullptr;
     #define ORD_CHECK(x) do{auto rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
-    if(!stream)ORD_CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    if(!start)ORD_CHECK(cudaEventCreate(&start));
-    if(!stop)ORD_CHECK(cudaEventCreate(&stop));
-    if(!devicePowers){
+    int device;
+    ORD_CHECK(cudaGetDevice(&device));
+    OrderWorkspace& ws=workspaces[device];
+    if(!ws.stream)ORD_CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.start)ORD_CHECK(cudaEventCreate(&ws.start));
+    if(!ws.stop)ORD_CHECK(cudaEventCreate(&ws.stop));
+    if(!ws.devicePowers){
         std::vector<Power> powers(1261);powers[0]={{1,0,0,1},{1,0,0,1}};
         for(int step=1;step<=1260;step++){
             Power previous=powers[step-1];Power& current=powers[step];
@@ -83,29 +91,34 @@ API int orders_batch(const Order* orders,Bounds* bounds,int count,int variant,fl
                 current.high[column+2]=std::nextafter(std::nextafter(1.5*previous.high[column],INFINITY)+std::nextafter(.25*previous.high[column+2],INFINITY),INFINITY);
             }
         }
-        ORD_CHECK(cudaMalloc(&devicePowers,powers.size()*sizeof(Power)));
-        ORD_CHECK(cudaMemcpyAsync(devicePowers,powers.data(),powers.size()*sizeof(Power),cudaMemcpyHostToDevice,stream));
+        Power* tmp=nullptr;
+        ORD_CHECK(cudaMalloc(&tmp,powers.size()*sizeof(Power)));
+        cudaError_t rc=cudaMemcpy(tmp,powers.data(),powers.size()*sizeof(Power),cudaMemcpyHostToDevice);
+        if(rc!=cudaSuccess){cudaFree(tmp);return int(rc);}
+        ws.devicePowers=tmp;
     }
-    if(cap<count){
-        if(dIn)cudaFree(dIn);if(dOut)cudaFree(dOut);if(hIn)cudaFreeHost(hIn);if(hOut)cudaFreeHost(hOut);
-        dIn=nullptr;dOut=nullptr;hIn=nullptr;hOut=nullptr;cap=0;
-        ORD_CHECK(cudaMalloc(&dIn,size_t(count)*sizeof(Order)));
-        ORD_CHECK(cudaMalloc(&dOut,size_t(count)*sizeof(Bounds)));
-        ORD_CHECK(cudaMallocHost(&hIn,size_t(count)*sizeof(Order)));
-        ORD_CHECK(cudaMallocHost(&hOut,size_t(count)*sizeof(Bounds)));
-        cap=count;
+    if(ws.cap<count){
+        if(ws.dIn)cudaFree(ws.dIn);if(ws.dOut)cudaFree(ws.dOut);if(ws.hIn)cudaFreeHost(ws.hIn);if(ws.hOut)cudaFreeHost(ws.hOut);
+        ws.dIn=nullptr;ws.dOut=nullptr;ws.hIn=nullptr;ws.hOut=nullptr;ws.cap=0;
+        ORD_CHECK(cudaMalloc(&ws.dIn,size_t(count)*sizeof(Order)));
+        ORD_CHECK(cudaMalloc(&ws.dOut,size_t(count)*sizeof(Bounds)));
+        ORD_CHECK(cudaMallocHost(&ws.hIn,size_t(count)*sizeof(Order)));
+        ORD_CHECK(cudaMallocHost(&ws.hOut,size_t(count)*sizeof(Bounds)));
+        ws.cap=count;
     }
-    std::memcpy(hIn,orders,size_t(count)*sizeof(Order));
-    ORD_CHECK(cudaMemcpyAsync(dIn,hIn,size_t(count)*sizeof(Order),cudaMemcpyHostToDevice,stream));
-    ORD_CHECK(cudaEventRecord(start,stream));
-    if(variant==0)orderKernel<0><<<(count+255)/256,256,0,stream>>>(dIn,dOut,devicePowers,count);
-    else orderKernel<1><<<(count+255)/256,256,0,stream>>>(dIn,dOut,devicePowers,count);
+    StreamDrain drain{ws.stream};
+    std::memcpy(ws.hIn,orders,size_t(count)*sizeof(Order));
+    ORD_CHECK(cudaMemcpyAsync(ws.dIn,ws.hIn,size_t(count)*sizeof(Order),cudaMemcpyHostToDevice,ws.stream));
+    ORD_CHECK(cudaEventRecord(ws.start,ws.stream));
+    if(variant==0)orderKernel<0><<<(count+255)/256,256,0,ws.stream>>>(ws.dIn,ws.dOut,ws.devicePowers,count);
+    else orderKernel<1><<<(count+255)/256,256,0,ws.stream>>>(ws.dIn,ws.dOut,ws.devicePowers,count);
     ORD_CHECK(cudaGetLastError());
-    ORD_CHECK(cudaEventRecord(stop,stream));
-    ORD_CHECK(cudaMemcpyAsync(hOut,dOut,size_t(count)*sizeof(Bounds),cudaMemcpyDeviceToHost,stream));
-    ORD_CHECK(cudaStreamSynchronize(stream));
-    ORD_CHECK(cudaEventElapsedTime(milliseconds,start,stop));
-    std::memcpy(bounds,hOut,size_t(count)*sizeof(Bounds));
+    ORD_CHECK(cudaEventRecord(ws.stop,ws.stream));
+    ORD_CHECK(cudaMemcpyAsync(ws.hOut,ws.dOut,size_t(count)*sizeof(Bounds),cudaMemcpyDeviceToHost,ws.stream));
+    ORD_CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    ORD_CHECK(cudaEventElapsedTime(milliseconds,ws.start,ws.stop));
+    std::memcpy(bounds,ws.hOut,size_t(count)*sizeof(Bounds));
     #undef ORD_CHECK
     return 0;
 }

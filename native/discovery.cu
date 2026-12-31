@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <limits.h>
+#include <cstring>
 #include <map>
 #include "discovery_walk.cuh"
 
@@ -190,8 +191,8 @@ template<int P,int R=Rows<P>,bool cyclic=false> __global__ void __launch_bounds_
     unsigned total=__reduce_add_sync(~0u,unsigned(bad));
     if(!lane)atomicAdd(&sh.errors,total);
 
-    // Two pivot slots alternate. Thread 0 clears the slot of the next column after every
-    // thread has read it in the previous step, which the second barrier guarantees.
+    // Single-barrier per-column elimination: warp reduction picks the lowest-index
+    // alive row and broadcasts its pivot directly into sh.prow[slot].
     unsigned alive=(1u<<R)-1;
     int d=0,pivots=0;
     for(m=0;m<W;m++){
@@ -365,16 +366,20 @@ extern "C" EXPORT int discover_defect3(int p,int rank,int count,
     if(p!=3 && p!=5 && p!=7 && p!=101)return -3;
     int device;
     CHECK(cudaGetDevice(&device));
-    auto &w=workspaces[device*2];
+    // Dedicated workspace slot for non-blocking defect3 stream (isolated from legacy stream-0 walk/discover).
+    auto &w=workspaces[device*3+2];
     int rc=w.ensureStream();if(rc)return rc;
     size_t forms=size_t(count)*rank*3;
     CHECK(w.input.reserve(forms));
     CHECK(w.scores.reserve(3*count));
     rc=w.ensureHostScores(size_t(3)*count);if(rc)return rc;
     if(!w.upload)CHECK(cudaEventCreate(&w.upload));
+    if(!w.begin)CHECK(cudaEventCreate(&w.begin));
+    if(!w.end)CHECK(cudaEventCreate(&w.end));
+    struct DefectDrain { cudaStream_t s; ~DefectDrain(){ if(s) cudaStreamSynchronize(s); } } drain{w.stream};
     CHECK(cudaEventRecord(w.upload,w.stream));
     CHECK(cudaMemcpyAsync(w.input.ptr,input,forms*sizeof(Form),cudaMemcpyHostToDevice,w.stream));
-    rc=w.start(w.stream);if(rc)return rc;
+    CHECK(cudaEventRecord(w.begin,w.stream));
     dim3 grid(count,3);
     #define DEFECT3(P) case P: launchDefect<P,true>(grid,(const unsigned char*)w.input.ptr,w.scores.ptr,rank,w.stream);break
     switch(p){DEFECT3(3);DEFECT3(5);DEFECT3(7);DEFECT3(101);}
@@ -383,6 +388,7 @@ extern "C" EXPORT int discover_defect3(int p,int rank,int count,
     CHECK(cudaEventRecord(w.end,w.stream));
     CHECK(cudaMemcpyAsync(w.h_scores,w.scores.ptr,size_t(3)*count*sizeof(int),cudaMemcpyDeviceToHost,w.stream));
     CHECK(cudaStreamSynchronize(w.stream));
+    drain.s=nullptr;
     CHECK(cudaEventElapsedTime(kernelMs,w.begin,w.end));
     CHECK(cudaEventElapsedTime(uploadMs,w.upload,w.begin));
     std::memcpy(scores,w.h_scores,size_t(3)*count*sizeof(int));
@@ -395,7 +401,7 @@ static int runWalk(int p,int rank,int limit,int steps,int paired,int count,int s
        (paired!=0 && (paired!=1 || rank%2))||!input||!out||!stats||!ms)return -1;
     int device;
     CHECK(cudaGetDevice(&device));
-    auto &w=workspaces[device*2+(mode!=Full)];
+    auto &w=workspaces[device*3+(mode!=Full)];
     if(mode>=Continue && (w.count!=count || w.p!=p))return -4;
     size_t forms=size_t(seeds)*rank*3;
     CHECK(w.input.reserve(forms));
@@ -477,7 +483,7 @@ extern "C" EXPORT int discover(int p,int rank,int limit,int steps,int paired,
     if(count<1||seeds<1||rank<2||limit<rank||limit>64||rank>48||!input||!stats||!ms)return -1;
     int device;
     CHECK(cudaGetDevice(&device));
-    auto &w=workspaces[device*2];
+    auto &w=workspaces[device*3];
     size_t forms=size_t(count)*rank*3;
     CHECK(w.input.reserve(forms));
     CHECK(w.scores.reserve(count));

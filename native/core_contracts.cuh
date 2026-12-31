@@ -56,22 +56,31 @@ __global__ void contractRanks(const unsigned short* input,const unsigned short* 
 extern "C" EXPORT int core_contracts(const unsigned short* input,int m,int n,int limit,int* output){
     if(!input||!output||m<6||m>9||n<1||n>364||limit<1||limit>4)return -1;
     int count=1;for(int i=0;i<m;i++)count*=3;
+    struct ContractsWs {
+        Allocation<unsigned short> a,sums;
+        Allocation<int> best;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,ContractsWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<unsigned short> a,sums;
-    static Allocation<int> best;
-    static cudaStream_t stream=nullptr;
-    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    GPU(a.ensure((size_t)(m+n)*8));
-    GPU(sums.ensure((size_t)count*8));
-    GPU(best.ensure(n));
-    GPU(cudaMemcpyAsync(a.data,input,(size_t)(m+n)*16,cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemsetAsync(best.data,0x7f,(size_t)n*4,stream));
-    visibleSums<<<(count+127)/128,128,0,stream>>>(a.data,sums.data,m,count);
+    int device;
+    GPU(cudaGetDevice(&device));
+    ContractsWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    GPU(ws.a.ensure((size_t)(m+n)*8));
+    GPU(ws.sums.ensure((size_t)count*8));
+    GPU(ws.best.ensure(n));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaMemcpyAsync(ws.a.data,input,(size_t)(m+n)*16,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemsetAsync(ws.best.data,0x7f,(size_t)n*4,stream));
+    visibleSums<<<(count+127)/128,128,0,stream>>>(ws.a.data,ws.sums.data,m,count);
     GPU(cudaGetLastError());
-    contractRanks<<<dim3((count+127)/128,n),128,0,stream>>>(a.data+m*8,sums.data,best.data,count,limit);
+    contractRanks<<<dim3((count+127)/128,n),128,0,stream>>>(ws.a.data+m*8,ws.sums.data,ws.best.data,count,limit);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpyAsync(output,best.data,(size_t)n*4,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(output,ws.best.data,(size_t)n*4,cudaMemcpyDeviceToHost,stream));
     GPU(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     return 0;
 }

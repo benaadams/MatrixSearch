@@ -43,7 +43,7 @@ __global__ void prepare(Pairs pairs, Matrix* table, Word* invalid) {
     Matrix& entry = table[group * 256 + bits];
     if (half) entry.hi = v;
     else entry.lo = v;
-    if (!blockIdx.x && !bits) *invalid = 0;
+    if (!blockIdx.x && bits < Slots) invalid[bits] = 0;
 }
 
 // Set the high bit of each nonzero halfword, without cross-halfword carry.
@@ -289,7 +289,7 @@ extern "C" EXPORT int circuit_search(const Mask* terms, int axis, const Mask* ma
     constexpr size_t SlotBytes = SlotMaskWords * sizeof(Mask) + SlotOutWords * sizeof(Word);
     // Align each slot to 16 bytes.
     constexpr size_t SlotBytesAligned = (SlotBytes + 15) & ~size_t(15);
-    if (!ws.buffer) CHECK(cudaMalloc(&ws.buffer, Entries * sizeof(Matrix) + Slots * SlotBytesAligned + sizeof(Word)));
+    if (!ws.buffer) CHECK(cudaMalloc(&ws.buffer, Entries * sizeof(Matrix) + Slots * SlotBytesAligned + Slots * sizeof(Word)));
     if (!ws.staging) CHECK(cudaMallocHost(&ws.staging, Slots * SlotBytesAligned));
     Matrix* table = ws.buffer;
     char* devBase = reinterpret_cast<char*>(table + Entries);
@@ -357,11 +357,11 @@ extern "C" EXPORT int circuit_search(const Mask* terms, int axis, const Mask* ma
             prepTimed = true;
         }
         CHECK(cudaEventRecord(ws.begin[s], streams[s]));
-        search<<<(n + Threads - 1) / Threads, Threads, 0, streams[s]>>>(table, dIn, n, dOut, devInvalid);
+        search<<<(n + Threads - 1) / Threads, Threads, 0, streams[s]>>>(table, dIn, n, dOut, devInvalid + s);
         CHECK(cudaGetLastError());
         CHECK(cudaEventRecord(ws.end[s], streams[s]));
         CHECK(cudaMemcpyAsync(hOut, dOut, words * sizeof(Word), cudaMemcpyDeviceToHost, streams[s]));
-        CHECK(cudaMemcpyAsync(hOut + words, devInvalid, sizeof(Word), cudaMemcpyDeviceToHost, streams[s]));
+        CHECK(cudaMemcpyAsync(hOut + words, devInvalid + s, sizeof(Word), cudaMemcpyDeviceToHost, streams[s]));
 
         state[s] = { true, words, curFlags, hOut };
         remaining -= n;

@@ -2,9 +2,28 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <algorithm>
+#include <map>
 #include <mutex>
 
 namespace {
+__device__ __forceinline__ int warpReduceAdd(int v) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu, v);
+#else
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+    return v;
+#endif
+}
+__device__ __forceinline__ int halfWarpReduceAdd(unsigned halfMask, int v) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(halfMask, v);
+#else
+    #pragma unroll
+    for (int d = 8; d > 0; d >>= 1) v += __shfl_xor_sync(halfMask, v, d, 16);
+    return v;
+#endif
+}
 template<int P>
 __device__ __forceinline__ int mulModSmall(int a, int b) {
     int p = a * b;
@@ -27,6 +46,8 @@ __device__ __forceinline__ int subModSmall(int a, int b) {
     return d < 0 ? d + P : d;
 }
 
+// Persistent grow-only buffer for static workspaces (intentionally omits cudaFree/
+// cudaStreamDestroy in destructor to avoid CUDA calls under Windows DLL_PROCESS_DETACH).
 struct PersistentBuf {
     unsigned char* data = nullptr;
     size_t cap = 0;
@@ -42,10 +63,10 @@ struct PersistentBuf {
         if (rc == cudaSuccess) cap = bytes;
         return rc;
     }
-    ~PersistentBuf() {
-        if (data) cudaFree(data);
-        if (stream) cudaStreamDestroy(stream);
-    }
+};
+struct RepairDrain {
+    cudaStream_t s;
+    ~RepairDrain() { if (s) cudaStreamSynchronize(s); }
 };
 // On row i of any cyclic axis the target contains an identity at
 // (4*(i%4)+x,4*y+i/4). The determinant after two rank-one changes is
@@ -86,7 +107,7 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
     const bool coupled=N==47||(lane&1)!=0;
     const bool variant=N==47&&(lane&1)!=0;
     starts+=lane*(N*48);
-    for(int h=tid;h<(N*48);h+=256) f[h]=starts[h];
+    for(int h=tid;h<(N*48);h+=256) f[h]=static_cast<unsigned char>(starts[h]%P);
     __syncthreads();
     for(int h=tid;h<4096;h+=256){
         int x=h>>8, y=(h>>4)&15, z=h&15;
@@ -170,7 +191,7 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
                 int win=-1,du=0,dv=0;
                 #pragma unroll
                 for(int n=0;n<P*P;n++){
-                    int value=__reduce_add_sync(halfMask,votes[n]);
+                    int value=halfWarpReduceAdd(halfMask,votes[n]);
                     if constexpr(Guard){
                         int det=t0+t1*(n/P)+t2*(n%P)+t3*(n/P)*(n%P);
                         if(det%P!=0)value+=bonus;
@@ -222,7 +243,7 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
                     win=-1;dv=0;
                     #pragma unroll
                     for(int d=0;d<P;d++){
-                        int value=__reduce_add_sync(halfMask,count[d]);
+                        int value=halfWarpReduceAdd(halfMask,count[d]);
                         if(value>win){win=value;dv=d;}
                     }
                     if(j==0 && dv)f[v+16*axis+i]=addModSmall<P>(f[v+16*axis+i],dv);
@@ -254,7 +275,7 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
             if(cornerDet<P>(f,residual,axis,(axis+1)%3,(axis+2)%3,tid%16,0,0,false,0)==0)n+=4097;
         }
     }
-    n=__reduce_add_sync(0xffffffffu,n);
+    n=warpReduceAdd(n);
     if((tid&31)==0)finalCount[tid>>5]=n;
     __syncthreads();
     if(tid==0){
@@ -264,21 +285,21 @@ template<int P,int N=15,bool Guard=false> __global__ void repair(const unsigned 
         scores[lane]=total;
     }
 }
-struct DeviceData {
-    unsigned char *data=nullptr;
-    ~DeviceData(){if(data)cudaFree(data);}
-};
 }
 
 extern "C" EXPORT int rank_pair_repair(unsigned char *source,unsigned char *starts,
     int *scores,int p,int count,int sweeps,unsigned seed) {
     if(count<=0||count>4096||(count&1)||sweeps<=0||sweeps>32||(p!=3&&p!=5))return -1;
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
-    size_t size=size_t(count)*720;
     #define CHECK(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    CHECK(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
+    size_t size=size_t(count)*720;
     CHECK(buf.ensure(4096+size+count*sizeof(int)));
+    RepairDrain drain{buf.stream};
     unsigned char *f=buf.data+4096;
     int *cost=reinterpret_cast<int*>(f+size);
     CHECK(cudaMemcpyAsync(buf.data,source,4096,cudaMemcpyHostToDevice,buf.stream));
@@ -289,6 +310,7 @@ extern "C" EXPORT int rank_pair_repair(unsigned char *source,unsigned char *star
     CHECK(cudaMemcpyAsync(starts,f,size,cudaMemcpyDeviceToHost,buf.stream));
     CHECK(cudaMemcpyAsync(scores,cost,count*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
     CHECK(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef CHECK
     return 0;
 }
@@ -327,19 +349,24 @@ __global__ void comm3rank(const int *data,const int *dirs,unsigned char *out,int
 extern "C" EXPORT int rank_comm3(int *data,int *dirs,unsigned char *out,int m,int n){
     if(m<=0||m>3280||n<=0||n>3280)return -1;
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
     #ifndef CHECK
     #define CHECK(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
     #endif
+    int device;
+    CHECK(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
     int ds=m*168*sizeof(int),qs=n*sizeof(int);
     CHECK(buf.ensure((size_t)ds+qs+(size_t)m*n));
+    RepairDrain drain{buf.stream};
     CHECK(cudaMemcpyAsync(buf.data,data,ds,cudaMemcpyHostToDevice,buf.stream));
     CHECK(cudaMemcpyAsync(buf.data+ds,dirs,qs,cudaMemcpyHostToDevice,buf.stream));
     comm3rank<<<dim3((n+127)/128,m),128,0,buf.stream>>>(reinterpret_cast<int*>(buf.data),reinterpret_cast<int*>(buf.data+ds),buf.data+ds+qs,n);
     CHECK(cudaGetLastError());
     CHECK(cudaMemcpyAsync(out,buf.data+ds+qs,(size_t)m*n,cudaMemcpyDeviceToHost,buf.stream));
     CHECK(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     return 0;
 }
 // Three independent warp reductions on the residual of a full 47-product batch.
@@ -394,11 +421,15 @@ static int runFree47(unsigned char *source,unsigned char *starts,
     int *scores,int p,int count,int sweeps,unsigned seed,unsigned char *locks,unsigned char *weights,int bonus,bool matched=false,int *modes=nullptr){
     if(count<=0||count>4096||(count&1)||sweeps<=0||sweeps>32||(p!=3&&p!=5))return -1;
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
-    size_t size=size_t(count)*2256;
     #define TRY47(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    TRY47(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
+    size_t size=size_t(count)*2256;
     TRY47(buf.ensure(8192+2256+size+count*sizeof(int)));
+    RepairDrain drain{buf.stream};
     unsigned char *w=buf.data+4096,*l=w+4096,*f=l+2256;
     int *cost=reinterpret_cast<int*>(f+size);
     TRY47(cudaMemcpyAsync(buf.data,source,4096,cudaMemcpyHostToDevice,buf.stream));
@@ -421,6 +452,7 @@ static int runFree47(unsigned char *source,unsigned char *starts,
         TRY47(cudaMemcpyAsync(modes,cost,count*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
     }
     TRY47(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef TRY47
     return 0;
 }
@@ -484,10 +516,14 @@ template<int P> __global__ void rankShifts(const unsigned char *data,const int *
 extern "C" EXPORT int rank_shifts(unsigned char *data,int *codes,int n,int prime,unsigned char *ranks){
     if(n<=0||n>65536||(prime!=3&&prime!=5&&prime!=7))return -1;
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
     #define TRYSHIFT(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    TRYSHIFT(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
     TRYSHIFT(buf.ensure(48*256+(size_t)5*n));
+    RepairDrain drain{buf.stream};
     int *c=reinterpret_cast<int*>(buf.data+48*256);
     unsigned char *o=buf.data+48*256+4*n;
     TRYSHIFT(cudaMemcpyAsync(buf.data,data,48*256,cudaMemcpyHostToDevice,buf.stream));
@@ -498,6 +534,7 @@ extern "C" EXPORT int rank_shifts(unsigned char *data,int *codes,int n,int prime
     TRYSHIFT(cudaGetLastError());
     TRYSHIFT(cudaMemcpyAsync(ranks,o,n,cudaMemcpyDeviceToHost,buf.stream));
     TRYSHIFT(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef TRYSHIFT
     return 0;
 }
@@ -582,11 +619,15 @@ __global__ void tail3(const float *starts,const unsigned char *target,unsigned *
 extern "C" EXPORT int rank_tail3(float *starts,unsigned char *target,int n,unsigned *result){
     if(n<=0||n>65536)return -1;
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
     #define TRYT(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    TRYT(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
     size_t bytes=(size_t)n*360*sizeof(float);
     TRYT(buf.ensure(bytes+512+(size_t)24*n));
+    RepairDrain drain{buf.stream};
     auto out=reinterpret_cast<unsigned*>(buf.data+bytes+512);
     TRYT(cudaMemcpyAsync(buf.data,starts,bytes,cudaMemcpyHostToDevice,buf.stream));
     TRYT(cudaMemcpyAsync(buf.data+bytes,target,512,cudaMemcpyHostToDevice,buf.stream));
@@ -594,6 +635,7 @@ extern "C" EXPORT int rank_tail3(float *starts,unsigned char *target,int n,unsig
     TRYT(cudaGetLastError());
     TRYT(cudaMemcpyAsync(result,out,(size_t)n*24,cudaMemcpyDeviceToHost,buf.stream));
     TRYT(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef TRYT
     return 0;
 }
@@ -655,11 +697,15 @@ __global__ void scanWords47(const Signed47 *data,const int *unit,int *out){
 }
 extern "C" EXPORT int rank_support47(unsigned char *terms,int *unit,int *out){
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
     #define SUPPORT(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    SUPPORT(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
     const size_t bytes=6*6561*sizeof(Signed47);
     SUPPORT(buf.ensure(bytes+2256+(3280+24)*sizeof(int)));
+    RepairDrain drain{buf.stream};
     auto table=reinterpret_cast<Signed47*>(buf.data);
     unsigned char *f=buf.data+bytes;
     int *directions=reinterpret_cast<int*>(f+2256);
@@ -673,6 +719,7 @@ extern "C" EXPORT int rank_support47(unsigned char *terms,int *unit,int *out){
     SUPPORT(cudaGetLastError());
     SUPPORT(cudaMemcpyAsync(out,results,24*sizeof(int),cudaMemcpyDeviceToHost,buf.stream));
     SUPPORT(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef SUPPORT
     return 0;
 }
@@ -793,14 +840,18 @@ extern "C" EXPORT int rank_watch47(unsigned char *parent,int *unit,unsigned char
     unsigned char *starts,int count,int *selected,int *scores,unsigned seed,int strength,int steps){
     if(count<2||count>4096||count%2||strength< -256||strength>256||steps<1||steps>1024)return -1;
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
     #define WATCH(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    WATCH(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
     size_t tableBytes=6*6561*sizeof(Signed47);
     int bytes=4*(3+3*watchCap);
     size_t work=tableBytes+2256+4*3280+bytes;
     size_t lanes=4096+(size_t)2256*count+4*384+(size_t)8*count;
     WATCH(buf.ensure(work>lanes?work:lanes));
+    RepairDrain drain{buf.stream};
     auto table=reinterpret_cast<Signed47*>(buf.data);
     auto terms=buf.data+tableBytes;
     auto codes=reinterpret_cast<int*>(terms+2256);
@@ -833,6 +884,7 @@ extern "C" EXPORT int rank_watch47(unsigned char *parent,int *unit,unsigned char
     WATCH(cudaMemcpyAsync(starts,f,(size_t)count*2256,cudaMemcpyDeviceToHost,buf.stream));
     WATCH(cudaMemcpyAsync(scores,out,(size_t)count*8,cudaMemcpyDeviceToHost,buf.stream));
     WATCH(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef WATCH
     return 0;
 }
@@ -932,11 +984,15 @@ extern "C" EXPORT int rank_slice_lines(unsigned char* input,int* output,int coun
         if(n>biggest)biggest=n;
     }
     static std::mutex gate;
+    static std::map<int,PersistentBuf> bufs;
     std::lock_guard<std::mutex> lock(gate);
-    static PersistentBuf buf;
-    int bytes=count*1004,results=count*257*sizeof(int);
     #define SLINE(x) do{cudaError_t rc=(x);if(rc!=cudaSuccess)return int(rc);}while(0)
+    int device;
+    SLINE(cudaGetDevice(&device));
+    PersistentBuf &buf=bufs[device];
+    int bytes=count*1004,results=count*257*sizeof(int);
     SLINE(buf.ensure(bytes+results));
+    RepairDrain drain{buf.stream};
     int* dst=reinterpret_cast<int*>(buf.data+bytes);
     SLINE(cudaMemcpyAsync(buf.data,input,bytes,cudaMemcpyHostToDevice,buf.stream));
     SLINE(cudaMemsetAsync(dst,0,results,buf.stream));
@@ -947,6 +1003,7 @@ extern "C" EXPORT int rank_slice_lines(unsigned char* input,int* output,int coun
     SLINE(cudaGetLastError());
     SLINE(cudaMemcpyAsync(output,dst,results,cudaMemcpyDeviceToHost,buf.stream));
     SLINE(cudaStreamSynchronize(buf.stream));
+    drain.s=nullptr;
     #undef SLINE
     return 0;
 }

@@ -79,36 +79,54 @@ __global__ void wideLines(const unsigned* data,const unsigned* directions,unsign
 }
 extern "C" EXPORT int core_pencil(const int* input,const int* points,unsigned* output,int n){
     if(!input||!points||!output||n<1||n>4096)return -1;
+    struct PencilWs {
+        Allocation<int> a,b;
+        Allocation<unsigned> c;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,PencilWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<int> a,b;
-    static Allocation<unsigned> c;
-    static cudaStream_t stream=nullptr;
-    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    GPU(a.ensure((size_t)n*64));GPU(b.ensure(3280));GPU(c.ensure((size_t)n*104));
-    GPU(cudaMemcpyAsync(a.data,input,(size_t)n*64*4,cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemcpyAsync(b.data,points,3280*4,cudaMemcpyHostToDevice,stream));
-    pencilLines<<<dim3(26,n),128,0,stream>>>(a.data,b.data,c.data);
+    int device;
+    GPU(cudaGetDevice(&device));
+    PencilWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    GPU(ws.a.ensure((size_t)n*64));GPU(ws.b.ensure(3280));GPU(ws.c.ensure((size_t)n*104));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaMemcpyAsync(ws.a.data,input,(size_t)n*64*4,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(ws.b.data,points,3280*4,cudaMemcpyHostToDevice,stream));
+    pencilLines<<<dim3(26,n),128,0,stream>>>(ws.a.data,ws.b.data,ws.c.data);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpyAsync(output,c.data,(size_t)n*104*4,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(output,ws.c.data,(size_t)n*104*4,cudaMemcpyDeviceToHost,stream));
     GPU(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     return 0;
 }
 extern "C" EXPORT int core_wide(const unsigned* input,const unsigned* directions,unsigned* output,int n){
     if(!input||!directions||!output||n<1||n>4096||input[0]>48)return -1;
+    struct WideWs {
+        Allocation<unsigned> a,b,c;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,WideWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<unsigned> a,b,c;
-    static cudaStream_t stream=nullptr;
-    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    int device;
+    GPU(cudaGetDevice(&device));
+    WideWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
     constexpr int elems=49+256*48;
-    GPU(a.ensure(elems));GPU(b.ensure(n));GPU(c.ensure((size_t)n*16));
-    GPU(cudaMemcpyAsync(a.data,input,elems*4,cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemcpyAsync(b.data,directions,(size_t)n*4,cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemsetAsync(c.data,0,(size_t)n*16*4,stream));
-    wideLines<<<(n+127)/128,128,0,stream>>>(a.data,b.data,c.data,n);
+    GPU(ws.a.ensure(elems));GPU(ws.b.ensure(n));GPU(ws.c.ensure((size_t)n*16));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaMemcpyAsync(ws.a.data,input,elems*4,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(ws.b.data,directions,(size_t)n*4,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemsetAsync(ws.c.data,0,(size_t)n*16*4,stream));
+    wideLines<<<(n+127)/128,128,0,stream>>>(ws.a.data,ws.b.data,ws.c.data,n);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpyAsync(output,c.data,(size_t)n*16*4,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(output,ws.c.data,(size_t)n*16*4,cudaMemcpyDeviceToHost,stream));
     GPU(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     return 0;
 }

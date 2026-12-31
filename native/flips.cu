@@ -3,10 +3,22 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 #define API extern "C" EXPORT
 using Word=unsigned long long;
 struct Triple {Word a,b,c;};
+
+__device__ __forceinline__ int warpReduceAdd(int v){
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu,v);
+#else
+    #pragma unroll
+    for(int off=16;off;off>>=1)v+=__shfl_xor_sync(0xffffffffu,v,off);
+    return v;
+#endif
+}
 
 __device__ __forceinline__ unsigned nextRandom(unsigned& state){state^=state<<13;state^=state>>17;state^=state<<5;return state;}
 __device__ __forceinline__ Word nibbleNzMask(Word v){
@@ -104,8 +116,8 @@ template<bool Packed> __global__ void __launch_bounds__(128) walks(const Triple*
         int addS = __popc(second.a) + __popc(second.b) + __popc(second.c);
         int bestScore = 100000000, accepted = 0;
         for (int step = 0; step <= steps; step++) {
-            int totalRank = __reduce_add_sync(0xffffffffu, rankF + rankS);
-            int totalAdd = __reduce_add_sync(0xffffffffu, addF + addS);
+            int totalRank = warpReduceAdd(rankF + rankS);
+            int totalAdd = warpReduceAdd(addF + addS);
             int score = totalRank * 100000 + totalAdd;
             if (score < bestScore) {
                 bestScore = score;
@@ -178,7 +190,7 @@ template<bool Packed> __global__ void __launch_bounds__(128) walks(const Triple*
                 if (modified) { rankF = newActive; addF = newActive ? (__popc(value.a) + __popc(value.b) + __popc(value.c)) : 0; }
             }
         }
-        accepted = __reduce_add_sync(0xffffffffu, accepted);
+        accepted = warpReduceAdd(accepted);
         if (lane == 0) { statistics[walk * 2] = accepted; statistics[walk * 2 + 1] = bestScore; }
         return;
     }
@@ -189,8 +201,8 @@ template<bool Packed> __global__ void __launch_bounds__(128) walks(const Triple*
     int addS=nonzero<false>(second.a)+nonzero<false>(second.b)+nonzero<false>(second.c);
     int bestScore=100000000,accepted=0;
     for(int step=0;step<=steps;step++){
-        int totalRank=__reduce_add_sync(0xffffffffu,rankF+rankS);
-        int totalAdd=__reduce_add_sync(0xffffffffu,addF+addS);
+        int totalRank=warpReduceAdd(rankF+rankS);
+        int totalAdd=warpReduceAdd(addF+addS);
         int score=totalRank*100000+totalAdd;
         if(score<bestScore){bestScore=score;winners[walk*64+lane]=first;winners[walk*64+lane+32]=second;}
         if(step==steps)break;
@@ -256,35 +268,55 @@ template<bool Packed> __global__ void __launch_bounds__(128) walks(const Triple*
             if(modified){rankF=newActive;addF=newActive?(nonzero<false>(value.a)+nonzero<false>(value.b)+nonzero<false>(value.c)):0;}
         }
     }
-    accepted=__reduce_add_sync(0xffffffffu,accepted);
+    accepted=warpReduceAdd(accepted);
     if(lane==0){statistics[walk*2]=accepted;statistics[walk*2+1]=bestScore;}
 }
 
+struct FlipWorkspace {
+    Triple *deviceInitial=nullptr,*deviceWinners=nullptr,*deviceSelected=nullptr,*hostSelected=nullptr;
+    unsigned long long *deviceStatistics=nullptr,*deviceSummary=nullptr,*hostSummary=nullptr;
+    int *deviceIndices=nullptr,*hostIndices=nullptr;
+    int capacity=0;
+    cudaStream_t stream=nullptr;
+    cudaEvent_t start=nullptr,stop=nullptr;
+};
+struct FlipDrain { cudaStream_t s; ~FlipDrain(){ if(s) cudaStreamSynchronize(s); } };
+static std::mutex flipGate;
+static std::map<int,FlipWorkspace> flipWorkspaces;
+
 API int flip_batch(const Triple* initial,Triple* winners,unsigned long long* statistics,int rank,int dimension,int steps,int count,unsigned seed,int bound,int packed,int plus,float* milliseconds){
-    if(count<4||count%4||count>65536||steps<1||steps>8192||rank>62||dimension>16)return -1;
-    static Triple* deviceInitial=nullptr;static Triple* deviceWinners=nullptr;static unsigned long long* deviceStatistics=nullptr;
-    static int capacity=0;static cudaStream_t stream=nullptr;static cudaEvent_t start=nullptr,stop=nullptr;
-    cudaError_t status=cudaSuccess;
-    if(!deviceInitial){
-        status=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);if(status)return status;
-        status=cudaMalloc(&deviceInitial,64*sizeof(Triple));if(status)return status;
-        cudaEventCreate(&start);cudaEventCreate(&stop);
+    if(!initial||!winners||!statistics||!milliseconds||count<4||count%4||count>65536||steps<1||steps>8192||rank>62||dimension>16||bound<0||bound>7)return -1;
+    std::lock_guard<std::mutex> lock(flipGate);
+    #define FLIP_CHECK(call) do{cudaError_t error=(call);if(error!=cudaSuccess)return (int)error;}while(0)
+    int device;
+    FLIP_CHECK(cudaGetDevice(&device));
+    FlipWorkspace& ws=flipWorkspaces[device];
+    if(!ws.stream)FLIP_CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.deviceInitial)FLIP_CHECK(cudaMalloc(&ws.deviceInitial,64*sizeof(Triple)));
+    if(!ws.start)FLIP_CHECK(cudaEventCreate(&ws.start));
+    if(!ws.stop)FLIP_CHECK(cudaEventCreate(&ws.stop));
+    if(ws.capacity<count){
+        if(ws.deviceWinners){cudaFree(ws.deviceWinners);ws.deviceWinners=nullptr;}
+        if(ws.deviceStatistics){cudaFree(ws.deviceStatistics);ws.deviceStatistics=nullptr;}
+        ws.capacity=0;
+        FLIP_CHECK(cudaMalloc(&ws.deviceWinners,size_t(count)*64*sizeof(Triple)));
+        FLIP_CHECK(cudaMalloc(&ws.deviceStatistics,size_t(count)*2*sizeof(unsigned long long)));
+        ws.capacity=count;
     }
-    if(capacity<count){
-        cudaFree(deviceWinners);cudaFree(deviceStatistics);deviceWinners=nullptr;deviceStatistics=nullptr;capacity=0;
-        status=cudaMalloc(&deviceWinners,count*64*sizeof(Triple));if(status)return status;
-        status=cudaMalloc(&deviceStatistics,count*2*sizeof(unsigned long long));if(status)return status;
-        capacity=count;
-    }
-    status=cudaMemcpyAsync(deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice,stream);
-    cudaEventRecord(start,stream);
-    if(status==cudaSuccess){if(packed)walks<true><<<count/4,128,0,stream>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);else walks<false><<<count/4,128,0,stream>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);}
-    cudaEventRecord(stop,stream);
-    if(status==cudaSuccess)status=cudaMemcpyAsync(winners,deviceWinners,count*64*sizeof(Triple),cudaMemcpyDeviceToHost,stream);
-    if(status==cudaSuccess)status=cudaMemcpyAsync(statistics,deviceStatistics,count*2*sizeof(unsigned long long),cudaMemcpyDeviceToHost,stream);
-    if(status==cudaSuccess)status=cudaStreamSynchronize(stream);
-    if(status==cudaSuccess)cudaEventElapsedTime(milliseconds,start,stop);
-    return status;
+    FlipDrain drain{ws.stream};
+    FLIP_CHECK(cudaMemcpyAsync(ws.deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice,ws.stream));
+    FLIP_CHECK(cudaEventRecord(ws.start,ws.stream));
+    if(packed)walks<true><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    else walks<false><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    FLIP_CHECK(cudaGetLastError());
+    FLIP_CHECK(cudaEventRecord(ws.stop,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(winners,ws.deviceWinners,size_t(count)*64*sizeof(Triple),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(statistics,ws.deviceStatistics,size_t(count)*2*sizeof(unsigned long long),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    FLIP_CHECK(cudaEventElapsedTime(milliseconds,ws.start,ws.stop));
+    #undef FLIP_CHECK
+    return 0;
 }
 
 __global__ void selectWinners(const Triple* __restrict__ winners,const unsigned long long* __restrict__ statistics,Triple* __restrict__ selected,int* __restrict__ indices,unsigned long long* __restrict__ summary,int count,unsigned sample){
@@ -334,38 +366,46 @@ API int flip_device_info(int* multiprocessors,int* maximumThreads){
 }
 
 API int flip_batch_selected(const Triple* initial,Triple* winners,int* indices,unsigned long long* summary,int rank,int dimension,int steps,int count,unsigned seed,int bound,int packed,int plus,float* milliseconds){
-    if(count<4||count%4||count>65536||steps<1||steps>8192||rank<1||rank>62||dimension<1||dimension>16||bound<1||bound>3)return -1;
-    static Triple* deviceInitial=nullptr;static Triple* deviceWinners=nullptr;static Triple* deviceSelected=nullptr;
-    static unsigned long long* deviceStatistics=nullptr;static unsigned long long* deviceSummary=nullptr;static int* deviceIndices=nullptr;
-    static Triple* hostSelected=nullptr;static int* hostIndices=nullptr;static unsigned long long* hostSummary=nullptr;
-    static int capacity=0;static cudaStream_t stream=nullptr;static cudaEvent_t start=nullptr,stop=nullptr;
+    if(!initial||!winners||!indices||!summary||!milliseconds||count<4||count%4||count>65536||steps<1||steps>8192||rank<1||rank>62||dimension<1||dimension>16||bound<1||bound>3)return -1;
+    std::lock_guard<std::mutex> lock(flipGate);
     #define FLIP_CHECK(call) do{cudaError_t error=(call);if(error!=cudaSuccess)return (int)error;}while(0)
-    if(!deviceInitial){
-        FLIP_CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-        FLIP_CHECK(cudaMalloc(&deviceInitial,64*sizeof(Triple)));FLIP_CHECK(cudaMalloc(&deviceSelected,320*sizeof(Triple)));
-        FLIP_CHECK(cudaMalloc(&deviceSummary,sizeof(unsigned long long)));FLIP_CHECK(cudaMalloc(&deviceIndices,5*sizeof(int)));
-        FLIP_CHECK(cudaMallocHost(&hostSelected,320*sizeof(Triple)));FLIP_CHECK(cudaMallocHost(&hostIndices,5*sizeof(int)));
-        FLIP_CHECK(cudaMallocHost(&hostSummary,sizeof(unsigned long long)));
-        FLIP_CHECK(cudaEventCreate(&start));FLIP_CHECK(cudaEventCreate(&stop));
+    int device;
+    FLIP_CHECK(cudaGetDevice(&device));
+    FlipWorkspace& ws=flipWorkspaces[device];
+    if(!ws.stream)FLIP_CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.deviceInitial)FLIP_CHECK(cudaMalloc(&ws.deviceInitial,64*sizeof(Triple)));
+    if(!ws.deviceSelected)FLIP_CHECK(cudaMalloc(&ws.deviceSelected,320*sizeof(Triple)));
+    if(!ws.deviceSummary)FLIP_CHECK(cudaMalloc(&ws.deviceSummary,sizeof(unsigned long long)));
+    if(!ws.deviceIndices)FLIP_CHECK(cudaMalloc(&ws.deviceIndices,5*sizeof(int)));
+    if(!ws.hostSelected)FLIP_CHECK(cudaMallocHost(&ws.hostSelected,320*sizeof(Triple)));
+    if(!ws.hostIndices)FLIP_CHECK(cudaMallocHost(&ws.hostIndices,5*sizeof(int)));
+    if(!ws.hostSummary)FLIP_CHECK(cudaMallocHost(&ws.hostSummary,sizeof(unsigned long long)));
+    if(!ws.start)FLIP_CHECK(cudaEventCreate(&ws.start));
+    if(!ws.stop)FLIP_CHECK(cudaEventCreate(&ws.stop));
+    if(ws.capacity<count){
+        if(ws.deviceWinners){cudaFree(ws.deviceWinners);ws.deviceWinners=nullptr;}
+        if(ws.deviceStatistics){cudaFree(ws.deviceStatistics);ws.deviceStatistics=nullptr;}
+        ws.capacity=0;
+        FLIP_CHECK(cudaMalloc(&ws.deviceWinners,size_t(count)*64*sizeof(Triple)));
+        FLIP_CHECK(cudaMalloc(&ws.deviceStatistics,size_t(count)*2*sizeof(unsigned long long)));
+        ws.capacity=count;
     }
-    if(capacity<count){
-        FLIP_CHECK(cudaFree(deviceWinners));FLIP_CHECK(cudaFree(deviceStatistics));deviceWinners=nullptr;deviceStatistics=nullptr;capacity=0;
-        FLIP_CHECK(cudaMalloc(&deviceWinners,count*64*sizeof(Triple)));FLIP_CHECK(cudaMalloc(&deviceStatistics,count*2*sizeof(unsigned long long)));capacity=count;
-    }
-    FLIP_CHECK(cudaMemcpyAsync(deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice,stream));FLIP_CHECK(cudaEventRecord(start,stream));
-    if(packed)walks<true><<<count/4,128,0,stream>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
-    else walks<false><<<count/4,128,0,stream>>>(deviceInitial,deviceWinners,deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    FlipDrain drain{ws.stream};
+    FLIP_CHECK(cudaMemcpyAsync(ws.deviceInitial,initial,64*sizeof(Triple),cudaMemcpyHostToDevice,ws.stream));FLIP_CHECK(cudaEventRecord(ws.start,ws.stream));
+    if(packed)walks<true><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
+    else walks<false><<<count/4,128,0,ws.stream>>>(ws.deviceInitial,ws.deviceWinners,ws.deviceStatistics,rank,dimension,steps,seed,bound,plus!=0);
     FLIP_CHECK(cudaGetLastError());
-    selectWinners<<<1,256,0,stream>>>(deviceWinners,deviceStatistics,deviceSelected,deviceIndices,deviceSummary,count,seed);
-    FLIP_CHECK(cudaGetLastError());FLIP_CHECK(cudaEventRecord(stop,stream));
-    FLIP_CHECK(cudaMemcpyAsync(hostSelected,deviceSelected,320*sizeof(Triple),cudaMemcpyDeviceToHost,stream));
-    FLIP_CHECK(cudaMemcpyAsync(hostIndices,deviceIndices,5*sizeof(int),cudaMemcpyDeviceToHost,stream));
-    FLIP_CHECK(cudaMemcpyAsync(hostSummary,deviceSummary,sizeof(unsigned long long),cudaMemcpyDeviceToHost,stream));
-    FLIP_CHECK(cudaStreamSynchronize(stream));
-    FLIP_CHECK(cudaEventElapsedTime(milliseconds,start,stop));
-    std::memcpy(winners,hostSelected,320*sizeof(Triple));
-    std::memcpy(indices,hostIndices,5*sizeof(int));
-    *summary=*hostSummary;
+    selectWinners<<<1,256,0,ws.stream>>>(ws.deviceWinners,ws.deviceStatistics,ws.deviceSelected,ws.deviceIndices,ws.deviceSummary,count,seed);
+    FLIP_CHECK(cudaGetLastError());FLIP_CHECK(cudaEventRecord(ws.stop,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(ws.hostSelected,ws.deviceSelected,320*sizeof(Triple),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(ws.hostIndices,ws.deviceIndices,5*sizeof(int),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaMemcpyAsync(ws.hostSummary,ws.deviceSummary,sizeof(unsigned long long),cudaMemcpyDeviceToHost,ws.stream));
+    FLIP_CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    FLIP_CHECK(cudaEventElapsedTime(milliseconds,ws.start,ws.stop));
+    std::memcpy(winners,ws.hostSelected,320*sizeof(Triple));
+    std::memcpy(indices,ws.hostIndices,5*sizeof(int));
+    *summary=*ws.hostSummary;
     #undef FLIP_CHECK
     return 0;
 }

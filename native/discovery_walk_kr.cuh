@@ -12,11 +12,11 @@ constexpr int wideBytes=64*(256+64);
 
 template<int P,bool Reduced> __device__ __forceinline__ int rem(int x){
     if constexpr(Reduced)return residuePos<P>(unsigned(x));
-    else return x%P;
+    else return residue<P>(x);
 }
 // Reduced: every coordinate of the sum lies in [0, P), so each remainder below has a
-// nonnegative dividend and equals the two-instruction residue. Other sums keep the
-// original arithmetic, which truncates toward zero.
+// nonnegative dividend and equals the two-instruction residue. Unreduced sums normalize
+// into [0, P) via residue<P> so byte packing and inverses never see negative remainders.
 template<int P,bool Wide,bool Reduced> __device__ __noinline__ int eliminate(Sum &s,int n,int lane,int freeAxis,
         int start,bool grouped,unsigned char *scratch,int &size){
     constexpr int width=Wide?64:10,row=Wide?320:288;

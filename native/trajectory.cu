@@ -392,8 +392,8 @@ extern "C" EXPORT int trajectory_refine(int rank, int steps, int lanes,
     cudaStream_t stream = ws.stream;
     size_t bytes = size_t(lanes)*rank*48*sizeof(double);
     size_t shared = 2*rank*48*sizeof(double);
-    if (rank == 64 && !ws.setMaxSmem) {
-        CHECK(cudaFuncSetAttribute(solve<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(shared)));
+    if (rank > 48 && !ws.setMaxSmem) {
+        CHECK(cudaFuncSetAttribute(solve<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(2*64*48*sizeof(double))));
         ws.setMaxSmem = true;
     }
     size_t need = sizeof(Lane)*lanes + bytes + 16*lanes;

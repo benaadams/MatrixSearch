@@ -57,8 +57,8 @@ __global__ void blockScores(const int* f,const int* r,int products,int jump,int 
         miss+=v!=0 && target; extra+=v!=0 && !target;
         sq+=(long long)v*v;
     }
-    miss=__reduce_add_sync(0xffffffffu,miss);
-    extra=__reduce_add_sync(0xffffffffu,extra);
+    miss=warpReduceAdd(miss);
+    extra=warpReduceAdd(extra);
     #pragma unroll
     for(int d=16;d>0;d>>=1)sq+=__shfl_xor_sync(0xffffffffu,sq,d);
     __shared__ long long sum[3][8];
@@ -79,32 +79,41 @@ extern "C" EXPORT int rank_blocks(const int* f,const int* r,int products,int d,i
         (unsigned)a>=4096||(unsigned)b>=4096||count<0||count>2048||
         (count?(!ids||!scores):!halves))return -1;
     for(int i=0;i<2*count;i++)if((unsigned)ids[i]>=15625)return -2;
+    struct BlocksWs {
+        Buffer<int> g,e,batch;
+        Buffer<long long> out;
+        cudaStream_t stream=nullptr;
+        cudaEvent_t begin=nullptr,end=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,BlocksWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Buffer<int> g,e,batch;
-    static Buffer<long long> out;
-    static cudaStream_t stream=nullptr;
-    static cudaEvent_t begin=nullptr,end=nullptr;
-    if(!stream)CHECK_CUDA(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    if(!begin)CHECK_CUDA(cudaEventCreate(&begin));
-    if(!end)CHECK_CUDA(cudaEventCreate(&end));
-    CHECK_CUDA(g.allocate(products*48));CHECK_CUDA(e.allocate(4096));
-    CHECK_CUDA(batch.allocate(count?2*count:3*31250));
-    if(count){CHECK_CUDA(out.allocate(3*count));}
-    CHECK_CUDA(cudaEventRecord(begin,stream));
-    CHECK_CUDA(cudaMemcpyAsync(g.data,f,products*48*sizeof(int),cudaMemcpyHostToDevice,stream));
-    CHECK_CUDA(cudaMemcpyAsync(e.data,r,4096*sizeof(int),cudaMemcpyHostToDevice,stream));
+    int device;
+    CHECK_CUDA(cudaGetDevice(&device));
+    BlocksWs& ws=workspaces[device];
+    if(!ws.stream)CHECK_CUDA(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.begin)CHECK_CUDA(cudaEventCreate(&ws.begin));
+    if(!ws.end)CHECK_CUDA(cudaEventCreate(&ws.end));
+    CHECK_CUDA(ws.g.allocate(products*48));CHECK_CUDA(ws.e.allocate(4096));
+    CHECK_CUDA(ws.batch.allocate(count?2*count:3*31250));
+    if(count){CHECK_CUDA(ws.out.allocate(3*count));}
+    cudaStream_t stream=ws.stream;
+    RankDrain drain{stream};
+    CHECK_CUDA(cudaEventRecord(ws.begin,stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.g.data,f,products*48*sizeof(int),cudaMemcpyHostToDevice,stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.e.data,r,4096*sizeof(int),cudaMemcpyHostToDevice,stream));
     if(count){
-        CHECK_CUDA(cudaMemcpyAsync(batch.data,ids,2*count*sizeof(int),cudaMemcpyHostToDevice,stream));
-        blockScores<<<count,256,0,stream>>>(g.data,e.data,products,jump,a,batch.data,out.data);
+        CHECK_CUDA(cudaMemcpyAsync(ws.batch.data,ids,2*count*sizeof(int),cudaMemcpyHostToDevice,stream));
+        blockScores<<<count,256,0,stream>>>(ws.g.data,ws.e.data,products,jump,a,ws.batch.data,ws.out.data);
         CHECK_CUDA(cudaGetLastError());
-        CHECK_CUDA(cudaMemcpyAsync(scores,out.data,3*count*sizeof(long long),cudaMemcpyDeviceToHost,stream));
+        CHECK_CUDA(cudaMemcpyAsync(scores,ws.out.data,3*count*sizeof(long long),cudaMemcpyDeviceToHost,stream));
     }else{
-        blockHalves<<<(31250+255)/256,256,0,stream>>>(g.data,e.data,products,d,jump,a,b,batch.data);
+        blockHalves<<<(31250+255)/256,256,0,stream>>>(ws.g.data,ws.e.data,products,d,jump,a,b,ws.batch.data);
         CHECK_CUDA(cudaGetLastError());
-        CHECK_CUDA(cudaMemcpyAsync(halves,batch.data,3*31250*sizeof(int),cudaMemcpyDeviceToHost,stream));
+        CHECK_CUDA(cudaMemcpyAsync(halves,ws.batch.data,3*31250*sizeof(int),cudaMemcpyDeviceToHost,stream));
     }
-    CHECK_CUDA(cudaEventRecord(end,stream));CHECK_CUDA(cudaStreamSynchronize(stream));
-    CHECK_CUDA(cudaEventElapsedTime(ms,begin,end));
+    CHECK_CUDA(cudaEventRecord(ws.end,stream));CHECK_CUDA(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
+    CHECK_CUDA(cudaEventElapsedTime(ms,ws.begin,ws.end));
     return 0;
 }

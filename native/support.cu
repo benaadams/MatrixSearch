@@ -1,6 +1,8 @@
 #include "export.h"
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <map>
+#include <mutex>
 using U=unsigned long long;
 struct Word {U a,b;};
 __device__ __forceinline__ Word plus3(Word x,Word y){
@@ -54,7 +56,8 @@ __global__ void metrics(const Word* __restrict__ table,const unsigned char* __re
  Word x={lx.x,lx.y},y={ly.x,ly.y};
  int w=__popcll((x.a^y.b)|(x.b^y.a)),d=4*int(__ldg(ranks+id))-w;
  // Warp-aggregate positive d counts/sums to cut global atomic traffic up to 32x.
- unsigned active=__activemask();
+ static_assert(D % 32 == 0, "D must be a multiple of 32 for full-warp ballot/shuffle");
+ constexpr unsigned active=0xffffffffu;
  unsigned posMask=__ballot_sync(active,d>0);
  if(posMask){
     int sumD=d>0?d:0;
@@ -191,50 +194,65 @@ __global__ void inclusion(const Word* __restrict__ in,const Word* __restrict__ o
 static int scan_support(Word* source,int rows,int* res,int axis,int step,bool shear){
  // step=0 refreshes one leg. step=1 or 2 compares another leg
  // against the cached active products. A negative axis disables caching.
- static Word* cache=nullptr;
- static int sizes[3]={0,0,0};
- static unsigned char* ranks=nullptr;
- static Word *input=nullptr,*table=nullptr;static int* out=nullptr;
- static cudaStream_t stream=nullptr;
+ struct SupportWorkspace {
+   Word* cache=nullptr;
+   int sizes[3]={0,0,0};
+   unsigned char* ranks=nullptr;
+   Word *input=nullptr,*table=nullptr;
+   int* out=nullptr;
+   cudaStream_t stream=nullptr;
+ };
+ struct SupportDrain { cudaStream_t s; ~SupportDrain(){ if(s) cudaStreamSynchronize(s); } };
  if(!source||!res||rows>128||rows<1)return -1;
  if(axis< -1||axis>2||step<0||step>2||(axis<0&&step)||(axis>=0&&rows>16))return -2;
- if(!stream)CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
- if(axis>=0&&!cache)CHECK(cudaMalloc(&cache,3*16*16385*sizeof(Word)));
- Word* list=axis<0?nullptr:cache+axis*16*16385;
- if(!ranks){
+ static std::mutex gate;
+ static std::map<int,SupportWorkspace> workspaces;
+ std::lock_guard<std::mutex> lock(gate);
+ int device;
+ CHECK(cudaGetDevice(&device));
+ SupportWorkspace& ws=workspaces[device];
+ if(step && ws.sizes[axis]!=rows)return -3;
+ if(!ws.stream)CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+ if(axis>=0&&!ws.cache)CHECK(cudaMalloc(&ws.cache,3*16*16385*sizeof(Word)));
+ if(!ws.input)CHECK(cudaMalloc(&ws.input,128*16*sizeof(Word)));
+ if(!ws.table)CHECK(cudaMalloc(&ws.table,2*N*128*sizeof(Word)));
+ if(!ws.out)CHECK(cudaMalloc(&ws.out,(1694*128)*sizeof(int)));
+ Word* list=axis<0?nullptr:ws.cache+axis*16*16385;
+ SupportDrain drain{ws.stream};
+ if(!ws.ranks){
    unsigned char* built=nullptr;
    CHECK(cudaMalloc(&built,D));
-   CHECK(cudaMalloc(&input,128*16*sizeof(Word)));
-   CHECK(cudaMalloc(&table,2*N*128*sizeof(Word)));
-   CHECK(cudaMalloc(&out,(1694*128)*sizeof(int)));
-   initialize<<<(D+255)/256,256,0,stream>>>(built);
-   CHECK(cudaGetLastError());
-   ranks=built;
+   initialize<<<(D+255)/256,256,0,ws.stream>>>(built);
+   cudaError_t rc=cudaGetLastError();
+   if(rc==cudaSuccess)rc=cudaStreamSynchronize(ws.stream);
+   if(rc!=cudaSuccess){cudaFree(built);return int(rc);}
+   ws.ranks=built;
  }
- CHECK(cudaMemcpyAsync(input,source,rows*16*sizeof(Word),cudaMemcpyHostToDevice,stream));
+ CHECK(cudaMemcpyAsync(ws.input,source,rows*16*sizeof(Word),cudaMemcpyHostToDevice,ws.stream));
  const int bytes=(shear?1694:1506)*rows*sizeof(int);
- CHECK(cudaMemsetAsync(out,0,bytes,stream));
+ CHECK(cudaMemsetAsync(ws.out,0,bytes,ws.stream));
  if(step){
-    if(sizes[axis]!=rows)return -3;
-    inclusion<<<dim3(256,rows),64,0,stream>>>(input,list,out,step);
+    inclusion<<<dim3(256,rows),64,0,ws.stream>>>(ws.input,list,ws.out,step);
     CHECK(cudaGetLastError());
-    CHECK(cudaMemcpyAsync(res,out,1506*rows*sizeof(int),cudaMemcpyDeviceToHost,stream));
-    CHECK(cudaStreamSynchronize(stream));
+    CHECK(cudaMemcpyAsync(res,ws.out,1506*rows*sizeof(int),cudaMemcpyDeviceToHost,ws.stream));
+    CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
     return 0;
  }
- prepare<<<(N*2*rows+255)/256,256,0,stream>>>(input,table,rows);
+ prepare<<<(N*2*rows+255)/256,256,0,ws.stream>>>(ws.input,ws.table,rows);
  CHECK(cudaGetLastError());
  if(list){
-    sizes[axis]=0;
-    CHECK(cudaMemset2DAsync(list,16385*sizeof(Word),0,sizeof(Word),rows,stream));
-    if(shear)metrics<true,true><<<dim3((D+255)/256,rows),256,0,stream>>>(table,ranks,out,list);
-    else metrics<true><<<dim3((D+255)/256,rows),256,0,stream>>>(table,ranks,out,list);
- }else if(shear)metrics<false,true><<<dim3((D+255)/256,rows),256,0,stream>>>(table,ranks,out,nullptr);
- else metrics<false><<<dim3((D+255)/256,rows),256,0,stream>>>(table,ranks,out,nullptr);
+    ws.sizes[axis]=0;
+    CHECK(cudaMemset2DAsync(list,16385*sizeof(Word),0,sizeof(Word),rows,ws.stream));
+    if(shear)metrics<true,true><<<dim3((D+255)/256,rows),256,0,ws.stream>>>(ws.table,ws.ranks,ws.out,list);
+    else metrics<true><<<dim3((D+255)/256,rows),256,0,ws.stream>>>(ws.table,ws.ranks,ws.out,list);
+ }else if(shear)metrics<false,true><<<dim3((D+255)/256,rows),256,0,ws.stream>>>(ws.table,ws.ranks,ws.out,nullptr);
+ else metrics<false><<<dim3((D+255)/256,rows),256,0,ws.stream>>>(ws.table,ws.ranks,ws.out,nullptr);
  CHECK(cudaGetLastError());
- CHECK(cudaMemcpyAsync(res,out,bytes,cudaMemcpyDeviceToHost,stream));
- CHECK(cudaStreamSynchronize(stream));
- if(list)sizes[axis]=rows;
+ CHECK(cudaMemcpyAsync(res,ws.out,bytes,cudaMemcpyDeviceToHost,ws.stream));
+ CHECK(cudaStreamSynchronize(ws.stream));
+ drain.s=nullptr;
+ if(list)ws.sizes[axis]=rows;
  return 0;
 }
 

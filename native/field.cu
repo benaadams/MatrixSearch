@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstring>
+#include <map>
 
 namespace {
 using byte = unsigned char;
@@ -132,6 +133,7 @@ __device__ void minorSolve(const int * __restrict__ offset, const int * __restri
             }
             filled = __shfl_sync(0xffffffffu, filled, 0);
         }
+        __syncwarp();
         for(int i = lane; i < filled; i += 32) error[row[i]] |= 0x80u;
         __syncwarp();
         if(!lane && filled > 0 && filled < n && k > 0){
@@ -213,7 +215,8 @@ __device__ void minorSolve(const int * __restrict__ offset, const int * __restri
         unsigned high = n > 32 ? __ballot_sync(0xffffffffu, lane + 32 >= r && lane + 32 < n && a[(lane + 32) * MinorStride + j]) : 0u;
         int h = low ? __ffs(low) - 1 : high ? __ffs(high) + 31 : n;
         if(h < n){
-            int scale = invMod<P>(a[h * MinorStride + j]);
+            int scale = __shfl_sync(0xffffffffu, lane == 0 ? invMod<P>(a[h * MinorStride + j]) : 0, 0);
+            __syncwarp();
             uint64_t sRow = mulRow<P>(scale);
             // Scale pivot row and simultaneously build a 48-bit mask of nonzero columns > j.
             int c0 = j + lane;
@@ -717,7 +720,7 @@ __global__ void __launch_bounds__(512, 2) votes_fused_shared_minor(
                 for(int i = warp; i < n; i += sides){
                     if(i == r) continue;
                     byte *ai = a + i * SharedMinorStride;
-                    int entry = ai[j];
+                    int entry = __shfl_sync(0xffffffffu, lane == 0 ? int(ai[j]) : 0, 0);
                     if(!entry) continue;
                     uint64_t mRow = mulRow<P>(P - entry);
                     for(int cc = j + lane; cc < totalCols; cc += 32){
@@ -727,9 +730,11 @@ __global__ void __launch_bounds__(512, 2) votes_fused_shared_minor(
                     }
                 }
             }
-            __syncthreads();
             r++;
         }
+        // Always synchronize before the next column so warp 0 cannot overwrite
+        // sharedMeta[0] while another warp is still reading it on an empty pivot column.
+        __syncthreads();
     }
 
     if(!activeWarp) return;
@@ -912,7 +917,12 @@ __global__ void __launch_bounds__(BlockThreads, MinBlocks) compact_top_distinct_
                     if(k < warpId) wOff += c;
                     totalInChunk += c;
                 }
-                if(totalInChunk == 0) continue;
+                if(totalInChunk == 0){
+                    // Synchronize before starting the next chunk so fast warps cannot
+                    // overwrite warpCounts while slower warps are still reading it.
+                    __syncthreads();
+                    continue;
+                }
                 seen += totalInChunk;
 
                 if(rawMatch){
@@ -1018,12 +1028,10 @@ struct PersistentWorkspace {
     cudaEvent_t start = nullptr, stop = nullptr, uploadDone = nullptr, auxDone = nullptr;
 
     int ensure(size_t devBytes, size_t hostBytes, bool needEvents){
-        if(!stream){
-            TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            TRY(cudaStreamCreateWithFlags(&auxStream, cudaStreamNonBlocking));
-            TRY(cudaEventCreateWithFlags(&uploadDone, cudaEventDisableTiming));
-            TRY(cudaEventCreateWithFlags(&auxDone, cudaEventDisableTiming));
-        }
+        if(!stream) TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        if(!auxStream) TRY(cudaStreamCreateWithFlags(&auxStream, cudaStreamNonBlocking));
+        if(!uploadDone) TRY(cudaEventCreateWithFlags(&uploadDone, cudaEventDisableTiming));
+        if(!auxDone) TRY(cudaEventCreateWithFlags(&auxDone, cudaEventDisableTiming));
         if(devBytes > d_cap){
             size_t next = devBytes < (16ULL << 20) ? (16ULL << 20) : devBytes + (devBytes >> 2);
             if(d_mem){ cudaFree(d_mem); d_mem = nullptr; d_cap = 0; }
@@ -1036,15 +1044,23 @@ struct PersistentWorkspace {
             TRY(cudaMallocHost(&h_pin, next));
             h_cap = next;
         }
-        if(needEvents && !start){
-            TRY(cudaEventCreate(&start));
-            TRY(cudaEventCreate(&stop));
+        if(needEvents){
+            if(!start) TRY(cudaEventCreate(&start));
+            if(!stop) TRY(cudaEventCreate(&stop));
         }
         return 0;
     }
 };
 
-thread_local PersistentWorkspace tlsWorkspace;
+struct StreamDrain {
+    cudaStream_t s0, s1;
+    ~StreamDrain(){
+        if(s0) cudaStreamSynchronize(s0);
+        if(s1) cudaStreamSynchronize(s1);
+    }
+};
+
+thread_local std::map<int, PersistentWorkspace> tlsWorkspaces;
 
 int validate_batch(
         int count, const int *primes, const int *rowsArr, const int *colsArr,
@@ -1297,39 +1313,44 @@ extern "C" EXPORT int field_modes_batch(
     size_t totalDevBytes = alignedUpload + downloadBytes;
     size_t stageBytes = uploadBytes > downloadBytes ? uploadBytes : downloadBytes;
 
-    int rc = tlsWorkspace.ensure(totalDevBytes, stageBytes, ms != nullptr);
+    int device;
+    TRY(cudaGetDevice(&device));
+    PersistentWorkspace &ws = tlsWorkspaces[device];
+    int rc = ws.ensure(totalDevBytes, stageBytes, ms != nullptr);
     if(rc != 0) return rc;
 
-    auto d_descs = reinterpret_cast<const SystemDesc*>(tlsWorkspace.d_mem);
-    auto d_offBase = reinterpret_cast<const int*>(tlsWorkspace.d_mem + descBytes);
-    auto d_termBase = reinterpret_cast<const int*>(tlsWorkspace.d_mem + descBytes + offBytes);
-    auto d_rhsBase = tlsWorkspace.d_mem + rhsOff;
-    auto d_scoreBase = reinterpret_cast<int*>(tlsWorkspace.d_mem + alignedUpload);
-    auto d_deltaBase = tlsWorkspace.d_mem + alignedUpload + scoreBytes;
+    auto d_descs = reinterpret_cast<const SystemDesc*>(ws.d_mem);
+    auto d_offBase = reinterpret_cast<const int*>(ws.d_mem + descBytes);
+    auto d_termBase = reinterpret_cast<const int*>(ws.d_mem + descBytes + offBytes);
+    auto d_rhsBase = ws.d_mem + rhsOff;
+    auto d_scoreBase = reinterpret_cast<int*>(ws.d_mem + alignedUpload);
+    auto d_deltaBase = ws.d_mem + alignedUpload + scoreBytes;
 
-    auto h_descs = reinterpret_cast<SystemDesc*>(tlsWorkspace.h_pin);
+    auto h_descs = reinterpret_cast<SystemDesc*>(ws.h_pin);
     FusedPlan plan = build_fused_plan(count, primes, rowsArr, colsArr, sidesArr, trialsArr, passesArr, seeds,
         allOffsets, d_offBase, d_termBase, d_rhsBase, d_scoreBase, d_deltaBase, h_descs);
 
-    std::memcpy(tlsWorkspace.h_pin + descBytes, allOffsets, offBytes);
-    if(termBytes) std::memcpy(tlsWorkspace.h_pin + descBytes + offBytes, allTerms, termBytes);
-    std::memcpy(tlsWorkspace.h_pin + rhsOff, allRhs, totalRhsBytes);
+    std::memcpy(ws.h_pin + descBytes, allOffsets, offBytes);
+    if(termBytes) std::memcpy(ws.h_pin + descBytes + offBytes, allTerms, termBytes);
+    std::memcpy(ws.h_pin + rhsOff, allRhs, totalRhsBytes);
 
-    cudaStream_t stream = tlsWorkspace.stream;
-    TRY(cudaMemcpyAsync(tlsWorkspace.d_mem, tlsWorkspace.h_pin, uploadBytes, cudaMemcpyHostToDevice, stream));
+    cudaStream_t stream = ws.stream;
+    StreamDrain drain{stream, ws.auxStream};
+    TRY(cudaMemcpyAsync(ws.d_mem, ws.h_pin, uploadBytes, cudaMemcpyHostToDevice, stream));
 
-    if(ms) TRY(cudaEventRecord(tlsWorkspace.start, stream));
+    if(ms) TRY(cudaEventRecord(ws.start, stream));
 
-    rc = launch_fused_plan(plan, d_descs, stream, tlsWorkspace.auxStream, tlsWorkspace.uploadDone, tlsWorkspace.auxDone);
+    rc = launch_fused_plan(plan, d_descs, stream, ws.auxStream, ws.uploadDone, ws.auxDone);
     if(rc != 0) return rc;
 
-    if(ms) TRY(cudaEventRecord(tlsWorkspace.stop, stream));
-    TRY(cudaMemcpyAsync(tlsWorkspace.h_pin, tlsWorkspace.d_mem + alignedUpload, downloadBytes, cudaMemcpyDeviceToHost, stream));
+    if(ms) TRY(cudaEventRecord(ws.stop, stream));
+    TRY(cudaMemcpyAsync(ws.h_pin, ws.d_mem + alignedUpload, downloadBytes, cudaMemcpyDeviceToHost, stream));
     TRY(cudaStreamSynchronize(stream));
-    if(ms) TRY(cudaEventElapsedTime(ms, tlsWorkspace.start, tlsWorkspace.stop));
+    drain.s0 = drain.s1 = nullptr;
+    if(ms) TRY(cudaEventElapsedTime(ms, ws.start, ws.stop));
 
-    std::memcpy(allScores, tlsWorkspace.h_pin, scoreBytes);
-    std::memcpy(allDelta, tlsWorkspace.h_pin + scoreBytes, totalDeltaBytes);
+    std::memcpy(allScores, ws.h_pin, scoreBytes);
+    std::memcpy(allDelta, ws.h_pin + scoreBytes, totalDeltaBytes);
     return 0;
 }
 
@@ -1364,26 +1385,29 @@ extern "C" EXPORT int field_modes_top(
     size_t totalDevBytes = rawEnd + downloadBytes;
     size_t stageBytes = uploadBytes > downloadBytes ? uploadBytes : downloadBytes;
 
-    int rc = tlsWorkspace.ensure(totalDevBytes, stageBytes, ms != nullptr);
+    int device;
+    TRY(cudaGetDevice(&device));
+    PersistentWorkspace &ws = tlsWorkspaces[device];
+    int rc = ws.ensure(totalDevBytes, stageBytes, ms != nullptr);
     if(rc != 0) return rc;
 
-    auto d_descs = reinterpret_cast<const SystemDesc*>(tlsWorkspace.d_mem);
-    auto d_meta = reinterpret_cast<const SideMeta*>(tlsWorkspace.d_mem + descBytes);
-    auto d_offBase = reinterpret_cast<const int*>(tlsWorkspace.d_mem + descBytes + metaBytes);
-    auto d_termBase = reinterpret_cast<const int*>(tlsWorkspace.d_mem + descBytes + metaBytes + offBytes);
-    auto d_rhsBase = tlsWorkspace.d_mem + rhsOff;
-    auto d_rawScores = reinterpret_cast<int*>(tlsWorkspace.d_mem + alignedUpload);
-    auto d_rawDelta = tlsWorkspace.d_mem + alignedUpload + rawScoreBytes;
+    auto d_descs = reinterpret_cast<const SystemDesc*>(ws.d_mem);
+    auto d_meta = reinterpret_cast<const SideMeta*>(ws.d_mem + descBytes);
+    auto d_offBase = reinterpret_cast<const int*>(ws.d_mem + descBytes + metaBytes);
+    auto d_termBase = reinterpret_cast<const int*>(ws.d_mem + descBytes + metaBytes + offBytes);
+    auto d_rhsBase = ws.d_mem + rhsOff;
+    auto d_rawScores = reinterpret_cast<int*>(ws.d_mem + alignedUpload);
+    auto d_rawDelta = ws.d_mem + alignedUpload + rawScoreBytes;
 
-    auto d_topCounts = reinterpret_cast<int*>(tlsWorkspace.d_mem + rawEnd);
-    auto d_topScores = reinterpret_cast<int*>(tlsWorkspace.d_mem + rawEnd + topCountBytes);
-    auto d_topDelta = tlsWorkspace.d_mem + rawEnd + topCountBytes + topScoreBytes;
+    auto d_topCounts = reinterpret_cast<int*>(ws.d_mem + rawEnd);
+    auto d_topScores = reinterpret_cast<int*>(ws.d_mem + rawEnd + topCountBytes);
+    auto d_topDelta = ws.d_mem + rawEnd + topCountBytes + topScoreBytes;
 
-    auto h_descs = reinterpret_cast<SystemDesc*>(tlsWorkspace.h_pin);
+    auto h_descs = reinterpret_cast<SystemDesc*>(ws.h_pin);
     FusedPlan plan = build_fused_plan(count, primes, rowsArr, colsArr, sidesArr, trialsArr, passesArr, seeds,
         allOffsets, d_offBase, d_termBase, d_rhsBase, d_rawScores, d_rawDelta, h_descs);
 
-    auto *h_meta = reinterpret_cast<SideMeta*>(tlsWorkspace.h_pin + descBytes);
+    auto *h_meta = reinterpret_cast<SideMeta*>(ws.h_pin + descBytes);
     size_t rawScoreCur = 0, rawDeltaCur = 0, topScoreCur = 0, topDeltaCur = 0, sideIdx = 0;
     for(int s = 0; s < count; s++){
         int rows = rowsArr[s], cols = colsArr[s], sides = sidesArr[s], trials = trialsArr[s], keep = keepArr[s];
@@ -1407,16 +1431,17 @@ extern "C" EXPORT int field_modes_top(
         rawDeltaCur += blocks * size_t(cols);
     }
 
-    std::memcpy(tlsWorkspace.h_pin + descBytes + metaBytes, allOffsets, offBytes);
-    if(termBytes) std::memcpy(tlsWorkspace.h_pin + descBytes + metaBytes + offBytes, allTerms, termBytes);
-    std::memcpy(tlsWorkspace.h_pin + rhsOff, allRhs, totalRhsBytes);
+    std::memcpy(ws.h_pin + descBytes + metaBytes, allOffsets, offBytes);
+    if(termBytes) std::memcpy(ws.h_pin + descBytes + metaBytes + offBytes, allTerms, termBytes);
+    std::memcpy(ws.h_pin + rhsOff, allRhs, totalRhsBytes);
 
-    cudaStream_t stream = tlsWorkspace.stream;
-    TRY(cudaMemcpyAsync(tlsWorkspace.d_mem, tlsWorkspace.h_pin, uploadBytes, cudaMemcpyHostToDevice, stream));
+    cudaStream_t stream = ws.stream;
+    StreamDrain drain{stream, ws.auxStream};
+    TRY(cudaMemcpyAsync(ws.d_mem, ws.h_pin, uploadBytes, cudaMemcpyHostToDevice, stream));
 
-    if(ms) TRY(cudaEventRecord(tlsWorkspace.start, stream));
+    if(ms) TRY(cudaEventRecord(ws.start, stream));
 
-    rc = launch_fused_plan(plan, d_descs, stream, tlsWorkspace.auxStream, tlsWorkspace.uploadDone, tlsWorkspace.auxDone);
+    rc = launch_fused_plan(plan, d_descs, stream, ws.auxStream, ws.uploadDone, ws.auxDone);
     if(rc != 0) return rc;
 
     if(totalSides <= 32){
@@ -1428,14 +1453,15 @@ extern "C" EXPORT int field_modes_top(
     }
     TRY(cudaGetLastError());
 
-    if(ms) TRY(cudaEventRecord(tlsWorkspace.stop, stream));
-    TRY(cudaMemcpyAsync(tlsWorkspace.h_pin, tlsWorkspace.d_mem + rawEnd, downloadBytes, cudaMemcpyDeviceToHost, stream));
+    if(ms) TRY(cudaEventRecord(ws.stop, stream));
+    TRY(cudaMemcpyAsync(ws.h_pin, ws.d_mem + rawEnd, downloadBytes, cudaMemcpyDeviceToHost, stream));
     TRY(cudaStreamSynchronize(stream));
-    if(ms) TRY(cudaEventElapsedTime(ms, tlsWorkspace.start, tlsWorkspace.stop));
+    drain.s0 = drain.s1 = nullptr;
+    if(ms) TRY(cudaEventElapsedTime(ms, ws.start, ws.stop));
 
-    std::memcpy(outCounts, tlsWorkspace.h_pin, topCountBytes);
-    std::memcpy(outScores, tlsWorkspace.h_pin + topCountBytes, topScoreBytes);
-    std::memcpy(outDelta, tlsWorkspace.h_pin + topCountBytes + topScoreBytes, topDeltaBytes);
+    std::memcpy(outCounts, ws.h_pin, topCountBytes);
+    std::memcpy(outScores, ws.h_pin + topCountBytes, topScoreBytes);
+    std::memcpy(outDelta, ws.h_pin + topCountBytes + topScoreBytes, topDeltaBytes);
     return 0;
 }
 

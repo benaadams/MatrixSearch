@@ -1,11 +1,22 @@
 #include "export.h"
 #include <cuda_runtime.h>
+#include <map>
 #include <mutex>
 #include <cstring>
 
 // One warp per output coordinate of a leg. The signed input sums to
 // zero modulo two. Every move preserves this invariant.
 namespace {
+__device__ __forceinline__ int warpReduceAdd(int v) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu, v);
+#else
+    #pragma unroll
+    for (int off = 16; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+#endif
+}
+struct ScaledDrain { cudaStream_t s; ~ScaledDrain() { if (s) cudaStreamSynchronize(s); } };
 // A warp affects at most 256 equations. Base 512 makes the three
 // failure counts lexicographic even when their differences have opposite signs.
 template<bool Precision>
@@ -150,9 +161,9 @@ __global__ void repair(signed char* __restrict__ batch,int* __restrict__ scores,
                 }
             }
         }
-        a=__reduce_add_sync(0xffffffffu,a);
-        b=__reduce_add_sync(0xffffffffu,b);
-        c=__reduce_add_sync(0xffffffffu,c);
+        a=warpReduceAdd(a);
+        b=warpReduceAdd(b);
+        c=warpReduceAdd(c);
         int delta=max(max(a,b),c)<=0?0:(c>max(a,b)?high:(a>b?step:-step));
         if(delta){
             if(!l)f[u]=((f[u]+delta+q)&mask)-q;
@@ -175,8 +186,8 @@ __global__ void repair(signed char* __restrict__ batch,int* __restrict__ scores,
         if constexpr(population){lo+=(v&3)!=0;mid+=(v&7)!=0;}
     }
     if constexpr(population){
-        lo=__reduce_add_sync(0xffffffffu,lo);
-        mid=__reduce_add_sync(0xffffffffu,mid);
+        lo=warpReduceAdd(lo);
+        mid=warpReduceAdd(mid);
         if(!l){
             if(lo)atomicAdd(&fail4,lo);
             if(mid)atomicAdd(&fail8,mid);
@@ -188,7 +199,7 @@ __global__ void repair(signed char* __restrict__ batch,int* __restrict__ scores,
             if(!any)bad+=8192;
         }
     }
-    bad=__reduce_add_sync(0xffffffffu,bad);
+    bad=warpReduceAdd(bad);
     if(!l && bad)atomicAdd(&total,bad);
     for(int j=t;j<n;j+=512)x[j]=f[j];
     __syncthreads();
@@ -206,29 +217,37 @@ __global__ void repair(signed char* __restrict__ batch,int* __restrict__ scores,
 extern "C" EXPORT int scaled_repair(signed char* data,int* result,int r,int count,int q,int sweeps,int seed,float* ms){
     if(!data||!result||!ms||r<1||r>64||count<1||count>4096||(q!=2&&q!=4&&q!=8)||sweeps<0||sweeps>16||seed<0)
         return int(cudaErrorInvalidValue);
+    struct RepairWs {
+        signed char* buffer=nullptr;
+        int *scores=nullptr,*hScores=nullptr;
+        cudaStream_t stream=nullptr;
+        cudaEvent_t start=nullptr,end=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,RepairWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static signed char* buffer=nullptr;
-    static int *scores=nullptr,*hScores=nullptr;
-    static cudaStream_t stream=nullptr;
-    static cudaEvent_t start=nullptr,end=nullptr;
-    if(!stream)CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    if(!buffer)CHECK(cudaMalloc(&buffer,4096*64*48));
-    if(!scores)CHECK(cudaMalloc(&scores,4096*sizeof(int)));
-    if(!hScores)CHECK(cudaMallocHost(&hScores,4096*sizeof(int)));
-    if(!start)CHECK(cudaEventCreate(&start));
-    if(!end)CHECK(cudaEventCreate(&end));
+    int device;
+    CHECK(cudaGetDevice(&device));
+    RepairWs& ws=workspaces[device];
+    if(!ws.stream)CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.buffer)CHECK(cudaMalloc(&ws.buffer,4096*64*48));
+    if(!ws.scores)CHECK(cudaMalloc(&ws.scores,4096*sizeof(int)));
+    if(!ws.hScores)CHECK(cudaMallocHost(&ws.hScores,4096*sizeof(int)));
+    if(!ws.start)CHECK(cudaEventCreate(&ws.start));
+    if(!ws.end)CHECK(cudaEventCreate(&ws.end));
+    ScaledDrain drain{ws.stream};
     size_t bytes=size_t(count)*r*48;
-    CHECK(cudaMemcpyAsync(buffer,data,bytes,cudaMemcpyHostToDevice,stream));
-    CHECK(cudaEventRecord(start,stream));
-    repair<false><<<count,512,0,stream>>>(buffer,scores,r,q,sweeps,seed%r,nullptr,nullptr,0,0,nullptr);
+    CHECK(cudaMemcpyAsync(ws.buffer,data,bytes,cudaMemcpyHostToDevice,ws.stream));
+    CHECK(cudaEventRecord(ws.start,ws.stream));
+    repair<false><<<count,512,0,ws.stream>>>(ws.buffer,ws.scores,r,q,sweeps,seed%r,nullptr,nullptr,0,0,nullptr);
     CHECK(cudaGetLastError());
-    CHECK(cudaEventRecord(end,stream));
-    CHECK(cudaMemcpyAsync(data,buffer,bytes,cudaMemcpyDeviceToHost,stream));
-    CHECK(cudaMemcpyAsync(hScores,scores,count*sizeof(int),cudaMemcpyDeviceToHost,stream));
-    CHECK(cudaStreamSynchronize(stream));
-    CHECK(cudaEventElapsedTime(ms,start,end));
-    std::memcpy(result,hScores,count*sizeof(int));
+    CHECK(cudaEventRecord(ws.end,ws.stream));
+    CHECK(cudaMemcpyAsync(data,ws.buffer,bytes,cudaMemcpyDeviceToHost,ws.stream));
+    CHECK(cudaMemcpyAsync(ws.hScores,ws.scores,count*sizeof(int),cudaMemcpyDeviceToHost,ws.stream));
+    CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    CHECK(cudaEventElapsedTime(ms,ws.start,ws.end));
+    std::memcpy(result,ws.hScores,count*sizeof(int));
     return 0;
 }
 
@@ -283,46 +302,54 @@ extern "C" EXPORT int scaled_population_coupled(signed char* data,int* plan,int*
     if(coupled < -1 || coupled>=templates || !data||!plan||!result||!ms||rank<2||rank>64||count<1||count>4096||templates<1||templates>count||
        cuts<0||cuts>count||(q!=2&&q!=4&&q!=8)||sweeps<0||sweeps>16||seed<0)return int(cudaErrorInvalidValue);
     for(int i=0;i<count;i++)if(plan[i]<0||plan[i]>=templates)return int(cudaErrorInvalidValue);
+    struct PopWs {
+        signed char *buffer=nullptr,*input=nullptr;
+        int *scores=nullptr,*indices=nullptr;
+        unsigned long long* merit=nullptr;
+        Winner *selected=nullptr,*host=nullptr;
+        cudaEvent_t start=nullptr,end=nullptr;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,PopWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static signed char *buffer=nullptr,*input=nullptr;
-    static int *scores=nullptr,*indices=nullptr;
-    static unsigned long long* merit=nullptr;
-    static Winner *selected=nullptr,*host=nullptr;
-    static cudaEvent_t start=nullptr,end=nullptr;
-    static cudaStream_t stream=nullptr;
-    if(!stream)CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    if(!buffer)CHECK(cudaMalloc(&buffer,4096*64*48));
-    if(!input)CHECK(cudaMalloc(&input,4096*64*48));
-    if(!indices)CHECK(cudaMalloc(&indices,4096*sizeof(int)));
-    if(!scores)CHECK(cudaMalloc(&scores,4096*sizeof(int)));
-    if(!merit)CHECK(cudaMalloc(&merit,4096*sizeof(unsigned long long)));
-    if(!selected)CHECK(cudaMalloc(&selected,winnerCount*sizeof(Winner)));
-    if(!host)CHECK(cudaMallocHost(&host,winnerCount*sizeof(Winner)));
-    if(!start)CHECK(cudaEventCreate(&start));
-    if(!end)CHECK(cudaEventCreate(&end));
+    int device;
+    CHECK(cudaGetDevice(&device));
+    PopWs& ws=workspaces[device];
+    if(!ws.stream)CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.buffer)CHECK(cudaMalloc(&ws.buffer,4096*64*48));
+    if(!ws.input)CHECK(cudaMalloc(&ws.input,4096*64*48));
+    if(!ws.indices)CHECK(cudaMalloc(&ws.indices,4096*sizeof(int)));
+    if(!ws.scores)CHECK(cudaMalloc(&ws.scores,4096*sizeof(int)));
+    if(!ws.merit)CHECK(cudaMalloc(&ws.merit,4096*sizeof(unsigned long long)));
+    if(!ws.selected)CHECK(cudaMalloc(&ws.selected,winnerCount*sizeof(Winner)));
+    if(!ws.host)CHECK(cudaMallocHost(&ws.host,winnerCount*sizeof(Winner)));
+    if(!ws.start)CHECK(cudaEventCreate(&ws.start));
+    if(!ws.end)CHECK(cudaEventCreate(&ws.end));
+    ScaledDrain drain{ws.stream};
     int n=rank*48;
-    CHECK(cudaMemcpyAsync(input,data,templates*n,cudaMemcpyHostToDevice,stream));
-    CHECK(cudaMemcpyAsync(indices,plan,count*sizeof(int),cudaMemcpyHostToDevice,stream));
-    CHECK(cudaEventRecord(start,stream));
-    repair<true><<<count,512,0,stream>>>(buffer,scores,rank,q,sweeps,seed%rank,input,indices,cuts,seed,merit);
+    CHECK(cudaMemcpyAsync(ws.input,data,templates*n,cudaMemcpyHostToDevice,ws.stream));
+    CHECK(cudaMemcpyAsync(ws.indices,plan,count*sizeof(int),cudaMemcpyHostToDevice,ws.stream));
+    CHECK(cudaEventRecord(ws.start,ws.stream));
+    repair<true><<<count,512,0,ws.stream>>>(ws.buffer,ws.scores,rank,q,sweeps,seed%rank,ws.input,ws.indices,cuts,seed,ws.merit);
     CHECK(cudaGetLastError());
-    gather<<<winnerCount,128,0,stream>>>(buffer,scores,merit,selected,indices,coupled,n,cuts,count);
+    gather<<<winnerCount,128,0,ws.stream>>>(ws.buffer,ws.scores,ws.merit,ws.selected,ws.indices,coupled,n,cuts,count);
     CHECK(cudaGetLastError());
-    CHECK(cudaEventRecord(end,stream));
-    CHECK(cudaMemcpyAsync(host,selected,winnerCount*sizeof(Winner),cudaMemcpyDeviceToHost,stream));
-    CHECK(cudaStreamSynchronize(stream));
-    CHECK(cudaEventElapsedTime(ms,start,end));
+    CHECK(cudaEventRecord(ws.end,ws.stream));
+    CHECK(cudaMemcpyAsync(ws.host,ws.selected,winnerCount*sizeof(Winner),cudaMemcpyDeviceToHost,ws.stream));
+    CHECK(cudaStreamSynchronize(ws.stream));
+    drain.s=nullptr;
+    CHECK(cudaEventElapsedTime(ms,ws.start,ws.end));
     for(int j=0;j<count;j++)result[j]=4097;
     for(int i=0;i<winnerCount;i++){
-        if(host[i].score==4097)continue;
-        if(!host[i].score){
-            CHECK(cudaMemcpy(data,buffer,count*n,cudaMemcpyDeviceToHost));
-            CHECK(cudaMemcpy(result,scores,count*sizeof(int),cudaMemcpyDeviceToHost));
+        if(ws.host[i].score==4097)continue;
+        if(!ws.host[i].score){
+            CHECK(cudaMemcpy(data,ws.buffer,count*n,cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(result,ws.scores,count*sizeof(int),cudaMemcpyDeviceToHost));
             return 0;
         }
-        result[host[i].index]=host[i].score;
-        std::memcpy(data+host[i].index*n,host[i].x,n);
+        result[ws.host[i].index]=ws.host[i].score;
+        std::memcpy(data+ws.host[i].index*n,ws.host[i].x,n);
     }
     return 0;
 }

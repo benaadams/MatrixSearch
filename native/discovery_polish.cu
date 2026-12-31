@@ -327,8 +327,8 @@ struct Workspace {
     Buffer batch,sparse,limits;
     cudaStream_t stream=nullptr;
     cudaEvent_t begin=nullptr,end=nullptr;
+    bool configured=false;
     bool cacheVectors=false;
-    int smCount=188;
 };
 #define CHECK(x) do{auto err=(x);if(err!=cudaSuccess)return int(err);}while(0)
 int run(double *data,double *stats,int r,int count,int steps,int history,float *ms,double scale,
@@ -337,43 +337,55 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
     if(!data||!stats||!ms||r<1||r>INT_MAX/workStride(48,48,true,false)||count<1||count>INT_MAX/5||
        steps<0||steps>(INT_MAX-1)/60||!std::isfinite(scale)||scale<0||dim<0||dim>48*r||
        (dim&&(!offset||!weight||!index)))return int(cudaErrorInvalidValue);
+    int n=r*48;
+    if(limits){
+        for(int i=0;i<count;i++)
+            if(!(limits[i]>0 && std::isfinite(8*limits[i])))return int(cudaErrorInvalidValue);
+    }
+    int rows=dim+n,nnz=0;
+    if(dim){
+        nnz=offset[rows];
+        if(nnz<=0)return int(cudaErrorInvalidValue);
+    }
     static std::mutex lock;
     static std::map<int,Workspace> devices;
     std::lock_guard<std::mutex> guard(lock);
     int device;
     CHECK(cudaGetDevice(&device));
     Workspace &ws=devices[device];
-    if(!ws.begin){
+    if(!ws.configured){
         int limit;
         CHECK(cudaDeviceGetAttribute(&limit,cudaDevAttrMaxSharedMemoryPerBlockOptin,device));
-        int sm=188;
-        if(cudaDeviceGetAttribute(&sm,cudaDevAttrMultiProcessorCount,device)==cudaSuccess && sm>0)ws.smCount=sm;
-        ws.cacheVectors=limit>=96*1024;
-        if(ws.cacheVectors){
+        bool cacheVec=limit>=96*1024;
+        if(cacheVec){
             CHECK(cudaFuncSetAttribute(optimize<false>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        CachedRank*VectorStride*sizeof(double)));
             CHECK(cudaFuncSetAttribute(optimize<true>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        CachedRank*VectorStride*sizeof(double)));
         }
-        CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
-        CHECK(cudaEventCreate(&ws.begin));
+        ws.cacheVectors=cacheVec;
+        ws.configured=true;
     }
+    if(!ws.stream)CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.begin)CHECK(cudaEventCreate(&ws.begin));
     if(!ws.end)CHECK(cudaEventCreate(&ws.end));
-    cudaStream_t stream=ws.stream;
-    Projection projection{};
-    int n=r*48;
-    if(limits){
-        for(int i=0;i<count;i++)
-            if(!(limits[i]>0 && std::isfinite(8*limits[i])))return int(cudaErrorInvalidValue);
-        size_t bytes=count*sizeof(double);
-        CHECK(ws.limits.reserve(bytes));
-        CHECK(cudaMemcpyAsync(ws.limits.ptr,limits,bytes,cudaMemcpyHostToDevice,stream));
-    }
+    bool cached=ws.cacheVectors && r<=CachedRank;
+    size_t shared=cached?VectorStride*r*sizeof(double):0;
+    size_t elements=size_t(count)*n,sb=count*5*sizeof(double);
+    size_t scratch=size_t(count)*workStride(n,dim,history!=0,cached);
+    // Reserve all buffers before enqueuing async copies on ws.stream.
+    if(limits)CHECK(ws.limits.reserve(size_t(count)*sizeof(double)));
+    size_t a=0,b=0,c=0;
     if(dim){
-        int rows=dim+n,nnz=offset[rows];
-        if(nnz<=0)return int(cudaErrorInvalidValue);
-        size_t a=sizeof(double)*nnz,b=sizeof(int)*nnz,c=sizeof(int)*(rows+1);
+        a=sizeof(double)*nnz;b=sizeof(int)*nnz;c=sizeof(int)*(rows+1);
         CHECK(ws.sparse.reserve(a+b+c));
+    }
+    CHECK(ws.batch.reserve((elements+scratch)*sizeof(double)+sb));
+    cudaStream_t stream=ws.stream;
+    struct PolishDrain { cudaStream_t s; ~PolishDrain(){ if(s) cudaStreamSynchronize(s); } } drain{stream};
+    Projection projection{};
+    if(limits)CHECK(cudaMemcpyAsync(ws.limits.ptr,limits,size_t(count)*sizeof(double),cudaMemcpyHostToDevice,stream));
+    if(dim){
         double *w=ws.sparse.ptr;
         int *ix=(int*)(w+nnz);
         CHECK(cudaMemcpyAsync(w,weight,a,cudaMemcpyHostToDevice,stream));
@@ -381,11 +393,6 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
         CHECK(cudaMemcpyAsync(ix+nnz,offset,c,cudaMemcpyHostToDevice,stream));
         projection={ix+nnz,ix,w,dim};
     }
-    bool cached=ws.cacheVectors && r<=CachedRank;
-    size_t shared=cached?VectorStride*r*sizeof(double):0;
-    size_t elements=size_t(count)*n,sb=count*5*sizeof(double);
-    size_t scratch=size_t(count)*workStride(n,dim,history!=0,cached);
-    CHECK(ws.batch.reserve((elements+scratch)*sizeof(double)+sb));
     double *x=ws.batch.ptr,*work=x+elements,*report=work+scratch;
     CHECK(cudaMemcpyAsync(x,data,elements*sizeof(double),cudaMemcpyHostToDevice,stream));
     CHECK(cudaEventRecord(ws.begin,stream));
@@ -398,6 +405,7 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
     CHECK(cudaMemcpyAsync(data,x,elements*sizeof(double),cudaMemcpyDeviceToHost,stream));
     CHECK(cudaMemcpyAsync(stats,report,sb,cudaMemcpyDeviceToHost,stream));
     CHECK(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     CHECK(cudaEventElapsedTime(ms,ws.begin,ws.end));
     return 0;
 }

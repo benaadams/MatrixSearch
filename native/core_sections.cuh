@@ -68,14 +68,23 @@ __global__ void lines(const Plane* atlas,const Word* codes,Word* output,int size
 }
 extern "C" EXPORT int section_scan(const unsigned* q,const unsigned* codes,int size,int batches,unsigned* dst,int stride){
     if(!q||!codes||!dst||size<1||size>265720||batches<1||batches>128||stride<2||stride>265721)return -1;
+    struct SecWs {
+        Allocation<unsigned> buf;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,SecWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<unsigned> buf;
-    static cudaStream_t stream=nullptr;
-    if(!stream){cudaError_t rc=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
+    int device;
+    cudaError_t rc=cudaGetDevice(&device);
+    if(rc!=cudaSuccess)return (int)rc;
+    SecWs& ws=workspaces[device];
+    if(!ws.stream){rc=cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
     size_t a=288*(size_t)batches,b=2592*(size_t)batches,c=(size_t)size,e=(size_t)stride*batches;
-    cudaError_t rc=buf.ensure(a+b+c+e);if(rc!=cudaSuccess)return (int)rc;
-    unsigned* base=buf.data;
+    rc=ws.buf.ensure(a+b+c+e);if(rc!=cudaSuccess)return (int)rc;
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    unsigned* base=ws.buf.data;
     unsigned* atlas=base+a;unsigned* list=atlas+b;unsigned* out=list+c;
     rc=cudaMemcpyAsync(base,q,4*a,cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess)rc=cudaMemcpyAsync(list,codes,4*c,cudaMemcpyHostToDevice,stream);
@@ -89,7 +98,7 @@ extern "C" EXPORT int section_scan(const unsigned* q,const unsigned* codes,int s
         rc=cudaGetLastError();
     }
     if(rc==cudaSuccess)rc=cudaMemcpyAsync(dst,out,4*e,cudaMemcpyDeviceToHost,stream);
-    if(rc==cudaSuccess)rc=cudaStreamSynchronize(stream);
+    if(rc==cudaSuccess){rc=cudaStreamSynchronize(stream);if(rc==cudaSuccess)drain.s=nullptr;}
     return (int)rc;
 }
 

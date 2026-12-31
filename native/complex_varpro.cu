@@ -7,6 +7,7 @@
 namespace {
 using Z = double2;
 constexpr int Threads = 256, MaxRank = 48, History = 10;
+constexpr int CholStride = MaxRank + 1; // 49: odd stride eliminates 32-way bank conflicts on column reads of G
 constexpr int Stride = 64;  // triangular factor and 16 transformed right sides
 constexpr int StepTile = 64;
 constexpr int Free = MaxRank * 32;
@@ -56,9 +57,10 @@ struct Shared {
     union {
         Z e[16 * 256];                   // 65,536 B: E[c, a, b] = e[(c<<8)|(a<<4)|b]
         struct {
-            Z G[MaxRank * MaxRank];      // 36,864 B: Hermitian Gram / lower-triangular L
+            Z G[MaxRank * CholStride];   // 37,632 B: lower triangle = L, strict upper triangle = U (L^-1 transpose)
             Z Y[MaxRank * 16];           // 12,288 B: RHS D^H T
             Z sol[2][16];                //    512 B: double-buffered substitution broadcast
+            double invDiag[MaxRank];     //    384 B: cached 1 / L_kk for substitution & L^-1 norm
         } chol;
         struct {
             Z R[MaxRank * Stride];       // 49,152 B: QR upper-triangular R + transformed RHS
@@ -171,7 +173,7 @@ __device__ __forceinline__ double buildResidualE(Shared& s, const Z* __restrict_
 }
 
 // Exact Householder QR fallback for ill-conditioned or nearly rank-deficient design matrices
-// (triggered automatically whenever any Cholesky pivot L_kk < 1e-2).
+// (triggered automatically whenever Cholesky detects a small pivot or high condition bound).
 __device__ __noinline__ double projectQR(Shared& s, Z* __restrict__ matrix, int r, double ridge) {
     const int id = threadIdx.x, lane = id & 31, warp = id >> 5;
     const Z* f = s.factors;
@@ -226,9 +228,9 @@ __device__ __noinline__ double projectQR(Shared& s, Z* __restrict__ matrix, int 
 
 // Fast exact Tikhonov projection via Kronecker-Gram Cholesky:
 // (D^H D)_{i,j} = (A^H A)_{i,j} * (B^H B)_{i,j} + ridge * delta_{i,j} (8.5x fewer FP64 FLOPs than QR).
-// When every pivot satisfies L_kk >= 1e-2 (kappa(G) <= 4.8e5), solves W in SMEM and computes the
-// exact zero-cancellation residual E = D W - T directly into s.u.e[16*256] (so solve() and gradient Pass 1
-// are both skipped on accepted steps!). Automatically falls back to exact Householder QR if ill-conditioned.
+// Computes the exact condition bound kappa_2(G) <= r*(1+ridge)*||L^-1||_F^2 in parallel; whenever
+// well-conditioned, solves W in SMEM and builds E = D W - T directly into s.u.e[16*256] (so solve()
+// and gradient Pass 1 are skipped on accepted steps!). Automatically falls back to exact Householder QR otherwise.
 __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict__ x, Z* __restrict__ w,
                           int r, double ridge, bool& solvedWithE) {
     const int id = threadIdx.x;
@@ -257,7 +259,7 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
         }
         Z gij = ga * gb;
         if (i == j) gij = {gij.x + ridge, 0.0};
-        G[i * MaxRank + j] = gij;
+        G[i * CholStride + j] = gij;
     }
     EACH(idx, r * 16) {
         int t = idx >> 4, c = idx & 15;
@@ -270,14 +272,16 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
     }
     __syncthreads();
 
-    // 2. Hermitian Cholesky G = L L^H in SMEM with strict condition guard L_kk >= 1e-2 (diag >= 1e-4).
+    // 2. Hermitian Cholesky G = L L^H in SMEM (early pivot guard avoids NaN/Inf; exact ||L^-1||_F check below).
     for (int k = 0; k < r; k++) {
         if (id == 0) {
-            double diag = G[k * MaxRank + k].x;
-            if (diag >= 1.0e-4 && isfinite(diag)) {
+            double diag = G[k * CholStride + k].x;
+            if (diag >= 1.0e-12 && isfinite(diag)) {
                 double lkk = sqrt(diag);
-                G[k * MaxRank + k] = {lkk, 0.0};
-                s.inv = 1.0 / lkk;
+                double invL = 1.0 / lkk;
+                G[k * CholStride + k] = {lkk, 0.0};
+                s.inv = invL;
+                s.u.chol.invDiag[k] = invL;
             } else {
                 s.cholOk = 0;
             }
@@ -286,7 +290,7 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
         if (!s.cholOk) break;
         const double invL = s.inv;
         for (int i = k + 1 + id; i < r; i += Threads)
-            G[i * MaxRank + k] = G[i * MaxRank + k] * invL;
+            G[i * CholStride + k] = G[i * CholStride + k] * invL;
         __syncthreads();
         const int rem = r - 1 - k;
         const int remPairs = (rem * (rem + 1)) >> 1;
@@ -294,7 +298,7 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
             int dr, dc;
             triCoords(p, dr, dc);
             int i = k + 1 + dr, j = k + 1 + dc;
-            G[i * MaxRank + j] = fnmaConjRightZ(G[i * MaxRank + k], G[j * MaxRank + k], G[i * MaxRank + j]);
+            G[i * CholStride + j] = fnmaConjRightZ(G[i * CholStride + k], G[j * CholStride + k], G[i * CholStride + j]);
         }
         __syncthreads();
     }
@@ -317,7 +321,7 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
         if (ti == (k & 15)) {
             int slot = k >> 4;
             Z rv = slot == 0 ? rhs[0] : (slot == 1 ? rhs[1] : rhs[2]);
-            Z z = rv * (1.0 / G[k * MaxRank + k].x);
+            Z z = rv * s.u.chol.invDiag[k];
             if (slot == 0) rhs[0] = z; else if (slot == 1) rhs[1] = z; else rhs[2] = z;
             s.u.chol.sol[buf][tc] = z;
         }
@@ -326,7 +330,7 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
         #pragma unroll
         for (int m = 0; m < 3; m++) {
             int row = ti + 16 * m;
-            if (row > k && row < r) rhs[m] = fnmaZ(G[row * MaxRank + k], z, rhs[m]);
+            if (row > k && row < r) rhs[m] = fnmaZ(G[row * CholStride + k], z, rhs[m]);
         }
     }
     __syncthreads();
@@ -336,7 +340,7 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
         if (ti == (k & 15)) {
             int slot = k >> 4;
             Z rv = slot == 0 ? rhs[0] : (slot == 1 ? rhs[1] : rhs[2]);
-            Z z = rv * (1.0 / G[k * MaxRank + k].x);
+            Z z = rv * s.u.chol.invDiag[k];
             w[k * 16 + tc] = z;
             wnorm = fma(z.x, z.x, fma(z.y, z.y, wnorm));
             s.u.chol.sol[buf][tc] = z;
@@ -346,14 +350,62 @@ __device__ double project(Shared& s, Z* __restrict__ matrix, const Z* __restrict
         #pragma unroll
         for (int m = 0; m < 3; m++) {
             int row = ti + 16 * m;
-            if (row < k) rhs[m] = fnmaConjLeftZ(G[k * MaxRank + row], z, rhs[m]);
+            if (row < k) rhs[m] = fnmaConjLeftZ(G[k * CholStride + row], z, rhs[m]);
         }
     }
     __syncthreads();
 
+    // 3b. Full-block parallel triangular inversion to compute exact ||L^-1||_F^2 (kappa_2(G) <= r*(1+ridge)*||L^-1||_F^2).
+    // Pre-scale strict lower L_tilde[i,k] = -L[i,k] / L[k,k], then run outer-product forward elimination across all
+    // 256 threads storing unscaled U[i,j] = L[i,i]*(L^-1)[i,j] transposed in the disjoint strict upper triangle G[j,i].
+    const int strictPairs = (r * (r - 1)) >> 1;
+    EACH(p, strictPairs) {
+        int dr, k;
+        triCoords(p, dr, k);
+        int i = dr + 1;
+        G[i * CholStride + k] = G[i * CholStride + k] * (-s.u.chol.invDiag[k]);
+    }
+    __syncthreads();
+    for (int k = 0; k < r - 1; k++) {
+        const int rem = r - 1 - k;
+        const int cols = k + 1;
+        const int total = rem * cols;
+        const float invRem = 1.0f / float(rem);
+        EACH(idx, total) {
+            int j = int(float(idx) * invRem);
+            if ((j + 1) * rem <= idx) j++;
+            int i = k + 1 + (idx - j * rem);
+            Z lik = G[i * CholStride + k];
+            if (j == k) {
+                G[k * CholStride + i] = lik;
+            } else {
+                G[j * CholStride + i] = fmaZ(lik, G[j * CholStride + k], G[j * CholStride + i]);
+            }
+        }
+        __syncthreads();
+    }
+    double invNormSq = 0.0;
+    if (id < r) {
+        double d = s.u.chol.invDiag[id];
+        invNormSq = d * d;
+    }
+    EACH(p, strictPairs) {
+        int dr, j;
+        triCoords(p, dr, j);
+        int i = dr + 1;
+        Z xij = G[j * CholStride + i] * s.u.chol.invDiag[i];
+        invNormSq = fma(xij.x, xij.x, fma(xij.y, xij.y, invNormSq));
+    }
+    sum2(s, invNormSq, wnorm);
+    // Guarantee normal-equations forward error <= O(eps * kappa_2(G) * (1 + ||W||_F)) ~ 1e-8 vs Householder QR.
+    const double condG = double(r) * (1.0 + ridge) * invNormSq;
+    if (!(isfinite(condG) && isfinite(wnorm) && condG <= 1.0e7 && condG * sqrt(wnorm + 1.0) <= 1.0e8)) {
+        solvedWithE = false;
+        return projectQR(s, matrix, r, ridge);
+    }
+
     // 4. Compute exact residual E = D W - T directly in SMEM s.u.e[16*256] (reused by gradient!).
-    double sse = buildResidualE(s, w, r);
-    sum2(s, sse, wnorm);
+    double sse = sum(s, buildResidualE(s, w, r));
     solvedWithE = true;
     return 0.5 * (sse + ridge * wnorm);
 }

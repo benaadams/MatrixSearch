@@ -2,10 +2,13 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <mutex>
 
 namespace {
 #include "core_exclusions.cuh"
+// Persistent grow-only buffer for static workspaces (intentionally omits cudaFree
+// in destructor to avoid CUDA calls under Windows DLL_PROCESS_DETACH).
 template<class T> struct Allocation {
     T* data=nullptr;
     size_t cap=0;
@@ -16,11 +19,10 @@ template<class T> struct Allocation {
         if(rc==cudaSuccess)cap=n;
         return rc;
     }
-    ~Allocation(){if(data)cudaFree(data);}
 };
-struct Event {
-    cudaEvent_t handle=nullptr;
-    ~Event(){if(handle)cudaEventDestroy(handle);}
+struct CoreDrain {
+    cudaStream_t s;
+    ~CoreDrain(){ if(s) cudaStreamSynchronize(s); }
 };
 
 template<class T> __device__ T sum8(T x){
@@ -218,32 +220,41 @@ extern "C" EXPORT int core_fit_seeded(float* starts,const float* target,float* s
     if(seed && p && !parents)return -2;
     if(rotation < -4)return -3;
     int frozen=rotation<0?-rotation-1:0;
+    struct FitWs {
+        Allocation<float> x,y,z,packed;
+        cudaStream_t stream=nullptr;
+        cudaEvent_t begin=nullptr,end=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,FitWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<float> x,y,z,packed;
-    static cudaStream_t stream=nullptr;
-    static cudaEvent_t begin=nullptr,end=nullptr;
-    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    if(!begin)GPU(cudaEventCreate(&begin));
-    if(!end)GPU(cudaEventCreate(&end));
-    GPU(x.ensure(size_t(count)*24*(p?15:7)));GPU(y.ensure(512));GPU(z.ensure(count));
-    if(seed && p)GPU(packed.ensure(2904));
-    GPU(cudaEventRecord(begin,stream));
+    int device;
+    GPU(cudaGetDevice(&device));
+    FitWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    if(!ws.begin)GPU(cudaEventCreate(&ws.begin));
+    if(!ws.end)GPU(cudaEventCreate(&ws.end));
+    GPU(ws.x.ensure(size_t(count)*24*(p?15:7)));GPU(ws.y.ensure(512));GPU(ws.z.ensure(count));
+    if(seed && p)GPU(ws.packed.ensure(2904));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaEventRecord(ws.begin,stream));
     if(seed){
-        if(p)GPU(cudaMemcpyAsync(packed.data,parents,2904*sizeof(float),cudaMemcpyHostToDevice,stream));
-        seedCore<<<(count*(p?45:21)+127)/128,128,0,stream>>>(x.data,packed.data,p,count,seed,rotation,warm,guided&1);
+        if(p)GPU(cudaMemcpyAsync(ws.packed.data,parents,2904*sizeof(float),cudaMemcpyHostToDevice,stream));
+        seedCore<<<(count*(p?45:21)+127)/128,128,0,stream>>>(ws.x.data,ws.packed.data,p,count,seed,rotation,warm,guided&1);
         GPU(cudaGetLastError());
-    }else GPU(cudaMemcpyAsync(x.data,starts,bytes,cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemcpyAsync(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
-    if(!p)solve<0><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps);
-    if(p==3&&(guided&2))solve<3,false,true><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,frozen);
-    else if(p==3)solve<3><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,frozen);
-    if(p==5)solve<5><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,frozen);
+    }else GPU(cudaMemcpyAsync(ws.x.data,starts,bytes,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(ws.y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
+    if(!p)solve<0><<<count,64,0,stream>>>(ws.y.data,ws.x.data,ws.z.data,count,sweeps);
+    if(p==3&&(guided&2))solve<3,false,true><<<count,64,0,stream>>>(ws.y.data,ws.x.data,ws.z.data,count,sweeps,frozen);
+    else if(p==3)solve<3><<<count,64,0,stream>>>(ws.y.data,ws.x.data,ws.z.data,count,sweeps,frozen);
+    if(p==5)solve<5><<<count,64,0,stream>>>(ws.y.data,ws.x.data,ws.z.data,count,sweeps,frozen);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpyAsync(starts,x.data,bytes,cudaMemcpyDeviceToHost,stream));
-    GPU(cudaMemcpyAsync(scores,z.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
-    GPU(cudaEventRecord(end,stream));GPU(cudaStreamSynchronize(stream));
-    GPU(cudaEventElapsedTime(ms,begin,end));
+    GPU(cudaMemcpyAsync(starts,ws.x.data,bytes,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(scores,ws.z.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaEventRecord(ws.end,stream));GPU(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
+    GPU(cudaEventElapsedTime(ms,ws.begin,ws.end));
     return 0;
 }
 
@@ -271,31 +282,37 @@ __global__ void seedDeficient(float* out,const signed char* locks,const float* p
 extern "C" EXPORT int core_deficient_v2(float* starts,const float* target,float* scores,
         int count,int sweeps,const signed char* locks,const float* parent,unsigned seed,int guided,int visible){
     if(visible<0||visible>9||guided<0||guided>count||!starts||!target||!scores||!locks||count<1||count>8192||sweeps<1||sweeps>128)return -1;
+    struct DefWs {
+        Allocation<float> x,y,z,prior;
+        Allocation<signed char> mask;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,DefWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<float> x,y,z,prior;
-    static Allocation<signed char> mask;
-    static cudaStream_t stream=nullptr;
-    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    int device;
+    GPU(cudaGetDevice(&device));
+    DefWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
     size_t bytes=(size_t)count*360*sizeof(float);
-    GPU(x.ensure((size_t)count*360));GPU(y.ensure(512));
-    GPU(z.ensure(count));GPU(mask.ensure(360));
-    GPU(cudaMemcpyAsync(mask.data,locks,360,cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemcpyAsync(y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
-    if(parent){
-        GPU(prior.ensure(360));
-        GPU(cudaMemcpyAsync(prior.data,parent,360*sizeof(float),cudaMemcpyHostToDevice,stream));
-    }
-    seedDeficient<<<(count*45+127)/128,128,0,stream>>>(x.data,mask.data,parent?prior.data:nullptr,seed,count,guided);
+    GPU(ws.x.ensure((size_t)count*360));GPU(ws.y.ensure(512));
+    GPU(ws.z.ensure(count));GPU(ws.mask.ensure(360));
+    if(parent)GPU(ws.prior.ensure(360));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaMemcpyAsync(ws.mask.data,locks,360,cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemcpyAsync(ws.y.data,target,512*sizeof(float),cudaMemcpyHostToDevice,stream));
+    if(parent)GPU(cudaMemcpyAsync(ws.prior.data,parent,360*sizeof(float),cudaMemcpyHostToDevice,stream));
+    seedDeficient<<<(count*45+127)/128,128,0,stream>>>(ws.x.data,ws.mask.data,parent?ws.prior.data:nullptr,seed,count,guided);
     GPU(cudaGetLastError());
-    solve<3,true><<<count,64,0,stream>>>(y.data,x.data,z.data,count,sweeps,visible,mask.data);
+    solve<3,true><<<count,64,0,stream>>>(ws.y.data,ws.x.data,ws.z.data,count,sweeps,visible,ws.mask.data);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpyAsync(scores,z.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(scores,ws.z.data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
     GPU(cudaStreamSynchronize(stream));
     // Keep every exact hit plus the best three per arm. The other host
     // rows are intentionally unwritten and flagged with an impossible loss.
     if(count<=32){
-        GPU(cudaMemcpyAsync(starts,x.data,bytes,cudaMemcpyDeviceToHost,stream));
+        GPU(cudaMemcpyAsync(starts,ws.x.data,bytes,cudaMemcpyDeviceToHost,stream));
         GPU(cudaStreamSynchronize(stream));
     }else{
         for(int side=0;side<2;side++){
@@ -311,12 +328,13 @@ extern "C" EXPORT int core_deficient_v2(float* starts,const float* target,float*
             }
             for(int i=begin;i<end;i++){
                 if(scores[i]==0 || i==best[0] || i==best[1] || i==best[2]){
-                    GPU(cudaMemcpyAsync(starts+i*360,x.data+i*360,360*sizeof(float),cudaMemcpyDeviceToHost,stream));
+                    GPU(cudaMemcpyAsync(starts+i*360,ws.x.data+i*360,360*sizeof(float),cudaMemcpyDeviceToHost,stream));
                 }else scores[i]=513;
             }
         }
         GPU(cudaStreamSynchronize(stream));
     }
+    drain.s=nullptr;
     return 0;
 }
 
@@ -415,20 +433,29 @@ extern "C" EXPORT int core_space_lines(const int* input,int* output,int p,int co
     if(!input||!output||(p!=3&&p!=5)||count<1||count>128||capacity<16||capacity>8192)return -1;
     int n=p==3?3280:97656;
     int bytes=count*(1+2*capacity)*sizeof(int);
+    struct SpaceWs {
+        Allocation<int> a,b;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,SpaceWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<int> a,b;
-    static cudaStream_t stream=nullptr;
-    if(!stream)GPU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    GPU(a.ensure(count*1041));GPU(b.ensure(count*(1+2*capacity)));
-    GPU(cudaMemcpyAsync(a.data,input,count*1041*sizeof(int),cudaMemcpyHostToDevice,stream));
-    GPU(cudaMemsetAsync(b.data,0,bytes,stream));
+    int device;
+    GPU(cudaGetDevice(&device));
+    SpaceWs& ws=workspaces[device];
+    if(!ws.stream)GPU(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
+    GPU(ws.a.ensure(count*1041));GPU(ws.b.ensure(count*(1+2*capacity)));
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    GPU(cudaMemcpyAsync(ws.a.data,input,count*1041*sizeof(int),cudaMemcpyHostToDevice,stream));
+    GPU(cudaMemsetAsync(ws.b.data,0,bytes,stream));
     dim3 blocks((n+127)/128,count);
-    if(p==3)spaceLines<3><<<blocks,128,0,stream>>>(a.data,b.data,n,capacity);
-    else spaceLines<5><<<blocks,128,0,stream>>>(a.data,b.data,n,capacity);
+    if(p==3)spaceLines<3><<<blocks,128,0,stream>>>(ws.a.data,ws.b.data,n,capacity);
+    else spaceLines<5><<<blocks,128,0,stream>>>(ws.a.data,ws.b.data,n,capacity);
     GPU(cudaGetLastError());
-    GPU(cudaMemcpyAsync(output,b.data,bytes,cudaMemcpyDeviceToHost,stream));
+    GPU(cudaMemcpyAsync(output,ws.b.data,bytes,cudaMemcpyDeviceToHost,stream));
     GPU(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     return 0;
 }
 

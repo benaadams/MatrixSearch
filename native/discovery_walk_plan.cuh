@@ -31,6 +31,7 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
        seeds<1 || seeds>64 || mode<Start || mode>Reinforce || (logical<0 && (offset==0)!=(mode==Start)) ||
        offset<0 || offset>65536 || descent<1 || descent>65536 || !input || !out || !stats || !ms || !index ||
        (p==2?(!known || rows<48 || rows>INT_MAX/48):rows!=0))return -1;
+    if(!(flags&3) && p!=0 && p!=2 && p!=3 && p!=5 && p!=7 && p!=11 && p!=13)return -2;
     int device;
     PLAN_CHECK(cudaGetDevice(&device));
     auto &w=(logical<0?plannedWalks:replayWalks)[device];
@@ -75,7 +76,10 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
     auto table=reinterpret_cast<uint64_t*>(snapshots+capture);
     auto ids=reinterpret_cast<int*>(table+size_t(rows)*48);
     if(!w.stream)PLAN_CHECK(cudaStreamCreateWithFlags(&w.stream,cudaStreamNonBlocking));
+    if(!w.begin)PLAN_CHECK(cudaEventCreate(&w.begin));
+    if(!w.end)PLAN_CHECK(cudaEventCreate(&w.end));
     cudaStream_t stream=w.stream;
+    struct PlanDrain { cudaStream_t s; ~PlanDrain(){ if(s) cudaStreamSynchronize(s); } } drain{stream};
     PLAN_CHECK(cudaMemcpyAsync(src,input,inForms*sizeof(Form),cudaMemcpyHostToDevice,stream));
     if(rows)PLAN_CHECK(cudaMemcpyAsync(table,known,size_t(rows)*48*sizeof(uint64_t),cudaMemcpyHostToDevice,stream));
     auto detail=ids+indices+6;
@@ -87,8 +91,6 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
         (flags&4)?detail+34+rows+count:nullptr,
         slots?reinterpret_cast<unsigned char*>(w.data)+wideOffset:nullptr,
         shifts[(flags>>3)&3],flags&32,logical+1};
-    if(!w.begin)PLAN_CHECK(cudaEventCreate(&w.begin));
-    if(!w.end)PLAN_CHECK(cudaEventCreate(&w.end));
     PLAN_CHECK(cudaEventRecord(w.begin,stream));
     for(int first=0;first<count;first+=chunk){
         int stop=first+chunk<count?first+chunk:count;
@@ -120,6 +122,7 @@ static int launchPlan(int p,int rank,int limit,int steps,int mode,
     if(early)PLAN_CHECK(cudaMemcpyAsync(early,snapshots,capture*sizeof(Form),cudaMemcpyDeviceToHost,stream));
     if(trace)PLAN_CHECK(cudaMemcpyAsync(trace,detail+eventWords,traceWords*sizeof(unsigned),cudaMemcpyDeviceToHost,stream));
     PLAN_CHECK(cudaStreamSynchronize(stream));
+    drain.s=nullptr;
     w.flags=flags;
     w.extended=metrics!=nullptr;
     w.count=count;w.prime=p;w.nextOffset=offset+steps;w.ceiling=limit;

@@ -202,26 +202,35 @@ __global__ void solve(Word* __restrict__ starts,const Word* __restrict__ target,
 }
 extern "C" EXPORT int coupled_fit(unsigned* seeds,const unsigned* target,int* scores,int count,int rank,int passes,int force,int tie){
     if(!seeds||!target||!scores||count<=0||count>65536||rank<1||rank>32||passes<0||passes>100||force<0||force>32*passes||(force>3*passes&&rank!=23)||tie<0||tie>1000000)return -1;
+    struct CoupledWs {
+        Allocation<unsigned> buf;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,CoupledWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<unsigned> buf;
-    static cudaStream_t stream=nullptr;
-    if(!stream){cudaError_t rc=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
-    size_t nSeeds=(size_t)3*rank*count, nTarget=(force>2*passes?840:768), nRep=(size_t)count*3;
-    cudaError_t rc=buf.ensure(nSeeds+nTarget+nRep);
+    int device;
+    cudaError_t rc=cudaGetDevice(&device);
     if(rc!=cudaSuccess)return (int)rc;
-    unsigned* goal=buf.data+nSeeds;
+    CoupledWs& ws=workspaces[device];
+    if(!ws.stream){rc=cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
+    size_t nSeeds=(size_t)3*rank*count, nTarget=(force>2*passes?840:768), nRep=(size_t)count*3;
+    rc=ws.buf.ensure(nSeeds+nTarget+nRep);
+    if(rc!=cudaSuccess)return (int)rc;
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    unsigned* goal=ws.buf.data+nSeeds;
     int* report=reinterpret_cast<int*>(goal+nTarget);
-    rc=cudaMemcpyAsync(buf.data,seeds,nSeeds*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
+    rc=cudaMemcpyAsync(ws.buf.data,seeds,nSeeds*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess)rc=cudaMemcpyAsync(goal,target,nTarget*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess){
-        if(force<=passes) couple::solve<true><<<(count+3)/4,128,0,stream>>>(buf.data,goal,report,count,rank,passes,force,tie);
-        else couple::solve<false><<<(count+3)/4,128,0,stream>>>(buf.data,goal,report,count,rank,passes,force,tie);
+        if(force<=passes) couple::solve<true><<<(count+3)/4,128,0,stream>>>(ws.buf.data,goal,report,count,rank,passes,force,tie);
+        else couple::solve<false><<<(count+3)/4,128,0,stream>>>(ws.buf.data,goal,report,count,rank,passes,force,tie);
         rc=cudaGetLastError();
     }
     if(rc==cudaSuccess)rc=cudaMemcpyAsync(scores,report,nRep*sizeof(int),cudaMemcpyDeviceToHost,stream);
-    if(rc==cudaSuccess)rc=cudaMemcpyAsync(seeds,buf.data,nSeeds*sizeof(unsigned),cudaMemcpyDeviceToHost,stream);
-    if(rc==cudaSuccess)rc=cudaStreamSynchronize(stream);
+    if(rc==cudaSuccess)rc=cudaMemcpyAsync(seeds,ws.buf.data,nSeeds*sizeof(unsigned),cudaMemcpyDeviceToHost,stream);
+    if(rc==cudaSuccess){rc=cudaStreamSynchronize(stream);if(rc==cudaSuccess)drain.s=nullptr;}
     return (int)rc;
 }
 
@@ -301,27 +310,36 @@ __global__ void rankCheck(const Word* __restrict__ data,const Word* __restrict__
 }
 extern "C" EXPORT int coupled_stats(unsigned* seeds,const unsigned* target,int* scores,int count,int rank){
     if(!seeds||!target||!scores||count<=0||count>65536||rank<1||rank>32)return -1;
+    struct StatsWs {
+        Allocation<unsigned> buf;
+        cudaStream_t stream=nullptr;
+    };
     static std::mutex gate;
+    static std::map<int,StatsWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Allocation<unsigned> buf;
-    static cudaStream_t stream=nullptr;
-    if(!stream){cudaError_t rc=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
-    size_t nSeeds=(size_t)3*rank*count, nTarget=840, nRep=(size_t)count*4;
-    cudaError_t rc=buf.ensure(nSeeds+nTarget+nRep);
+    int device;
+    cudaError_t rc=cudaGetDevice(&device);
     if(rc!=cudaSuccess)return (int)rc;
-    unsigned* goal=buf.data+nSeeds;
+    StatsWs& ws=workspaces[device];
+    if(!ws.stream){rc=cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking);if(rc!=cudaSuccess)return (int)rc;}
+    size_t nSeeds=(size_t)3*rank*count, nTarget=840, nRep=(size_t)count*4;
+    rc=ws.buf.ensure(nSeeds+nTarget+nRep);
+    if(rc!=cudaSuccess)return (int)rc;
+    cudaStream_t stream=ws.stream;
+    CoreDrain drain{stream};
+    unsigned* goal=ws.buf.data+nSeeds;
     int* report=reinterpret_cast<int*>(goal+nTarget);
-    rc=cudaMemcpyAsync(buf.data,seeds,nSeeds*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
+    rc=cudaMemcpyAsync(ws.buf.data,seeds,nSeeds*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess)rc=cudaMemcpyAsync(goal,target,nTarget*sizeof(unsigned),cudaMemcpyHostToDevice,stream);
     if(rc==cudaSuccess){
         int groups=(count+3)/4;
-        couple::rankCheck<0,false><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,0);
-        couple::rankCheck<1,false><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,1);
-        couple::rankCheck<2,false><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,2);
-        couple::rankCheck<0,true><<<groups,128,0,stream>>>(buf.data,goal,report,count,rank,3);
+        couple::rankCheck<0,false><<<groups,128,0,stream>>>(ws.buf.data,goal,report,count,rank,0);
+        couple::rankCheck<1,false><<<groups,128,0,stream>>>(ws.buf.data,goal,report,count,rank,1);
+        couple::rankCheck<2,false><<<groups,128,0,stream>>>(ws.buf.data,goal,report,count,rank,2);
+        couple::rankCheck<0,true><<<groups,128,0,stream>>>(ws.buf.data,goal,report,count,rank,3);
         rc=cudaGetLastError();
     }
     if(rc==cudaSuccess)rc=cudaMemcpyAsync(scores,report,nRep*sizeof(int),cudaMemcpyDeviceToHost,stream);
-    if(rc==cudaSuccess)rc=cudaStreamSynchronize(stream);
+    if(rc==cudaSuccess){rc=cudaStreamSynchronize(stream);if(rc==cudaSuccess)drain.s=nullptr;}
     return (int)rc;
 }

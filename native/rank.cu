@@ -1,6 +1,7 @@
 #include "export.h"
 #include <cuda_runtime.h>
 #include <cmath>
+#include <map>
 #include <mutex>
 
 #define CHECK_CUDA(call) do { cudaError_t status = (call); if (status != cudaSuccess) return (int)status; } while (0)
@@ -12,6 +13,8 @@ constexpr int optGroups = optThreads / 16; // 8 half-warp groups
 constexpr int maxRank = 50;
 constexpr int stride = maxRank + 17;
 
+// Persistent grow-only buffer for static workspaces (intentionally omits cudaFree
+// in destructor to avoid CUDA calls under Windows DLL_PROCESS_DETACH).
 template<typename Element> struct Buffer {
     Element* data = nullptr;
     size_t cap = 0;
@@ -22,8 +25,22 @@ template<typename Element> struct Buffer {
         if (rc == cudaSuccess) cap = count;
         return rc;
     }
-    ~Buffer() { if (data) cudaFree(data); }
 };
+
+struct RankDrain {
+    cudaStream_t s;
+    ~RankDrain() { if (s) cudaStreamSynchronize(s); }
+};
+
+__device__ __forceinline__ int warpReduceAdd(int v) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu, v);
+#else
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+    return v;
+#endif
+}
 
 __device__ int factorSign(int mask, int leg, int coordinate) {
     int rowBit = 4 * leg + coordinate / 4;
@@ -488,11 +505,6 @@ __global__ void score(const double* __restrict__ population, int rank, int sweep
 }
 }
 
-struct TimerEvent {
-    cudaEvent_t handle = nullptr;
-    ~TimerEvent() { if (handle) cudaEventDestroy(handle); }
-};
-
 #include "rank_jacobian.cuh"
 #include "rank_repair.cuh"
 #include "rank_groups.cuh"
@@ -512,30 +524,38 @@ extern "C" EXPORT int rank_orbit(double* factors, const int* masks, const int* p
                 orbit[abs(c)-1] != (c < 0 ? -1 : 1)*(i+1)) return -2;
         }
     }
+    struct OrbitWs {
+        Buffer<double> population, best, scores, last;
+        Buffer<int> symmetry, selected, rules, action;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t begin = nullptr, finish = nullptr;
+    };
     static std::mutex gate;
+    static std::map<int, OrbitWs> workspaces;
     std::lock_guard<std::mutex> lock(gate);
-    static Buffer<double> population, best, scores, last;
-    static Buffer<int> symmetry, selected, rules, action;
-    static cudaStream_t stream = nullptr;
-    static cudaEvent_t begin = nullptr, finish = nullptr;
-    if (!stream) CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    if (!begin) CHECK_CUDA(cudaEventCreate(&begin));
-    if (!finish) CHECK_CUDA(cudaEventCreate(&finish));
-    if (orbit) {
-        CHECK_CUDA(action.allocate(rank*48));
-        CHECK_CUDA(cudaMemcpyAsync(action.data, orbit, rank*48*sizeof(int), cudaMemcpyHostToDevice, stream));
-    }
+    int device;
+    CHECK_CUDA(cudaGetDevice(&device));
+    OrbitWs& ws = workspaces[device];
+    if (!ws.stream) CHECK_CUDA(cudaStreamCreateWithFlags(&ws.stream, cudaStreamNonBlocking));
+    if (!ws.begin) CHECK_CUDA(cudaEventCreate(&ws.begin));
+    if (!ws.finish) CHECK_CUDA(cudaEventCreate(&ws.finish));
     size_t size = (size_t)count * rank * 48;
-    CHECK_CUDA(population.allocate(size));
-    CHECK_CUDA(best.allocate(size));
-    CHECK_CUDA(scores.allocate(count));
-    if (endpoint) CHECK_CUDA(last.allocate(count));
-    CHECK_CUDA(symmetry.allocate(count));
-    CHECK_CUDA(selected.allocate(count));
-    CHECK_CUDA(rules.allocate(count));
-    CHECK_CUDA(cudaMemcpyAsync(rules.data, policies, count * sizeof(int), cudaMemcpyHostToDevice, stream));
-    CHECK_CUDA(cudaMemcpyAsync(population.data, factors, size * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CHECK_CUDA(cudaMemcpyAsync(symmetry.data, masks, count * sizeof(int), cudaMemcpyHostToDevice, stream));
+    // Allocate all buffers before enqueuing async copies on ws.stream.
+    if (orbit) CHECK_CUDA(ws.action.allocate(rank*48));
+    CHECK_CUDA(ws.population.allocate(size));
+    CHECK_CUDA(ws.best.allocate(size));
+    CHECK_CUDA(ws.scores.allocate(count));
+    if (endpoint) CHECK_CUDA(ws.last.allocate(count));
+    CHECK_CUDA(ws.symmetry.allocate(count));
+    CHECK_CUDA(ws.selected.allocate(count));
+    CHECK_CUDA(ws.rules.allocate(count));
+    cudaStream_t stream = ws.stream;
+    RankDrain drain{stream};
+    if (orbit)
+        CHECK_CUDA(cudaMemcpyAsync(ws.action.data, orbit, rank*48*sizeof(int), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.rules.data, policies, count * sizeof(int), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.population.data, factors, size * sizeof(double), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.symmetry.data, masks, count * sizeof(int), cudaMemcpyHostToDevice, stream));
     bool anyGrad = false, anyMask = false, anyPolicy = false;
     for (int i = 0; i < count; i++) {
         if (policies[i] & 1) anyGrad = true;
@@ -543,15 +563,15 @@ extern "C" EXPORT int rank_orbit(double* factors, const int* masks, const int* p
         if (masks[i] != 0) anyMask = true;
     }
     const bool isPlain = !orbit && !anyMask && !anyPolicy;
-    CHECK_CUDA(cudaEventRecord(begin, stream));
-    score<<<count, threads, 0, stream>>>(population.data, rank, 0, best.data, scores.data, selected.data);
+    CHECK_CUDA(cudaEventRecord(ws.begin, stream));
+    score<<<count, threads, 0, stream>>>(ws.population.data, rank, 0, ws.best.data, ws.scores.data, ws.selected.data);
     CHECK_CUDA(cudaGetLastError());
     if (sweeps == 0) {
         if (anyGrad) {
-            gradient<<<count, threads, 0, stream>>>(population.data, symmetry.data, rules.data, rank);
+            gradient<<<count, threads, 0, stream>>>(ws.population.data, ws.symmetry.data, ws.rules.data, rank);
             CHECK_CUDA(cudaGetLastError());
         }
-        score<<<count, threads, 0, stream>>>(population.data, rank, 1, best.data, scores.data, selected.data);
+        score<<<count, threads, 0, stream>>>(ws.population.data, rank, 1, ws.best.data, ws.scores.data, ws.selected.data);
         CHECK_CUDA(cudaGetLastError());
     }
     // Without per-8-sweep gradient steps, fuse up to 32 sweeps per launch so prevGram stays hot in SMEM across sweeps!
@@ -560,30 +580,31 @@ extern "C" EXPORT int rank_orbit(double* factors, const int* masks, const int* p
     for (int start = 0; start < sweeps; start += chunk) {
         int end = min(start + chunk, sweeps);
         if (anyGrad) {
-            gradient<<<count, threads, 0, stream>>>(population.data, symmetry.data, rules.data, rank);
+            gradient<<<count, threads, 0, stream>>>(ws.population.data, ws.symmetry.data, ws.rules.data, rank);
             CHECK_CUDA(cudaGetLastError());
         }
         if (isPlain)
-            optimize<true><<<count, optThreads, 0, stream>>>(population.data, symmetry.data, rules.data, rank, start, end, sweeps, penalty, nullptr);
+            optimize<true><<<count, optThreads, 0, stream>>>(ws.population.data, ws.symmetry.data, ws.rules.data, rank, start, end, sweeps, penalty, nullptr);
         else
-            optimize<false><<<count, optThreads, 0, stream>>>(population.data, symmetry.data, rules.data, rank, start, end, sweeps, penalty, orbit ? action.data : nullptr);
+            optimize<false><<<count, optThreads, 0, stream>>>(ws.population.data, ws.symmetry.data, ws.rules.data, rank, start, end, sweeps, penalty, orbit ? ws.action.data : nullptr);
         CHECK_CUDA(cudaGetLastError());
         if (end % 32 == 0 || end == sweeps) {
-            score<<<count, threads, 0, stream>>>(population.data, rank, cycle * sweeps + end, best.data, scores.data, selected.data,
-                cycle + 1 == cycles && end == sweeps ? last.data : nullptr);
+            score<<<count, threads, 0, stream>>>(ws.population.data, rank, cycle * sweeps + end, ws.best.data, ws.scores.data, ws.selected.data,
+                (endpoint && cycle + 1 == cycles && end == sweeps) ? ws.last.data : nullptr);
             CHECK_CUDA(cudaGetLastError());
         }
     }
-    CHECK_CUDA(cudaEventRecord(finish, stream));
-    CHECK_CUDA(cudaMemcpyAsync(factors, best.data, size * sizeof(double), cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaMemcpyAsync(losses, scores.data, count * sizeof(double), cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaMemcpyAsync(steps, selected.data, count * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaEventRecord(ws.finish, stream));
+    CHECK_CUDA(cudaMemcpyAsync(factors, ws.best.data, size * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaMemcpyAsync(losses, ws.scores.data, count * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaMemcpyAsync(steps, ws.selected.data, count * sizeof(int), cudaMemcpyDeviceToHost, stream));
     if (endpoint) {
-        CHECK_CUDA(cudaMemcpyAsync(endpoint, population.data, size * sizeof(double), cudaMemcpyDeviceToHost, stream));
-        CHECK_CUDA(cudaMemcpyAsync(endpointLoss, last.data, count * sizeof(double), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(endpoint, ws.population.data, size * sizeof(double), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(endpointLoss, ws.last.data, count * sizeof(double), cudaMemcpyDeviceToHost, stream));
     }
     CHECK_CUDA(cudaStreamSynchronize(stream));
-    CHECK_CUDA(cudaEventElapsedTime(milliseconds, begin, finish));
+    drain.s = nullptr;
+    CHECK_CUDA(cudaEventElapsedTime(milliseconds, ws.begin, ws.finish));
     return 0;
 }
 
