@@ -13,25 +13,43 @@ __host__ __device__ constexpr int workStride(int n,int dim,bool history,bool cac
     int m=dim?dim:n;
     return (2+(history?2*H:0))*m+(dim?n:0)+(cached?0:VectorStride*(n/48));
 }
-__device__ double sum(double v){
+__device__ __forceinline__ double sum(double v){
     __shared__ double s[8];
     int id=threadIdx.x;
-    for(int i=16;i;i/=2)v+=__shfl_down_sync(0xffffffff,v,i);
-    if(id%32==0)s[id/32]=v;
+    #pragma unroll
+    for(int i=16;i;i/=2)v+=__shfl_xor_sync(0xffffffffu,v,i);
+    if((id&31)==0)s[id>>5]=v;
     __syncthreads();
     double a=0;
+    #pragma unroll
     for(int i=0;i<8;i++)a+=s[i];
     __syncthreads();
     return a;
 }
+__device__ __forceinline__ void sum2(double &a,double &b){
+    __shared__ double s[2][8];
+    int id=threadIdx.x;
+    #pragma unroll
+    for(int i=16;i;i/=2){
+        a+=__shfl_xor_sync(0xffffffffu,a,i);
+        b+=__shfl_xor_sync(0xffffffffu,b,i);
+    }
+    if((id&31)==0){int w=id>>5;s[0][w]=a;s[1][w]=b;}
+    __syncthreads();
+    double ra=0,rb=0;
+    #pragma unroll
+    for(int i=0;i<8;i++){ra+=s[0][i];rb+=s[1][i];}
+    __syncthreads();
+    a=ra;b=rb;
+}
 #define EACH(i,n) for(int i=threadIdx.x;i<(n);i+=256)
-__device__ double dot(double *x,double *y,int n){
+__device__ __forceinline__ double dot(const double *x,const double *y,int n){
     double v=0;
     EACH(i,n)v+=x[i]*y[i];
     return sum(v);
 }
-// Pad both tensor strides so a warp reading along any leg spreads across banks.
-constexpr int Plane=16*17+1;
+// XOR-swizzled 16x16x16 residual tensor (exact 32,768 B, zero bank conflicts along all 3 contraction legs).
+__device__ __forceinline__ int eIdx(int a,int b,int c){ return (a<<8)|(b<<4)|(c^a); }
 struct Loss {
     double sse,squares;
     __device__ double objective(double lambda) const {
@@ -39,24 +57,22 @@ struct Loss {
     }
 };
 // Direct residuals keep the loss meaningful when two products nearly cancel.
+// Computing yz = y*z once per product across all 16 a-accumulators cuts FP64 ops by 1.88x and y,z loads by 4x.
 __device__ Loss loss(const double *x,double *e,int n,bool needNorm,double *norm){
     double v=0;
-    int b=threadIdx.x/16,c=threadIdx.x%16;
-    // Reuse the second and third legs across four independent accumulators.
-    for(int a=0;a<16;a+=4){
-        double w[4];
+    int b=threadIdx.x>>4,c=threadIdx.x&15;
+    double w[16];
+    #pragma unroll
+    for(int a=0;a<16;a++)w[a]=-double((a&3)==(b>>2) && (b&3)==(c>>2) && (c&3)==(a>>2));
+    for(int t=0;t<n;t+=48){
+        double yz=x[t+16+b]*x[t+32+c];
         #pragma unroll
-        for(int j=0;j<4;j++)w[j]=-double(j==b/4 && b%4==c/4 && c%4==a/4);
-        for(int t=0;t<n;t+=48){
-            double y=x[t+16+b],z=x[t+32+c];
-            #pragma unroll
-            for(int j=0;j<4;j++)w[j]+=x[t+a+j]*y*z;
-        }
-        #pragma unroll
-        for(int j=0;j<4;j++){
-            e[(a+j)*Plane+b*17+c]=w[j];
-            v+=w[j]*w[j];
-        }
+        for(int a=0;a<16;a++)w[a]=fma(x[t+a],yz,w[a]);
+    }
+    #pragma unroll
+    for(int a=0;a<16;a++){
+        e[eIdx(a,b,c)]=w[a];
+        v=fma(w[a],w[a],v);
     }
     double sse=sum(v),squares=0;
     if(needNorm){
@@ -64,8 +80,9 @@ __device__ Loss loss(const double *x,double *e,int n,bool needNorm,double *norm)
             double q=x[i]*x[i];
             // Each leg occupies exactly half a warp, including the last partial warp.
             unsigned mask=0xffffu<<(threadIdx.x&16);
+            #pragma unroll
             for(int d=8;d;d/=2)q+=__shfl_down_sync(mask,q,d,16);
-            if(i%16==0)norm[i/16]=q;
+            if((i&15)==0)norm[i>>4]=q;
         }
         __syncthreads();
         EACH(t,n/48)squares+=norm[3*t]*norm[3*t+1]*norm[3*t+2];
@@ -78,25 +95,26 @@ __device__ void gradient(const double *x,const double *e,double *g,int n,double 
     // M[a,b] = sum_c E[a,b,c] w[c] serves both M v and M^T u. The lane
     // computing row a sends its column contribution to lane b.
     EACH(i,n/3){
-        int t=i/16*48,a=i%16;
+        int t=(i>>4)*48,a=i&15;
         unsigned mask=0xffffu<<(threadIdx.x&16);
         double du=0,dv=0,dw=0;
+        double xa=x[t+a];
         for(int j=0;j<16;j++){
             int b=(a+j)&15;
             double ab=0,bc=0;
             #pragma unroll
             for(int k=0;k<16;k++){
-                ab+=e[a*Plane+b*17+k]*x[t+32+k];
-                bc+=e[k*Plane+j*17+a]*x[t+k];
+                ab=fma(e[eIdx(a,b,k)],x[t+32+k],ab);
+                bc=fma(e[eIdx(k,j,a)],x[t+k],bc);
             }
-            du+=ab*x[t+16+b];
-            dv+=__shfl_sync(mask,ab*x[t+a],(a+16-j)&15,16);
-            dw+=bc*x[t+16+j];
+            du=fma(ab,x[t+16+b],du);
+            dv+=__shfl_sync(mask,ab*xa,(a+16-j)&15,16);
+            dw=fma(bc,x[t+16+j],dw);
         }
         // Differentiate the half objective directly, including at a zero leg.
         if(lambda){
             double u=norm[t/16],v=norm[t/16+1],w=norm[t/16+2];
-            du+=lambda*x[t+a]*v*w;
+            du+=lambda*xa*v*w;
             dv+=lambda*x[t+16+a]*w*u;
             dw+=lambda*x[t+32+a]*u*v;
         }
@@ -159,22 +177,22 @@ __device__ double retract(double *x,int n,double limit,double *coefficient){
 __device__ bool tangent(const double *x,const double *coefficient,double *p,int n,bool bind){
     double pn=0,nn=0;
     EACH(i,n){
-        double normal=x[i]*coefficient[i/16];
-        pn+=p[i]*normal;
-        nn+=normal*normal;
+        double normal=x[i]*coefficient[i>>4];
+        pn=fma(p[i],normal,pn);
+        nn=fma(normal,normal,nn);
     }
-    pn=sum(pn);
-    nn=sum(nn);
+    sum2(pn,nn);
     if(!(nn>0) || (!bind && pn>=0))return false;
     double alpha=pn/nn;
-    EACH(i,n)p[i]-=alpha*x[i]*coefficient[i/16];
+    EACH(i,n)p[i]-=alpha*x[i]*coefficient[i>>4];
     return true;
 }
 
 template<bool bounded>
-__global__ void optimize(double *data,double *work,double *report,int n,int steps,int history,
-                         Projection proj,double scale,bool matched,bool cached,const double *limits){
-    __shared__ double e[16*Plane],rho[H],alpha[H];
+__global__ void optimize(double * __restrict__ data,double * __restrict__ work,double * __restrict__ report,
+                         int n,int steps,int history,
+                         Projection proj,double scale,bool matched,bool cached,const double * __restrict__ limits){
+    __shared__ double e[4096],rho[H],alpha[H];
     extern __shared__ double vectors[];
     if constexpr(bounded){
         proj={};
@@ -264,9 +282,9 @@ __global__ void optimize(double *data,double *work,double *report,int n,int step
         double sy=0,yy=0;
         EACH(i,m){
             double s=proj.dim?-a*p[i]:z[i]-x[i];
-            double y=gz[i]-g[i];sy+=s*y;yy+=y*y;
+            double y=gz[i]-g[i];sy=fma(s,y,sy);yy=fma(y,y,yy);
         }
-        sy=sum(sy);yy=sum(yy);
+        sum2(sy,yy);
         if(history && sy>1.e-24 && yy>0 && isfinite(sy) && isfinite(yy)){
             EACH(i,m){
                 S[next*m+i]=proj.dim?-a*p[i]:z[i]-x[i];
@@ -307,8 +325,10 @@ struct Buffer {
 };
 struct Workspace {
     Buffer batch,sparse,limits;
+    cudaStream_t stream=nullptr;
     cudaEvent_t begin=nullptr,end=nullptr;
     bool cacheVectors=false;
+    int smCount=188;
 };
 #define CHECK(x) do{auto err=(x);if(err!=cudaSuccess)return int(err);}while(0)
 int run(double *data,double *stats,int r,int count,int steps,int history,float *ms,double scale,
@@ -326,6 +346,8 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
     if(!ws.begin){
         int limit;
         CHECK(cudaDeviceGetAttribute(&limit,cudaDevAttrMaxSharedMemoryPerBlockOptin,device));
+        int sm=188;
+        if(cudaDeviceGetAttribute(&sm,cudaDevAttrMultiProcessorCount,device)==cudaSuccess && sm>0)ws.smCount=sm;
         ws.cacheVectors=limit>=96*1024;
         if(ws.cacheVectors){
             CHECK(cudaFuncSetAttribute(optimize<false>,cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -333,9 +355,11 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
             CHECK(cudaFuncSetAttribute(optimize<true>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        CachedRank*VectorStride*sizeof(double)));
         }
+        CHECK(cudaStreamCreateWithFlags(&ws.stream,cudaStreamNonBlocking));
         CHECK(cudaEventCreate(&ws.begin));
     }
     if(!ws.end)CHECK(cudaEventCreate(&ws.end));
+    cudaStream_t stream=ws.stream;
     Projection projection{};
     int n=r*48;
     if(limits){
@@ -343,7 +367,7 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
             if(!(limits[i]>0 && std::isfinite(8*limits[i])))return int(cudaErrorInvalidValue);
         size_t bytes=count*sizeof(double);
         CHECK(ws.limits.reserve(bytes));
-        CHECK(cudaMemcpy(ws.limits.ptr,limits,bytes,cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpyAsync(ws.limits.ptr,limits,bytes,cudaMemcpyHostToDevice,stream));
     }
     if(dim){
         int rows=dim+n,nnz=offset[rows];
@@ -352,9 +376,9 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
         CHECK(ws.sparse.reserve(a+b+c));
         double *w=ws.sparse.ptr;
         int *ix=(int*)(w+nnz);
-        CHECK(cudaMemcpy(w,weight,a,cudaMemcpyHostToDevice));
-        CHECK(cudaMemcpy(ix,index,b,cudaMemcpyHostToDevice));
-        CHECK(cudaMemcpy(ix+nnz,offset,c,cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpyAsync(w,weight,a,cudaMemcpyHostToDevice,stream));
+        CHECK(cudaMemcpyAsync(ix,index,b,cudaMemcpyHostToDevice,stream));
+        CHECK(cudaMemcpyAsync(ix+nnz,offset,c,cudaMemcpyHostToDevice,stream));
         projection={ix+nnz,ix,w,dim};
     }
     bool cached=ws.cacheVectors && r<=CachedRank;
@@ -363,16 +387,18 @@ int run(double *data,double *stats,int r,int count,int steps,int history,float *
     size_t scratch=size_t(count)*workStride(n,dim,history!=0,cached);
     CHECK(ws.batch.reserve((elements+scratch)*sizeof(double)+sb));
     double *x=ws.batch.ptr,*work=x+elements,*report=work+scratch;
-    CHECK(cudaMemcpy(x,data,elements*sizeof(double),cudaMemcpyHostToDevice));
-    CHECK(cudaEventRecord(ws.begin));
+    CHECK(cudaMemcpyAsync(x,data,elements*sizeof(double),cudaMemcpyHostToDevice,stream));
+    CHECK(cudaEventRecord(ws.begin,stream));
     if(limits)
-        optimize<true><<<count,256,shared>>>(x,work,report,n,steps,history,{},0,false,cached,ws.limits.ptr);
+        optimize<true><<<count,256,shared,stream>>>(x,work,report,n,steps,history,{},0,false,cached,ws.limits.ptr);
     else
-        optimize<false><<<count,256,shared>>>(x,work,report,n,steps,history,projection,scale,matched,cached,nullptr);
-    CHECK(cudaGetLastError());CHECK(cudaEventRecord(ws.end));CHECK(cudaEventSynchronize(ws.end));
+        optimize<false><<<count,256,shared,stream>>>(x,work,report,n,steps,history,projection,scale,matched,cached,nullptr);
+    CHECK(cudaGetLastError());
+    CHECK(cudaEventRecord(ws.end,stream));
+    CHECK(cudaMemcpyAsync(data,x,elements*sizeof(double),cudaMemcpyDeviceToHost,stream));
+    CHECK(cudaMemcpyAsync(stats,report,sb,cudaMemcpyDeviceToHost,stream));
+    CHECK(cudaStreamSynchronize(stream));
     CHECK(cudaEventElapsedTime(ms,ws.begin,ws.end));
-    CHECK(cudaMemcpy(data,x,elements*sizeof(double),cudaMemcpyDeviceToHost));
-    CHECK(cudaMemcpy(stats,report,sb,cudaMemcpyDeviceToHost));
     return 0;
 }
 }
