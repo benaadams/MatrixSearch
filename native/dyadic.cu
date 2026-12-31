@@ -64,21 +64,44 @@ __device__ long long termScore(const int* term) {
     return result;
 }
 
-__device__ unsigned long long appendHash(unsigned long long hash, int value) {
+__host__ __device__ constexpr unsigned long long zeroLegHash() {
+    unsigned long long h = 1469598103934665603ULL;
+    for (int i = 0; i < 16; ++i) h *= 1099511628211ULL;
+    return h;
+}
+constexpr unsigned long long ZeroLegHash = zeroLegHash();
+
+__device__ __forceinline__ unsigned long long appendHash(unsigned long long hash, int value) {
     return (hash ^ (unsigned)value) * 1099511628211ULL;
 }
 
-__device__ unsigned long long factorHash(const int* factor) {
+__device__ __forceinline__ unsigned long long factorHash(const int* factor) {
     unsigned long long result = 1469598103934665603ULL;
+    #pragma unroll
     for (int coordinate = 0; coordinate < 16; coordinate++) result = appendHash(result, factor[coordinate]);
     return result;
+}
+
+__device__ __forceinline__ unsigned blockMax64(unsigned val) {
+    __shared__ unsigned wmax[2];
+    unsigned m = __reduce_max_sync(0xffffffffu, val);
+    if ((threadIdx.x & 31) == 0) wmax[threadIdx.x >> 5] = m;
+    __syncthreads();
+    return max(wmax[0], wmax[1]);
 }
 
 __device__ void updateHashes(const int* terms, unsigned long long* hashes, int slot) {
     if (threadIdx.x < 3) hashes[slot * 3 + threadIdx.x] = factorHash(terms + slot * 48 + threadIdx.x * 16);
 }
 
-__device__ bool applyRule(int* terms, unsigned long long* hashes, WalkState& state, int capacity, int magnitude, int denominator, RuleScratch& scratch) {
+__device__ __forceinline__ long long termScoreFromMasks(unsigned m01, unsigned m2) {
+    unsigned nz0 = m01 & 0xffffu, nz1 = m01 >> 16, nz2 = m2 & 0xffffu;
+    if (!nz0 || !nz1 || !nz2) return 0;
+    return 1000000LL + __popc(m01) + __popc(nz2);
+}
+
+__device__ bool applyRule(int* terms, unsigned long long* hashes, WalkState& state, int capacity, int magnitude, int denominator, RuleScratch& scratch, unsigned long long* cachedF0 = nullptr, unsigned long long* cachedF1 = nullptr, unsigned long long* cachedF2 = nullptr) {
+    __shared__ unsigned scoreMasks[8]; // [0..3]: before term0/1 (w0,w1); [4..7]: after term0/1 (w0,w1)
     DyadicOperation& operation = scratch.operation;
     if (threadIdx.x == 0) {
         scratch.invalid = 0; scratch.oldSlots = state.slots;
@@ -94,18 +117,21 @@ __device__ bool applyRule(int* terms, unsigned long long* hashes, WalkState& sta
     }
     __syncthreads();
     if (scratch.invalid) return false;
-    for (int index = threadIdx.x; index < scratch.beforeCount * 48; index += blockDim.x) {
+    int bc = scratch.beforeCount, ac = scratch.afterCount;
+    for (int index = threadIdx.x; index < bc * 48; index += blockDim.x) {
         int slot = index < 48 ? operation.first : operation.second;
         scratch.before[index] = terms[slot * 48 + index % 48];
     }
     __syncthreads();
     if (threadIdx.x == 0 && operation.kind == 4 && !zeroTerm(scratch.before)) atomicOr(&scratch.invalid, 1);
     if (threadIdx.x == 0 && operation.kind == 5 && !zeroTerm(operation.auxiliary)) atomicOr(&scratch.invalid, 1);
-    for (int index = threadIdx.x; index < scratch.afterCount * 48; index += blockDim.x) {
-        int coordinate = index % 16, leg = (index % 48) / 16, output = index / 48;
+    long long qMask = (long long)((512 / denominator) - 1);
+    long long limLL = magnitude * 512LL;
+    for (int index = threadIdx.x; index < ac * 48; index += blockDim.x) {
+        int coordinate = index & 15, rem = index >= 48 ? index - 48 : index, leg = rem >> 4, output = index >= 48;
         long long value = 0;
         if (operation.kind == 0) {
-            value = scratch.before[index % 48];
+            value = scratch.before[rem];
             if (leg == operation.leg) value = output == 0 ? operation.auxiliary[coordinate] : value - operation.auxiliary[coordinate];
         } else if (operation.kind == 1) {
             value = scratch.before[index];
@@ -121,50 +147,83 @@ __device__ bool applyRule(int* terms, unsigned long long* hashes, WalkState& sta
             value /= divisor;
         } else if (operation.kind == 3) {
             value = scratch.before[index];
-            if (leg == operation.leg && scratch.before[index % 48] != scratch.before[index % 48 + 48]) atomicOr(&scratch.invalid, 1);
+            if (leg == operation.leg && scratch.before[rem] != scratch.before[rem + 48]) atomicOr(&scratch.invalid, 1);
             if (output == 0 && leg == (operation.leg + 1) % 3) {
                 long long product = (long long)scratch.before[index + 48] * operation.numerator;
-                if (product % operation.denominator) atomicOr(&scratch.invalid, 1);
-                value += product / operation.denominator;
+                if (operation.denominator == 2) {
+                    if (product & 1LL) atomicOr(&scratch.invalid, 1);
+                    value += product >> 1;
+                } else {
+                    if (product % operation.denominator) atomicOr(&scratch.invalid, 1);
+                    value += product / operation.denominator;
+                }
             }
             if (output == 1 && leg == (operation.leg + 2) % 3) {
                 long long product = (long long)scratch.before[index - 48] * operation.numerator;
-                if (product % operation.denominator) atomicOr(&scratch.invalid, 1);
-                value -= product / operation.denominator;
+                if (operation.denominator == 2) {
+                    if (product & 1LL) atomicOr(&scratch.invalid, 1);
+                    value -= product >> 1;
+                } else {
+                    if (product % operation.denominator) atomicOr(&scratch.invalid, 1);
+                    value -= product / operation.denominator;
+                }
             }
         } else if (operation.kind == 5) value = operation.auxiliary[index];
-        if (value < -magnitude * 512LL || value > magnitude * 512LL || value % (512 / denominator)) atomicOr(&scratch.invalid, 1);
+        if (value < -limLL || value > limLL || (value & qMask)) atomicOr(&scratch.invalid, 1);
         scratch.after[index] = value >= INT_MIN && value <= INT_MAX ? (int)value : 0;
     }
     __syncthreads();
     if (scratch.invalid) return false;
-    if (threadIdx.x == 0) {
-        long long previousRank = state.score / 1000000;
-        for (int index = 0; index < scratch.beforeCount; index++) state.score -= termScore(scratch.before + index * 48);
-        for (int index = 0; index < scratch.afterCount; index++) state.score += termScore(scratch.after + index * 48);
-        state.rankReductions += state.score / 1000000 < previousRank;
+    // Compute before/after termScore masks in parallel via warp ballots (avoids 384-element serial scan on thread 0).
+    int lane = threadIdx.x, wId = lane >> 5, wLane = lane & 31;
+    if (bc >= 1) { unsigned m = __ballot_sync(0xffffffffu, lane < 48 && scratch.before[lane] != 0); if (!wLane) scoreMasks[wId] = m; }
+    if (bc == 2) { unsigned m = __ballot_sync(0xffffffffu, lane < 48 && scratch.before[48 + lane] != 0); if (!wLane) scoreMasks[2 + wId] = m; }
+    if (ac >= 1) { unsigned m = __ballot_sync(0xffffffffu, lane < 48 && scratch.after[lane] != 0); if (!wLane) scoreMasks[4 + wId] = m; }
+    if (ac == 2) { unsigned m = __ballot_sync(0xffffffffu, lane < 48 && scratch.after[48 + lane] != 0); if (!wLane) scoreMasks[6 + wId] = m; }
+    // Write terms and hash directly from SMEM scratch.after in parallel (no global re-read or intermediate barrier!).
+    int slot0 = operation.kind == 5 ? scratch.oldSlots : operation.first;
+    int slot1 = operation.kind == 0 ? scratch.oldSlots : operation.second;
+    for (int index = lane; index < ac * 48; index += blockDim.x) {
+        int slot = index < 48 ? slot0 : slot1;
+        terms[slot * 48 + (index < 48 ? index : index - 48)] = scratch.after[index];
     }
-    for (int index = threadIdx.x; index < scratch.afterCount * 48; index += blockDim.x) {
-        int slot = operation.first;
-        if (operation.kind == 5) slot = scratch.oldSlots;
-        else if (index >= 48) slot = operation.kind == 0 ? scratch.oldSlots : operation.second;
-        terms[slot * 48 + index % 48] = scratch.after[index];
+    if (lane < ac * 3) {
+        int outIdx = lane >= 3 ? 1 : 0;
+        int ax = outIdx ? (lane - 3) : lane;
+        int slot = outIdx ? slot1 : slot0;
+        unsigned long long h = factorHash(scratch.after + outIdx * 48 + ax * 16);
+        hashes[slot * 3 + ax] = h;
+        if (cachedF0) {
+            if (ax == 0) cachedF0[slot] = h;
+            else if (ax == 1) cachedF1[slot] = h;
+            else cachedF2[slot] = h;
+        }
     }
-    __syncthreads();
-    if (scratch.afterCount) updateHashes(terms, hashes, operation.kind == 5 ? scratch.oldSlots : operation.first);
-    if (scratch.afterCount == 2) updateHashes(terms, hashes, operation.kind == 0 ? scratch.oldSlots : operation.second);
     __syncthreads();
     if (operation.kind == 1 || operation.kind == 4) {
         int removed = operation.kind == 1 ? operation.second : operation.first;
         int last = scratch.oldSlots - 1;
         if (removed != last) {
-            for (int index = threadIdx.x; index < 48; index += blockDim.x) terms[removed * 48 + index] = terms[last * 48 + index];
-            if (threadIdx.x < 3) hashes[removed * 3 + threadIdx.x] = hashes[last * 3 + threadIdx.x];
+            for (int index = lane; index < 48; index += blockDim.x) terms[removed * 48 + index] = terms[last * 48 + index];
+            if (lane < 3) {
+                unsigned long long h = hashes[last * 3 + lane];
+                hashes[removed * 3 + lane] = h;
+                if (cachedF0) {
+                    if (lane == 0) cachedF0[removed] = h;
+                    else if (lane == 1) cachedF1[removed] = h;
+                    else cachedF2[removed] = h;
+                }
+            }
         }
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        state.slots += scratch.afterCount - scratch.beforeCount;
+    if (lane == 0) {
+        long long previousRank = state.score / 1000000;
+        if (bc >= 1) state.score -= termScoreFromMasks(scoreMasks[0], scoreMasks[1]);
+        if (bc == 2) state.score -= termScoreFromMasks(scoreMasks[2], scoreMasks[3]);
+        if (ac >= 1) state.score += termScoreFromMasks(scoreMasks[4], scoreMasks[5]);
+        if (ac == 2) state.score += termScoreFromMasks(scoreMasks[6], scoreMasks[7]);
+        state.rankReductions += state.score / 1000000 < previousRank;
+        state.slots += ac - bc;
         state.peakSlots = max(state.peakSlots, state.slots);
         state.accepted[operation.kind]++;
     }
@@ -369,10 +428,10 @@ __device__ int bridgeRatio(int lane) {
     return (lane < 4 ? 2 : lane < 8 ? 1 : 4) * (lane & 2 ? -1 : 1);
 }
 
-__device__ unsigned long long termKey(const unsigned long long* factors, int leg = -1, unsigned long long replacement = 0) {
-    unsigned long long key = 0;
-    for (int axis = 0; axis < 3; axis++)
-        key = (key ^ (axis == leg ? replacement : factors[axis])) * 0x9e3779b97f4a7c15ULL;
+__device__ __forceinline__ unsigned long long termKey3(unsigned long long a, unsigned long long b, unsigned long long c) {
+    unsigned long long key = a * 0x9e3779b97f4a7c15ULL;
+    key = (key ^ b) * 0x9e3779b97f4a7c15ULL;
+    key = (key ^ c) * 0x9e3779b97f4a7c15ULL;
     key ^= key >> 30;
     key *= 0xbf58476d1ce4e5b9ULL;
     key ^= key >> 27;
@@ -386,23 +445,21 @@ __device__ bool seen(WalkState& state, unsigned long long key) {
     return true;
 }
 
-__device__ void proposeBridge(const int* terms, const unsigned long long* hashes, WalkState& state, int capacity, int magnitude, int denominator, DyadicOperation& operation) {
-    __shared__ unsigned long long factors[64 * 3];
+__device__ void proposeBridge(const int* terms, const unsigned long long* f0Arr, const unsigned long long* f1Arr, const unsigned long long* f2Arr, WalkState& state, int capacity, int magnitude, int denominator, DyadicOperation& operation) {
     __shared__ unsigned long long subtotals[2], currentKey;
-    __shared__ unsigned choice, seed;
+    __shared__ unsigned seed;
+    __shared__ int legBuf[64];
     int lane = threadIdx.x, count = state.slots;
     if (!lane) {
         operation = {};
         operation.kind = -1;
         operation.denominator = 1;
-        choice = 0;
         seed = advance(state.random);
     }
-    for (int index = lane; index < count * 3; index += 64) factors[index] = hashes[index];
     __syncthreads();
     if (count < 2) return;
     if (state.visited) {
-        unsigned long long subtotal = lane < count ? termKey(factors + lane * 3) : 0;
+        unsigned long long subtotal = lane < count ? termKey3(f0Arr[lane], f1Arr[lane], f2Arr[lane]) : 0;
         for (int offset = 16; offset; offset >>= 1) subtotal += __shfl_down_sync(0xffffffffU, subtotal, offset);
         if (lane % 32 == 0) subtotals[lane / 32] = subtotal;
         __syncthreads();
@@ -420,27 +477,37 @@ __device__ void proposeBridge(const int* terms, const unsigned long long* hashes
             operation.leg = state.previousLeg;
         }
     } else {
+        unsigned best = 0;
         if (lane < count) {
-            unsigned best = 0;
-            if (zeroTerm(terms + lane * 48)) best = (4U << 28) | lane;
-            for (int partner = 0; partner < lane; partner++) {
-                int mask = (factors[lane * 3] == factors[partner * 3]) |
-                    ((factors[lane * 3 + 1] == factors[partner * 3 + 1]) << 1) |
-                    ((factors[lane * 3 + 2] == factors[partner * 3 + 2]) << 2);
+            unsigned long long f0 = f0Arr[lane], f1 = f1Arr[lane], f2 = f2Arr[lane];
+            if ((f0 == ZeroLegHash || f1 == ZeroLegHash || f2 == ZeroLegHash) && zeroTerm(terms + lane * 48))
+                best = (4U << 28) | lane;
+            // Balanced triangle fold: every lane 0..count-1 checks <= count/2 pairs (2x fewer iterations in warp 1!).
+            int half = count >> 1;
+            int even = (count & 1) == 0;
+            int pFirst = state.previousFirst, pSecond = state.previousSecond, pRatio = state.previousRatio;
+            unsigned sVal = seed;
+            for (int step = 1; step <= half; ++step) {
+                if (even && step == half && lane >= half) break;
+                int other = lane + step;
+                if (other >= count) other -= count;
+                int mask = (f0 == f0Arr[other]) |
+                    ((f1 == f1Arr[other]) << 1) |
+                    ((f2 == f2Arr[other]) << 2);
                 if (!mask) continue;
-                bool repeated = state.previousRatio && ((lane == state.previousFirst && partner == state.previousSecond) ||
-                    (lane == state.previousSecond && partner == state.previousFirst));
+                int hi = lane > other ? lane : other;
+                int lo = lane > other ? other : lane;
+                bool repeated = pRatio && ((hi == pFirst && lo == pSecond) || (hi == pSecond && lo == pFirst));
                 unsigned priority = __popc(mask) >= 2 ? 3 : repeated ? 1 : 2;
-                unsigned pair = lane | (partner << 6) | (mask << 12);
-                best = max(best, (priority << 28) | ((bridgeNoise(seed, pair) & 8191) << 15) | pair);
+                unsigned pair = hi | (lo << 6) | (mask << 12);
+                best = max(best, (priority << 28) | ((bridgeNoise(sVal, pair) & 8191) << 15) | pair);
             }
-            if (best) atomicMax(&choice, best);
         }
-        __syncthreads();
+        unsigned winnerChoice = blockMax64(best);
         if (!lane) {
-            int priority = choice >> 28, mask = (choice >> 12) & 7;
-            operation.first = choice & 63;
-            operation.second = (choice >> 6) & 63;
+            int priority = winnerChoice >> 28, mask = (winnerChoice >> 12) & 7;
+            operation.first = winnerChoice & 63;
+            operation.second = (winnerChoice >> 6) & 63;
             if (priority == 4) operation.kind = 4;
             else if (priority == 3) {
                 operation.kind = 1;
@@ -459,10 +526,10 @@ __device__ void proposeBridge(const int* terms, const unsigned long long* hashes
     __syncthreads();
     int first = operation.first, leg = operation.leg;
     int limit = magnitude * 512, quantum = 512 / denominator;
+    const unsigned long long* legArr = leg == 0 ? f0Arr : (leg == 1 ? f1Arr : f2Arr);
     if (operation.kind == 0) {
-        if (!lane) choice = 0;
-        __syncthreads();
-        if (lane < count && lane != first && factors[lane * 3 + leg] != factors[first * 3 + leg]) {
+        unsigned cand = 0;
+        if (lane < count && lane != first && legArr[lane] != legArr[first]) {
             int score = 32;
             bool valid = true;
             unsigned long long rest = 1469598103934665603ULL;
@@ -473,94 +540,136 @@ __device__ void proposeBridge(const int* terms, const unsigned long long* hashes
                 score += (source == part && part != 0) * 2 - (source == 0 && part != 0);
             }
             if (state.visited && valid) {
-                const auto* original = factors + first * 3;
-                valid = !seen(state, currentKey - termKey(original) + termKey(original, leg, factors[lane * 3 + leg]) + termKey(original, leg, rest));
+                unsigned long long a = f0Arr[first], b = f1Arr[first], c = f2Arr[first];
+                unsigned long long repl1 = legArr[lane];
+                unsigned long long origK = termKey3(a, b, c);
+                unsigned long long k1 = leg == 0 ? termKey3(repl1, b, c) : (leg == 1 ? termKey3(a, repl1, c) : termKey3(a, b, repl1));
+                unsigned long long k2 = leg == 0 ? termKey3(rest, b, c) : (leg == 1 ? termKey3(a, rest, c) : termKey3(a, b, rest));
+                valid = !seen(state, currentKey - origK + k1 + k2);
             }
             unsigned noise = bridgeNoise(seed, lane);
-            if (valid) atomicMax(&choice, ((score + (noise & 7)) << 16) | (noise & 0xffc0U) | lane);
+            if (valid) cand = ((score + (noise & 7)) << 16) | (noise & 0xffc0U) | lane;
         }
-        __syncthreads();
-        if (!choice) { if (!lane) operation.kind = -1; return; }
-        if (!lane) operation.second = choice & 63;
-        if (lane < 16) operation.auxiliary[lane] = terms[(choice & 63) * 48 + leg * 16 + lane];
+        unsigned winnerChoice = blockMax64(cand);
+        if (!winnerChoice) { if (!lane) operation.kind = -1; return; }
+        if (!lane) operation.second = winnerChoice & 63;
+        if (lane < 16) operation.auxiliary[lane] = terms[(winnerChoice & 63) * 48 + leg * 16 + lane];
     } else if (operation.kind == 3) {
         int second = operation.second;
-        int left = lane & 1 ? second : first, right = lane & 1 ? first : second;
-        if (!lane) choice = 0;
+        int inputLeg = (leg + 1) % 3, outputLeg = (leg + 2) % 3;
+        // Collaboratively preload all 4 needed 16-int legs into SMEM (64 threads x 1 int each).
+        {
+            int which = lane >> 4, coord = lane & 15;
+            int srcSlot = (which & 2) ? second : first;
+            int srcLeg = (which & 1) ? outputLeg : inputLeg;
+            legBuf[lane] = terms[srcSlot * 48 + srcLeg * 16 + coord];
+        }
         __syncthreads();
+        int left = lane & 1 ? second : first, right = lane & 1 ? first : second;
+        int q2Mask = 2 * quantum - 1;
+        unsigned cand = 0;
         if (lane < 12) {
             int ratio = bridgeRatio(lane);
             bool inverse = state.previousRatio == -ratio && left == state.previousFirst &&
                            right == state.previousSecond && leg == state.previousLeg;
             int score = 40;
             bool valid = true;
-            int inputLeg = (leg + 1) % 3, outputLeg = (leg + 2) % 3;
             unsigned long long inputHash = 1469598103934665603ULL, outputHash = inputHash;
             int inputBits = 0, outputBits = 0;
+            const int* leftIn = legBuf + ((lane & 1) ? 32 : 0);
+            const int* leftOut = legBuf + ((lane & 1) ? 48 : 16);
+            const int* rightIn = legBuf + ((lane & 1) ? 0 : 32);
+            const int* rightOut = legBuf + ((lane & 1) ? 16 : 48);
+            #pragma unroll
             for (int coordinate = 0; coordinate < 16; coordinate++) {
-                int input = inputLeg * 16 + coordinate, output = outputLeg * 16 + coordinate;
-                int beforeInput = terms[left * 48 + input], beforeOutput = terms[right * 48 + output];
-                int afterInput = 2 * beforeInput + ratio * terms[right * 48 + input];
-                int afterOutput = 2 * beforeOutput - ratio * terms[left * 48 + output];
+                int beforeInput = leftIn[coordinate], beforeOutput = rightOut[coordinate];
+                int afterInput = 2 * beforeInput + ratio * rightIn[coordinate];
+                int afterOutput = 2 * beforeOutput - ratio * leftOut[coordinate];
                 valid &= abs(afterInput) <= 2 * limit && abs(afterOutput) <= 2 * limit &&
-                         !(afterInput % (2 * quantum)) && !(afterOutput % (2 * quantum));
+                         !(afterInput & q2Mask) && !(afterOutput & q2Mask);
                 score += (beforeInput != 0) + (beforeOutput != 0) - (afterInput != 0) - (afterOutput != 0);
                 inputBits |= afterInput;
                 outputBits |= afterOutput;
-                inputHash = appendHash(inputHash, afterInput / 2);
-                outputHash = appendHash(outputHash, afterOutput / 2);
+                inputHash = appendHash(inputHash, afterInput >> 1);
+                outputHash = appendHash(outputHash, afterOutput >> 1);
             }
             if (state.visited && valid) {
-                const auto* leftTerm = factors + left * 3;
-                const auto* rightTerm = factors + right * 3;
-                valid = !seen(state, currentKey - termKey(leftTerm) - termKey(rightTerm)
-                    + termKey(leftTerm, inputLeg, inputHash) + termKey(rightTerm, outputLeg, outputHash));
+                unsigned long long la = f0Arr[left], lb = f1Arr[left], lc = f2Arr[left];
+                unsigned long long ra = f0Arr[right], rb = f1Arr[right], rc = f2Arr[right];
+                unsigned long long lK = termKey3(la, lb, lc), rK = termKey3(ra, rb, rc);
+                unsigned long long lNew = inputLeg == 0 ? termKey3(inputHash, lb, lc) : (inputLeg == 1 ? termKey3(la, inputHash, lc) : termKey3(la, lb, inputHash));
+                unsigned long long rNew = outputLeg == 0 ? termKey3(outputHash, rb, rc) : (outputLeg == 1 ? termKey3(ra, outputHash, rc) : termKey3(ra, rb, outputHash));
+                valid = !seen(state, currentKey - lK - rK + lNew + rNew);
             }
-            bool merge = inputHash == factors[right * 3 + inputLeg] || outputHash == factors[left * 3 + outputLeg];
+            const unsigned long long* inArr = inputLeg == 0 ? f0Arr : (inputLeg == 1 ? f1Arr : f2Arr);
+            const unsigned long long* outArr = outputLeg == 0 ? f0Arr : (outputLeg == 1 ? f1Arr : f2Arr);
+            bool merge = inputHash == inArr[right] || outputHash == outArr[left];
             bool newMatch = false;
+            unsigned long long fLeftLeg = legArr[left];
+            unsigned long long fLeftOut = outArr[left];
+            unsigned long long fRightIn = inArr[right];
             for (int slot = 0; slot < count; slot++) {
                 if (slot == left || slot == right) continue;
-                bool shared = factors[slot * 3 + leg] == factors[left * 3 + leg];
-                bool matchInput = inputHash == factors[slot * 3 + inputLeg];
-                bool matchOutput = outputHash == factors[slot * 3 + outputLeg];
-                merge |= matchInput && (shared || factors[slot * 3 + outputLeg] == factors[left * 3 + outputLeg]);
-                merge |= matchOutput && (shared || factors[slot * 3 + inputLeg] == factors[right * 3 + inputLeg]);
+                bool shared = legArr[slot] == fLeftLeg;
+                bool matchInput = inputHash == inArr[slot];
+                bool matchOutput = outputHash == outArr[slot];
+                merge |= matchInput && (shared || outArr[slot] == fLeftOut);
+                merge |= matchOutput && (shared || inArr[slot] == fRightIn);
                 newMatch |= matchInput || matchOutput;
             }
             if (!inputBits || !outputBits) score += 512;
             else if (merge && !inverse) score += 256;
             else if (!inverse) score += 128 + (newMatch ? 6 : 0);
             unsigned noise = bridgeNoise(seed, lane);
-            if (valid) atomicMax(&choice, ((score + (noise & 7)) << 16) | (noise & 0xfff0U) | lane);
+            if (valid) cand = ((score + (noise & 7)) << 16) | (noise & 0xfff0U) | lane;
         }
-        __syncthreads();
-        if (!lane) {
-            if (!choice) { operation.kind = -1; return; }
-            int winner = choice & 15;
-            operation.first = winner & 1 ? second : first;
-            operation.second = winner & 1 ? first : second;
-            operation.numerator = bridgeRatio(winner);
-            operation.denominator = 2;
+        // All 12 candidates live in warp 0 (lanes 0..11), so warp-0 reduce needs zero SMEM atomics or barriers.
+        if (lane < 32) {
+            unsigned winnerChoice = __reduce_max_sync(0xffffffffu, cand);
+            if (!lane) {
+                if (!winnerChoice) { operation.kind = -1; return; }
+                int winner = winnerChoice & 15;
+                operation.first = winner & 1 ? second : first;
+                operation.second = winner & 1 ? first : second;
+                operation.numerator = bridgeRatio(winner);
+                operation.denominator = 2;
+            }
         }
     }
 }
 
+template<bool Bridge>
 __global__ void walkKernel(int* terms, unsigned long long* hashes, int* best, WalkState* states, int initialTerms, int capacity, int magnitude, int denominator, int steps, bool clearStats, DyadicOperation* trace, int* traceAccepted) {
     __shared__ RuleScratch scratch;
     __shared__ int save, active, position;
+    __shared__ unsigned long long sf0[Bridge ? 64 : 1], sf1[Bridge ? 64 : 1], sf2[Bridge ? 64 : 1];
     int walk = blockIdx.x;
     int* current = terms + (size_t)walk * capacity * 48;
     unsigned long long* currentHashes = hashes + (size_t)walk * capacity * 3;
     WalkState& state = states[walk];
     if (clearStats && threadIdx.x < 6) state.accepted[threadIdx.x] = 0;
     if (clearStats && threadIdx.x == 0) { state.rankReductions = 0; state.restarts = 0; state.skipped = 0; }
+    if constexpr (Bridge) {
+        if (threadIdx.x < state.slots) {
+            sf0[threadIdx.x] = currentHashes[threadIdx.x * 3];
+            sf1[threadIdx.x] = currentHashes[threadIdx.x * 3 + 1];
+            sf2[threadIdx.x] = currentHashes[threadIdx.x * 3 + 2];
+        }
+    }
     __syncthreads();
     for (int step = 0; step < steps; step++) {
         if (state.guided && state.steps > 0 && state.steps % state.restartPeriod == 0 && state.steps - state.bestStep >= state.restartPeriod) {
             int restored = state.bestTerms;
             for (int index = threadIdx.x; index < restored * 48; index += blockDim.x) current[index] = best[(size_t)walk * initialTerms * 48 + index];
             __syncthreads();
-            for (int index = threadIdx.x; index < restored * 3; index += blockDim.x) currentHashes[index] = factorHash(current + (index / 3) * 48 + (index % 3) * 16);
+            for (int index = threadIdx.x; index < restored * 3; index += blockDim.x) {
+                unsigned long long h = factorHash(current + (index / 3) * 48 + (index % 3) * 16);
+                currentHashes[index] = h;
+                if constexpr (Bridge) {
+                    int s = index / 3, ax = index % 3;
+                    if (ax == 0) sf0[s] = h; else if (ax == 1) sf1[s] = h; else sf2[s] = h;
+                }
+            }
             if (threadIdx.x == 0) {
                 state.slots = restored; state.score = state.bestScore; state.steps++; state.restarts++;
                 state.pending = state.previousRatio = 0;
@@ -570,20 +679,24 @@ __global__ void walkKernel(int* terms, unsigned long long* hashes, int* best, Wa
             __syncthreads();
             continue;
         }
-        if (state.bridge) {
-            proposeBridge(current, currentHashes, state, capacity, magnitude, denominator, scratch.operation);
+        if constexpr (Bridge) {
+            proposeBridge(current, sf0, sf1, sf2, state, capacity, magnitude, denominator, scratch.operation);
             __syncthreads();
             if (!threadIdx.x && trace) trace[step] = scratch.operation;
-        } else if (threadIdx.x == 0) {
-            if (state.guided) proposeGuided(current, currentHashes, state, magnitude, denominator, scratch.operation);
-            else propose(current, currentHashes, state, magnitude, denominator, scratch.operation);
-            if (trace) trace[step] = scratch.operation;
+        } else {
+            if (threadIdx.x == 0) {
+                if (state.guided) proposeGuided(current, currentHashes, state, magnitude, denominator, scratch.operation);
+                else propose(current, currentHashes, state, magnitude, denominator, scratch.operation);
+                if (trace) trace[step] = scratch.operation;
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        bool accepted = applyRule(current, currentHashes, state, capacity, magnitude, denominator, scratch);
+        bool accepted = Bridge
+            ? applyRule(current, currentHashes, state, capacity, magnitude, denominator, scratch, sf0, sf1, sf2)
+            : applyRule(current, currentHashes, state, capacity, magnitude, denominator, scratch);
         if (threadIdx.x == 0) {
             state.steps++; save = state.score < state.bestScore;
-            if (state.bridge) {
+            if constexpr (Bridge) {
                 const DyadicOperation& move = scratch.operation;
                 state.pending = accepted && move.kind == 0;
                 state.previousFirst = move.first;
@@ -597,7 +710,12 @@ __global__ void walkKernel(int* terms, unsigned long long* hashes, int* best, Wa
         __syncthreads();
         if (save) {
             for (int slot = 0; slot < state.slots; slot++) {
-                if (threadIdx.x == 0) active = !zeroTerm(current + slot * 48);
+                if (threadIdx.x == 0) {
+                    if constexpr (Bridge)
+                        active = !((sf0[slot] == ZeroLegHash || sf1[slot] == ZeroLegHash || sf2[slot] == ZeroLegHash) && zeroTerm(current + slot * 48));
+                    else
+                        active = !zeroTerm(current + slot * 48);
+                }
                 __syncthreads();
                 if (active) {
                     for (int coordinate = threadIdx.x; coordinate < 48; coordinate += blockDim.x) best[((size_t)walk * initialTerms + position) * 48 + coordinate] = current[slot * 48 + coordinate];
@@ -719,7 +837,9 @@ API int dyadic_trace(const int* initial, int initialTerms, int capacity, int mag
     CUDA_RETURN(cudaMemcpy(source.pointer, initial, initialTerms * 48 * sizeof(int), cudaMemcpyHostToDevice));
     initialize<<<1, 64>>>(source.pointer, initialTerms, current.pointer, hashes.pointer, best.pointer, state.pointer, capacity, seed, walkOffset, policy, history.pointer); CUDA_RETURN(cudaGetLastError());
     for (int begin = 0; begin < steps; begin += 64) {
-        walkKernel<<<1, 64>>>(current.pointer, hashes.pointer, best.pointer, state.pointer, initialTerms, capacity, magnitude, denominator, min(64, steps - begin), begin == 0, trace.pointer + begin, codes.pointer + begin); CUDA_RETURN(cudaGetLastError());
+        if (policy >= 3) walkKernel<true><<<1, 64>>>(current.pointer, hashes.pointer, best.pointer, state.pointer, initialTerms, capacity, magnitude, denominator, min(64, steps - begin), begin == 0, trace.pointer + begin, codes.pointer + begin);
+        else walkKernel<false><<<1, 64>>>(current.pointer, hashes.pointer, best.pointer, state.pointer, initialTerms, capacity, magnitude, denominator, min(64, steps - begin), begin == 0, trace.pointer + begin, codes.pointer + begin);
+        CUDA_RETURN(cudaGetLastError());
     }
     WalkState result; CUDA_RETURN(cudaMemcpy(&result, state.pointer, sizeof(result), cudaMemcpyDeviceToHost)); *finalCount = result.slots;
     CUDA_RETURN(cudaMemcpy(finalTerms, current.pointer, result.slots * 48 * sizeof(int), cudaMemcpyDeviceToHost));
@@ -736,23 +856,31 @@ API int dyadic_batch_v3(const int* initial, int initialTerms, int walks, int cap
     static DeviceBuffer<WalkState> states; static DeviceBuffer<long long> totals;
     static int previousWalks = 0, previousCapacity = 0, previousInitial = 0, previousMagnitude = 0, previousDenominator = 0, previousPolicy = 0;
     static unsigned previousOffset = 0;
+    static cudaStream_t stream = nullptr;
     static cudaEvent_t start = nullptr, stop = nullptr;
     if (!reset && (walks != previousWalks || capacity != previousCapacity || initialTerms != previousInitial || magnitude != previousMagnitude || denominator != previousDenominator || policy != previousPolicy || walkOffset != previousOffset)) return -2;
     CUDA_RETURN(source.resize(initialTerms * 48)); CUDA_RETURN(current.resize((size_t)walks * capacity * 48)); CUDA_RETURN(best.resize((size_t)walks * initialTerms * 48));
     CUDA_RETURN(hashes.resize((size_t)walks * capacity * 3)); CUDA_RETURN(states.resize(walks)); CUDA_RETURN(output.resize((size_t)5 * capacity * 48)); CUDA_RETURN(selection.resize(20)); CUDA_RETURN(totals.resize(16));
+    if (!stream) CUDA_RETURN(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     if (!start) { CUDA_RETURN(cudaEventCreate(&start)); CUDA_RETURN(cudaEventCreate(&stop)); }
-    CUDA_RETURN(cudaEventRecord(start));
+    CUDA_RETURN(cudaEventRecord(start, stream));
     if (reset) {
-        CUDA_RETURN(cudaMemcpy(source.pointer, initial, initialTerms * 48 * sizeof(int), cudaMemcpyHostToDevice));
-        initialize<<<walks, 64>>>(source.pointer, initialTerms, current.pointer, hashes.pointer, best.pointer, states.pointer, capacity, seed, walkOffset, policy, history.pointer); CUDA_RETURN(cudaGetLastError());
+        CUDA_RETURN(cudaMemcpyAsync(source.pointer, initial, initialTerms * 48 * sizeof(int), cudaMemcpyHostToDevice, stream));
+        initialize<<<walks, 64, 0, stream>>>(source.pointer, initialTerms, current.pointer, hashes.pointer, best.pointer, states.pointer, capacity, seed, walkOffset, policy, history.pointer); CUDA_RETURN(cudaGetLastError());
     }
-    for (int begin = 0; begin < steps; begin += 64) {
-        walkKernel<<<walks, 64>>>(current.pointer, hashes.pointer, best.pointer, states.pointer, initialTerms, capacity, magnitude, denominator, min(64, steps - begin), begin == 0, nullptr, nullptr); CUDA_RETURN(cudaGetLastError());
+    for (int begin = 0; begin < steps; begin += 256) {
+        if (policy >= 3) walkKernel<true><<<walks, 64, 0, stream>>>(current.pointer, hashes.pointer, best.pointer, states.pointer, initialTerms, capacity, magnitude, denominator, min(256, steps - begin), begin == 0, nullptr, nullptr);
+        else walkKernel<false><<<walks, 64, 0, stream>>>(current.pointer, hashes.pointer, best.pointer, states.pointer, initialTerms, capacity, magnitude, denominator, min(256, steps - begin), begin == 0, nullptr, nullptr);
+        CUDA_RETURN(cudaGetLastError());
     }
-    selectKernel<<<1, 128>>>(best.pointer, current.pointer, states.pointer, walks, initialTerms, capacity, sample, audit, output.pointer, selection.pointer, totals.pointer); CUDA_RETURN(cudaGetLastError());
-    CUDA_RETURN(cudaEventRecord(stop)); CUDA_RETURN(cudaEventSynchronize(stop)); CUDA_RETURN(cudaEventElapsedTime(milliseconds, start, stop));
-    CUDA_RETURN(cudaMemcpy(metadata, selection.pointer, 20 * sizeof(int), cudaMemcpyDeviceToHost)); CUDA_RETURN(cudaMemcpy(summary, totals.pointer, 16 * sizeof(long long), cudaMemcpyDeviceToHost));
-    for (int slot = 0; slot < 5; slot++) if (metadata[slot * 4 + 1]) CUDA_RETURN(cudaMemcpy(selected + (size_t)slot * capacity * 48, output.pointer + (size_t)slot * capacity * 48, metadata[slot * 4 + 1] * 48 * sizeof(int), cudaMemcpyDeviceToHost));
+    selectKernel<<<1, 128, 0, stream>>>(best.pointer, current.pointer, states.pointer, walks, initialTerms, capacity, sample, audit, output.pointer, selection.pointer, totals.pointer); CUDA_RETURN(cudaGetLastError());
+    CUDA_RETURN(cudaEventRecord(stop, stream));
+    CUDA_RETURN(cudaMemcpyAsync(metadata, selection.pointer, 20 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_RETURN(cudaMemcpyAsync(summary, totals.pointer, 16 * sizeof(long long), cudaMemcpyDeviceToHost, stream));
+    CUDA_RETURN(cudaStreamSynchronize(stream));
+    CUDA_RETURN(cudaEventElapsedTime(milliseconds, start, stop));
+    for (int slot = 0; slot < 5; slot++) if (metadata[slot * 4 + 1]) CUDA_RETURN(cudaMemcpyAsync(selected + (size_t)slot * capacity * 48, output.pointer + (size_t)slot * capacity * 48, metadata[slot * 4 + 1] * 48 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_RETURN(cudaStreamSynchronize(stream));
     previousWalks = walks; previousCapacity = capacity; previousInitial = initialTerms; previousMagnitude = magnitude; previousDenominator = denominator; previousPolicy = policy; previousOffset = walkOffset;
     return 0;
 }
