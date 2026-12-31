@@ -2192,6 +2192,13 @@ internal struct InlineBuf16<T>
     private T _e0;
 }
 
+/// <summary>Fixed-size inline buffer of 32 elements.</summary>
+[InlineArray(32)]
+internal struct InlineBuf32<T>
+{
+    private T _e0;
+}
+
 /// <summary>Fixed-size inline buffer of 48 elements.</summary>
 [InlineArray(48)]
 internal struct InlineBuf48<T>
