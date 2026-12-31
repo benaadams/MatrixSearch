@@ -1,6 +1,7 @@
 using System.Buffers;
-using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace MatrixMath;
 
@@ -16,25 +17,202 @@ public static class FieldSolver
         public int Errors => Scores.Sum();
     }
 
+    // Exact Granlund-Montgomery divisibility check for odd p: |v| is divisible by p iff |v| * p^{-1} mod 2^32 <= floor((2^32 - 1) / p).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint OddInverseU32(uint odd)
+    {
+        uint inv = odd;
+        inv = unchecked(inv * (2u - odd * inv));
+        inv = unchecked(inv * (2u - odd * inv));
+        inv = unchecked(inv * (2u - odd * inv));
+        inv = unchecked(inv * (2u - odd * inv));
+        return inv;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsNonZeroMod(int v, int p, uint oddInv, uint maxQuot)
+    {
+        if (p == 2)
+            return (v & 1) != 0;
+        uint av = v >= 0 ? (uint)v : unchecked((uint)(-v));
+        return unchecked(av * oddInv) > maxQuot;
+    }
+
     /// <summary>Counts unsatisfied equations on each side of the original system.</summary>
     public static int[] Score(PrimeField field, int[][] rows, int cols, int[] delta)
     {
-        int[] scores = new int[rows[0].Length - cols];
+        int sides = rows[0].Length - cols;
+        int[] scores = new int[sides];
+        int p = field.P;
+        uint oddInv = (p & 1) != 0 ? OddInverseU32((uint)p) : 0u;
+        uint maxQuot = p > 0 ? uint.MaxValue / (uint)p : 0u;
+        ReadOnlySpan<int> dSpan = delta;
+
+        if (Vector512.IsHardwareAccelerated && cols >= 16)
+        {
+            int vecLen = cols >> 4;
+            int tailStart = vecLen << 4;
+            for (int r = 0; r < rows.Length; r++)
+            {
+                ReadOnlySpan<int> row = rows[r];
+                var vr = MemoryMarshal.Cast<int, Vector512<int>>(row)[..vecLen];
+                int s = 0;
+                for (; s + 3 < sides; s += 4)
+                {
+                    int o0 = s * cols, o1 = o0 + cols, o2 = o1 + cols, o3 = o2 + cols;
+                    var d0 = MemoryMarshal.Cast<int, Vector512<int>>(dSpan.Slice(o0, cols))[..vecLen];
+                    var d1 = MemoryMarshal.Cast<int, Vector512<int>>(dSpan.Slice(o1, cols))[..vecLen];
+                    var d2 = MemoryMarshal.Cast<int, Vector512<int>>(dSpan.Slice(o2, cols))[..vecLen];
+                    var d3 = MemoryMarshal.Cast<int, Vector512<int>>(dSpan.Slice(o3, cols))[..vecLen];
+                    var p0 = Vector512<int>.Zero;
+                    var p1 = Vector512<int>.Zero;
+                    var p2 = Vector512<int>.Zero;
+                    var p3 = Vector512<int>.Zero;
+                    for (int j = 0; j < vecLen; j++)
+                    {
+                        var rv = vr[j];
+                        p0 += rv * d0[j];
+                        p1 += rv * d1[j];
+                        p2 += rv * d2[j];
+                        p3 += rv * d3[j];
+                    }
+                    int v0 = row[cols + s] - Vector512.Sum(p0);
+                    int v1 = row[cols + s + 1] - Vector512.Sum(p1);
+                    int v2 = row[cols + s + 2] - Vector512.Sum(p2);
+                    int v3 = row[cols + s + 3] - Vector512.Sum(p3);
+                    for (int j = tailStart; j < cols; j++)
+                    {
+                        int rv = row[j];
+                        v0 -= rv * dSpan[o0 + j];
+                        v1 -= rv * dSpan[o1 + j];
+                        v2 -= rv * dSpan[o2 + j];
+                        v3 -= rv * dSpan[o3 + j];
+                    }
+                    if (IsNonZeroMod(v0, p, oddInv, maxQuot))
+                        scores[s]++;
+                    if (IsNonZeroMod(v1, p, oddInv, maxQuot))
+                        scores[s + 1]++;
+                    if (IsNonZeroMod(v2, p, oddInv, maxQuot))
+                        scores[s + 2]++;
+                    if (IsNonZeroMod(v3, p, oddInv, maxQuot))
+                        scores[s + 3]++;
+                }
+                for (; s < sides; s++)
+                {
+                    int off = s * cols;
+                    var vd = MemoryMarshal.Cast<int, Vector512<int>>(dSpan.Slice(off, cols))[..vecLen];
+                    var prod = Vector512<int>.Zero;
+                    for (int j = 0; j < vecLen; j++)
+                        prod += vr[j] * vd[j];
+                    int v = row[cols + s] - Vector512.Sum(prod);
+                    for (int j = tailStart; j < cols; j++)
+                        v -= row[j] * dSpan[off + j];
+                    if (IsNonZeroMod(v, p, oddInv, maxQuot))
+                        scores[s]++;
+                }
+            }
+            return scores;
+        }
+
+        if (Vector256.IsHardwareAccelerated && cols >= 8)
+        {
+            int vecLen = cols >> 3;
+            int tailStart = vecLen << 3;
+            for (int r = 0; r < rows.Length; r++)
+            {
+                ReadOnlySpan<int> row = rows[r];
+                var vr = MemoryMarshal.Cast<int, Vector256<int>>(row)[..vecLen];
+                int s = 0;
+                for (; s + 3 < sides; s += 4)
+                {
+                    int o0 = s * cols, o1 = o0 + cols, o2 = o1 + cols, o3 = o2 + cols;
+                    var d0 = MemoryMarshal.Cast<int, Vector256<int>>(dSpan.Slice(o0, cols))[..vecLen];
+                    var d1 = MemoryMarshal.Cast<int, Vector256<int>>(dSpan.Slice(o1, cols))[..vecLen];
+                    var d2 = MemoryMarshal.Cast<int, Vector256<int>>(dSpan.Slice(o2, cols))[..vecLen];
+                    var d3 = MemoryMarshal.Cast<int, Vector256<int>>(dSpan.Slice(o3, cols))[..vecLen];
+                    var p0 = Vector256<int>.Zero;
+                    var p1 = Vector256<int>.Zero;
+                    var p2 = Vector256<int>.Zero;
+                    var p3 = Vector256<int>.Zero;
+                    for (int j = 0; j < vecLen; j++)
+                    {
+                        var rv = vr[j];
+                        p0 += rv * d0[j];
+                        p1 += rv * d1[j];
+                        p2 += rv * d2[j];
+                        p3 += rv * d3[j];
+                    }
+                    int v0 = row[cols + s] - Vector256.Sum(p0);
+                    int v1 = row[cols + s + 1] - Vector256.Sum(p1);
+                    int v2 = row[cols + s + 2] - Vector256.Sum(p2);
+                    int v3 = row[cols + s + 3] - Vector256.Sum(p3);
+                    for (int j = tailStart; j < cols; j++)
+                    {
+                        int rv = row[j];
+                        v0 -= rv * dSpan[o0 + j];
+                        v1 -= rv * dSpan[o1 + j];
+                        v2 -= rv * dSpan[o2 + j];
+                        v3 -= rv * dSpan[o3 + j];
+                    }
+                    if (IsNonZeroMod(v0, p, oddInv, maxQuot))
+                        scores[s]++;
+                    if (IsNonZeroMod(v1, p, oddInv, maxQuot))
+                        scores[s + 1]++;
+                    if (IsNonZeroMod(v2, p, oddInv, maxQuot))
+                        scores[s + 2]++;
+                    if (IsNonZeroMod(v3, p, oddInv, maxQuot))
+                        scores[s + 3]++;
+                }
+                for (; s < sides; s++)
+                {
+                    int off = s * cols;
+                    var vd = MemoryMarshal.Cast<int, Vector256<int>>(dSpan.Slice(off, cols))[..vecLen];
+                    var prod = Vector256<int>.Zero;
+                    for (int j = 0; j < vecLen; j++)
+                        prod += vr[j] * vd[j];
+                    int v = row[cols + s] - Vector256.Sum(prod);
+                    for (int j = tailStart; j < cols; j++)
+                        v -= row[j] * dSpan[off + j];
+                    if (IsNonZeroMod(v, p, oddInv, maxQuot))
+                        scores[s]++;
+                }
+            }
+            return scores;
+        }
+
+        if (Vector128.IsHardwareAccelerated && cols >= 4)
+        {
+            int vecLen = cols >> 2;
+            int tailStart = vecLen << 2;
+            for (int r = 0; r < rows.Length; r++)
+            {
+                ReadOnlySpan<int> row = rows[r];
+                var vr = MemoryMarshal.Cast<int, Vector128<int>>(row)[..vecLen];
+                for (int s = 0; s < sides; s++)
+                {
+                    int off = s * cols;
+                    var vd = MemoryMarshal.Cast<int, Vector128<int>>(dSpan.Slice(off, cols))[..vecLen];
+                    var prod = Vector128<int>.Zero;
+                    for (int j = 0; j < vecLen; j++)
+                        prod += vr[j] * vd[j];
+                    int v = row[cols + s] - Vector128.Sum(prod);
+                    for (int j = tailStart; j < cols; j++)
+                        v -= row[j] * dSpan[off + j];
+                    if (IsNonZeroMod(v, p, oddInv, maxQuot))
+                        scores[s]++;
+                }
+            }
+            return scores;
+        }
+
         foreach (var row in rows)
-            for (int s = 0; s < scores.Length; s++)
+            for (int s = 0; s < sides; s++)
             {
                 int v = row[cols + s];
-                int offset = s * cols, j = 0;
-                if (Vector.IsHardwareAccelerated && cols >= Vector<int>.Count)
-                {
-                    var products = Vector<int>.Zero;
-                    for (; j <= cols - Vector<int>.Count; j += Vector<int>.Count)
-                        products += new Vector<int>(row, j) * new Vector<int>(delta, offset + j);
-                    v -= Vector.Sum(products);
-                }
-                for (; j < cols; j++)
-                    v -= row[j] * delta[offset + j];
-                if (v % field.P != 0)
+                int offset = s * cols;
+                for (int j = 0; j < cols; j++)
+                    v -= row[j] * dSpan[offset + j];
+                if (IsNonZeroMod(v, p, oddInv, maxQuot))
                     scores[s]++;
             }
         return scores;
@@ -87,23 +265,18 @@ public static class FieldSolver
         _ = Native.Value;
         int[] costs = ArrayPool<int>.Shared.Rent(scoreCount);
         byte[] deltas = ArrayPool<byte>.Shared.Rent(deltaLength);
-        try
+        fixed (int* off = offsets, nz = terms, score = costs)
+        fixed (byte* b = rhs, d = deltas)
         {
-            fixed (int* off = offsets, nz = terms, score = costs)
-            fixed (byte* b = rhs, d = deltas)
-            {
-                int rc = FieldKernels.FieldModes(field.P, rows.Length, cols, sides, trials, 2, (uint)rng.NextInt64(1L << 32),
-                    off, nz, b, d, score, out _);
-                if (rc != 0)
-                    throw new InvalidOperationException($"CUDA field modes returned {rc}");
-            }
-            return ReplayShortlist(field, rows, cols, deltas.AsSpan(0, deltaLength), costs.AsSpan(0, scoreCount));
+            int rc = FieldKernels.FieldModes(field.P, rows.Length, cols, sides, trials, 2, (uint)rng.NextInt64(1L << 32),
+                off, nz, b, d, score, out _);
+            if (rc != 0)
+                throw new InvalidOperationException($"CUDA field modes returned {rc}");
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(deltas);
-            ArrayPool<int>.Shared.Return(costs);
-        }
+        var result = ReplayShortlist(field, rows, cols, deltas.AsSpan(0, deltaLength), costs.AsSpan(0, scoreCount));
+        ArrayPool<byte>.Shared.Return(deltas);
+        ArrayPool<int>.Shared.Return(costs);
+        return result;
     }
 
     // The device reads the nonzero rows of each column in ascending row order.

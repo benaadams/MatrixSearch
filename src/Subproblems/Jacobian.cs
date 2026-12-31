@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -26,12 +29,12 @@ internal static partial class RankGpu
             (int Cell, int Weight)[][] Witnesses,
             (int Cell, int Weight)[][]? HomogeneousGuards = null)
         {
-            // Keep the sparse rows reusable without pinning every elimination in the witness cache.
+            // Keep the sparse/dense rows reusable without pinning every elimination in the witness cache.
             internal WeakReference<HomogeneousQuotient>? Reduction { get; init; }
         }
 
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<int[], JacobianWitnessProfile> ArrayWitnessCache = new();
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<int[], MultiWitnessProfile> ArrayMultiWitnessCache = new();
+        private static readonly ConditionalWeakTable<int[], JacobianWitnessProfile> ArrayWitnessCache = new();
+        private static readonly ConditionalWeakTable<int[], MultiWitnessProfile> ArrayMultiWitnessCache = new();
         private static readonly object WitnessDictLock = new();
         private static readonly Dictionary<ulong, JacobianWitnessProfile> HashWitnessCache = new(256);
         private static readonly Dictionary<ulong, MultiWitnessProfile> HashMultiWitnessCache = new(256);
@@ -119,22 +122,265 @@ internal static partial class RankGpu
             return built.Witnesses.Length > capW ? built with { Witnesses = built.Witnesses[..capW] } : built;
         }
 
-        // Sparse Jacobian rows often have gaps of 256 cells. Skip each zero
-        // run while retaining the ascending pivot order used by back substitution.
-        private static ushort[] PackJacobianPivot(ReadOnlySpan<byte> row, int start, int scale, ReadOnlySpan<byte> modP)
+        // Inserts a reduced Jacobian row at pivot column `cur` into the hybrid sparse/dense arenas.
+        // Very sparse rows stay packed as ascending (cell << 4 | val) ushorts; denser fill-in rows
+        // store a 64-byte-aligned scaled byte slice [cur & ~63 .. (maxCell + 64) & ~63) for zero-tail
+        // 2x-unrolled AVX-512 / AVX2 / Neon SIMD elimination.
+        private static void StoreHybridJacobianPivot(
+            ReadOnlySpan<byte> work, int cur, int maxCell, int scale, PrimeFieldSimd.SmallModTable table,
+            Span<int> pivOff, Span<int> pivLen,
+            ref ushort[] sparseArena, ref int sPos,
+            ref byte[] denseArena, ref int dPos)
         {
-            var packed = new ushort[row.Length - row.Count((byte)0)];
-            int index = 0;
-            for (int offset = 0; offset < row.Length;)
+            var slice = work.Slice(cur, maxCell - cur + 1);
+            int spanLen = slice.Length;
+            int nnz = spanLen - slice.Count((byte)0);
+            if (nnz < 48 && nnz * 24 < spanLen)
             {
-                int next = row[offset..].IndexOfAnyExcept((byte)0);
-                if (next < 0)
-                    break;
-                offset += next;
-                packed[index++] = (ushort)(((start + offset) << 4) | modP[row[offset] * scale]);
-                offset++;
+                if (sPos + nnz > sparseArena.Length)
+                {
+                    int newCap = Math.Max(sparseArena.Length * 2, sPos + nnz);
+                    var grown = ArrayPool<ushort>.Shared.Rent(newCap);
+                    sparseArena.AsSpan(0, sPos).CopyTo(grown);
+                    ArrayPool<ushort>.Shared.Return(sparseArena);
+                    sparseArena = grown;
+                }
+                int startPos = sPos;
+                byte[] mulMod = table.MulMod;
+                int mulOff = scale << 4;
+                for (int offset = 0; offset < spanLen;)
+                {
+                    int next = slice[offset..].IndexOfAnyExcept((byte)0);
+                    if (next < 0)
+                        break;
+                    offset += next;
+                    sparseArena[sPos++] = (ushort)(((cur + offset) << 4) | mulMod[mulOff | slice[offset]]);
+                    offset++;
+                }
+                pivOff[cur] = startPos;
+                pivLen[cur] = -(sPos - startPos);
             }
-            return packed;
+            else
+            {
+                int vecStart = cur & ~63;
+                int vecEnd = (maxCell + 64) & ~63;
+                int alignedLen = vecEnd - vecStart;
+                if (dPos + alignedLen > denseArena.Length)
+                {
+                    int newCap = Math.Max(denseArena.Length * 2, dPos + alignedLen);
+                    var grown = ArrayPool<byte>.Shared.Rent(newCap);
+                    denseArena.AsSpan(0, dPos).CopyTo(grown);
+                    ArrayPool<byte>.Shared.Return(denseArena);
+                    denseArena = grown;
+                }
+                // Leading bytes [vecStart..cur-1] and trailing bytes [maxCell+1..vecEnd-1] are already 0 in work.
+                PrimeFieldSimd.RowCopyScaleModSmall(
+                    denseArena.AsSpan(dPos, alignedLen), work.Slice(vecStart, alignedLen), scale, table);
+                pivOff[cur] = dPos;
+                pivLen[cur] = alignedLen;
+                dPos += alignedLen;
+            }
+        }
+
+        // Eliminates the sparse Jacobian basis across all n * 3 * 16 rows using precomputed outer-product
+        // templates and hybrid sparse/dense SIMD elimination.
+        private static int BuildHybridJacobianBasis(
+            ReadOnlySpan<byte> xMod, int n, int p, PrimeFieldSimd.SmallModTable table,
+            ReadOnlySpan<ushort> pivotMasks,
+            Span<int> pivOff, Span<int> pivLen, Span<byte> rowTouched, Span<byte> work,
+            ref ushort[] sparseArena, ref int sPos,
+            ref byte[] denseArena, ref int dPos)
+        {
+            byte[] inv = table.Inv;
+            byte[] modP = table.ModP;
+            byte[] mulMod = table.MulMod;
+            pivLen.Clear();
+            rowTouched.Clear();
+            work.Clear();
+
+            InlineBuf16<int> nzBOffBuf = default, nzCOffBuf = default;
+            InlineBuf16<byte> nzBValBuf = default, nzCValBuf = default;
+            InlineBuf256<ushort> bcOffBuf = default;
+            InlineBuf256<byte> bcValBuf = default;
+            Span<int> nzBOff = nzBOffBuf, nzCOff = nzCOffBuf;
+            Span<byte> nzBVal = nzBValBuf, nzCVal = nzCValBuf;
+            Span<ushort> bcOff = bcOffBuf;
+            Span<byte> bcVal = bcValBuf;
+
+            int rkJ = 0;
+            for (int t = 0; t < n; t++)
+            {
+                int baseT = Width * t;
+                for (int a = 0; a < 3; a++)
+                {
+                    int b = a == 2 ? 0 : a + 1;
+                    int c = b == 2 ? 0 : b + 1;
+                    int offB = baseT + (b << 4), offC = baseT + (c << 4);
+                    int shA = 8 - (a << 2), shB = 8 - (b << 2), shC = 8 - (c << 2);
+                    ushort pMaskA = pivotMasks.IsEmpty ? (ushort)0 : pivotMasks[a];
+
+                    int cntB = 0, cntC = 0;
+                    for (int j = 0; j < 16; j++)
+                    {
+                        byte bv = xMod[offB + j];
+                        if (bv != 0)
+                        {
+                            nzBOff[cntB] = j << shB;
+                            nzBVal[cntB] = bv;
+                            cntB++;
+                        }
+                        byte cv = xMod[offC + j];
+                        if (cv != 0)
+                        {
+                            nzCOff[cntC] = j << shC;
+                            nzCVal[cntC] = cv;
+                            cntC++;
+                        }
+                    }
+                    if (cntB == 0 || cntC == 0)
+                        continue;
+
+                    int cntBC = 0;
+                    int minBC = 4096, maxBC = -1;
+                    for (int bi = 0; bi < cntB; bi++)
+                    {
+                        int bPart = nzBOff[bi];
+                        int mulOff = nzBVal[bi] << 4;
+                        for (int ci = 0; ci < cntC; ci++)
+                        {
+                            int cellBC = bPart | nzCOff[ci];
+                            bcOff[cntBC] = (ushort)cellBC;
+                            bcVal[cntBC] = mulMod[mulOff | nzCVal[ci]];
+                            if (cellBC < minBC)
+                                minBC = cellBC;
+                            if (cellBC > maxBC)
+                                maxBC = cellBC;
+                            cntBC++;
+                        }
+                    }
+
+                    for (int i = 0; i < 16; i++)
+                    {
+                        if (((pMaskA >> i) & 1) != 0)
+                            continue;
+                        int cellA = i << shA;
+                        for (int u = 0; u < cntBC; u++)
+                        {
+                            int cell = cellA | bcOff[u];
+                            rowTouched[cell] = 1;
+                            work[cell] = bcVal[u];
+                        }
+                        int minCell = cellA | minBC;
+                        int maxCell = cellA | maxBC;
+                        int clearFrom = minCell;
+
+                        for (int cur = minCell; cur <= maxCell;)
+                        {
+                            int next = work.Slice(cur, maxCell - cur + 1).IndexOfAnyExcept((byte)0);
+                            if (next < 0)
+                            {
+                                clearFrom = maxCell + 1;
+                                break;
+                            }
+                            cur += next;
+                            clearFrom = cur;
+                            byte f = work[cur];
+                            int plen = pivLen[cur];
+                            if (plen == 0)
+                            {
+                                StoreHybridJacobianPivot(
+                                    work, cur, maxCell, inv[f], table,
+                                    pivOff, pivLen, ref sparseArena, ref sPos, ref denseArena, ref dPos);
+                                rkJ++;
+                                break;
+                            }
+                            int mult = p - f;
+                            int off = pivOff[cur];
+                            if (plen > 0)
+                            {
+                                int vecStart = cur & ~63;
+                                PrimeFieldSimd.RowAddMulModSmall64(
+                                    work.Slice(vecStart, plen), denseArena.AsSpan(off, plen), mult, table);
+                                int lastCol = vecStart + plen - 1;
+                                if (lastCol > maxCell)
+                                    maxCell = lastCol;
+                            }
+                            else
+                            {
+                                int count = -plen;
+                                work[cur] = 0;
+                                for (int rIdx = 1; rIdx < count; rIdx++)
+                                {
+                                    ushort pk = sparseArena[off + rIdx];
+                                    int colCell = pk >> 4;
+                                    work[colCell] = modP[work[colCell] + mult * (pk & 15)];
+                                }
+                                int lastCol = sparseArena[off + count - 1] >> 4;
+                                if (lastCol > maxCell)
+                                    maxCell = lastCol;
+                            }
+                            cur++;
+                            clearFrom = cur;
+                        }
+                        if (clearFrom <= maxCell)
+                            work.Slice(clearFrom, maxCell - clearFrom + 1).Clear();
+                    }
+                }
+            }
+            return rkJ;
+        }
+
+        // Back-substitutes unit basis vector e_{uCell} * uScale through the hybrid sparse/dense basis.
+        private static (int Cell, int Weight)[] BackSubstituteHybridWitness(
+            int uCell, byte uScale, int p, PrimeFieldSimd.SmallModTable table,
+            ReadOnlySpan<int> pivOff, ReadOnlySpan<int> pivLen,
+            ReadOnlySpan<ushort> sparseArena, ReadOnlySpan<byte> denseArena, Span<byte> wVec)
+        {
+            wVec[..(uCell + 1)].Clear();
+            wVec[uCell] = uScale;
+            int wCount = 1;
+            for (int k = uCell - 1; k >= 0; k--)
+            {
+                int plen = pivLen[k];
+                if (plen == 0)
+                    continue;
+                int off = pivOff[k];
+                int dot = 0;
+                if (plen > 0)
+                {
+                    int vecStart = k & ~63;
+                    int skip = (k - vecStart) + 1;
+                    int lim = Math.Min(plen - skip, uCell - k);
+                    if (lim > 0)
+                        dot = PrimeFieldSimd.DotBytesSmall(denseArena.Slice(off + skip, lim), wVec.Slice(k + 1, lim));
+                }
+                else
+                {
+                    int count = -plen;
+                    for (int rIdx = 1; rIdx < count; rIdx++)
+                    {
+                        ushort pk = sparseArena[off + rIdx];
+                        int colCell = pk >> 4;
+                        if (colCell > uCell)
+                            break;
+                        byte wc = wVec[colCell];
+                        if (wc != 0)
+                            dot += (pk & 15) * wc;
+                    }
+                }
+                int wk = PrimeFieldSimd.ModSmallPositive(dot, table);
+                if (wk != 0)
+                {
+                    wVec[k] = (byte)(p - wk);
+                    wCount++;
+                }
+            }
+            var witness = new (int Cell, int Weight)[wCount];
+            int wPos = 0;
+            for (int k = 0; k <= uCell; k++)
+                if (wVec[k] != 0)
+                    witness[wPos++] = (k, wVec[k]);
+            return witness;
         }
 
         private static MultiWitnessProfile ComputeMultiWitnessObstructionCore(int[] x, int p, ulong hash, int maxWitnesses, int[]? precomputedResidual) =>
@@ -145,88 +391,35 @@ internal static partial class RankGpu
         {
             quotient = null;
             int n = x.Length / Width;
-            Span<byte> inv = stackalloc byte[16];
-            for (int v = 1; v < p; v++)
-                inv[v] = (byte)Reciprocal(v, p);
-            Span<byte> modP = stackalloc byte[256];
-            for (int u = 0; u < 256; u++)
-                modP[u] = (byte)(u % p);
+            var table = PrimeFieldSimd.GetSmallTable(p);
+            byte[] inv = table.Inv;
+            byte[] modP = table.ModP;
 
-            var rows = new ushort[]?[4096];
-            byte[] rowTouched = new byte[4096];
-            byte[] work = new byte[4096];
-            int rkJ = 0;
+            byte[] xModArr = ArrayPool<byte>.Shared.Rent(x.Length);
+            Span<byte> xMod = xModArr.AsSpan(0, x.Length);
+            for (int i = 0; i < x.Length; i++)
+                xMod[i] = (byte)Mod(x[i], p);
 
-            for (int t = 0; t < n; t++)
-            {
-                int baseT = Width * t;
-                for (int a = 0; a < 3; a++)
-                {
-                    int b = (a + 1) % 3, c = (a + 2) % 3;
-                    int offB = baseT + 16 * b, offC = baseT + 16 * c;
-                    int shA = 8 - 4 * a, shB = 8 - 4 * b, shC = 8 - 4 * c;
-                    for (int i = 0; i < 16; i++)
-                    {
-                        Array.Clear(work, 0, 4096);
-                        int minCell = 4096, maxCell = -1;
-                        int cellA = i << shA;
-                        for (int j = 0; j < 16; j++)
-                        {
-                            int bv = Mod(x[offB + j], p);
-                            if (bv == 0)
-                                continue;
-                            int cellAB = cellA | (j << shB);
-                            for (int k = 0; k < 16; k++)
-                            {
-                                int cv = Mod(x[offC + k], p);
-                                if (cv == 0)
-                                    continue;
-                                int cell = cellAB | (k << shC);
-                                rowTouched[cell] = 1;
-                                work[cell] = modP[work[cell] + bv * cv];
-                                if (cell < minCell)
-                                    minCell = cell;
-                                if (cell > maxCell)
-                                    maxCell = cell;
-                            }
-                        }
-                        if (minCell > maxCell)
-                            continue;
+            int[] pivOffArr = ArrayPool<int>.Shared.Rent(4096);
+            int[] pivLenArr = ArrayPool<int>.Shared.Rent(4096);
+            byte[] rowTouchedArr = ArrayPool<byte>.Shared.Rent(4096);
+            byte[] workArr = ArrayPool<byte>.Shared.Rent(4096);
+            ushort[] sparseArena = ArrayPool<ushort>.Shared.Rent(65536);
+            byte[] denseArena = ArrayPool<byte>.Shared.Rent(1 << 20);
+            int sPos = 0, dPos = 0;
 
-                        for (int cur = minCell; cur <= maxCell; cur++)
-                        {
-                            int next = work.AsSpan(cur, maxCell - cur + 1).IndexOfAnyExcept((byte)0);
-                            if (next < 0)
-                                break;
-                            cur += next;
-                            byte f = work[cur];
-                            var pivRow = rows[cur];
-                            if (pivRow == null)
-                            {
-                                rows[cur] = PackJacobianPivot(work.AsSpan(cur, maxCell - cur + 1), cur, inv[f], modP);
-                                rkJ++;
-                                break;
-                            }
-                            else
-                            {
-                                int mult = p - f;
-                                work[cur] = 0;
-                                for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
-                                {
-                                    ushort pk = pivRow[rIdx];
-                                    int colCell = pk >> 4;
-                                    work[colCell] = modP[work[colCell] + mult * (pk & 15)];
-                                    if (colCell > maxCell)
-                                        maxCell = colCell;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            Span<int> pivOff = pivOffArr.AsSpan(0, 4096);
+            Span<int> pivLen = pivLenArr.AsSpan(0, 4096);
+            Span<byte> rowTouched = rowTouchedArr.AsSpan(0, 4096);
+            Span<byte> work = workArr.AsSpan(0, 4096);
+
+            int rkJ = BuildHybridJacobianBasis(
+                xMod, n, p, table, default, pivOff, pivLen, rowTouched, work,
+                ref sparseArena, ref sPos, ref denseArena, ref dPos);
+
+            ArrayPool<byte>.Shared.Return(xModArr);
 
             int[] res = precomputedResidual ?? FieldResidual(x, p);
-            Array.Clear(work, 0, 4096);
             int rMin = 4096, rMax = -1;
             for (int u = 0; u < 4096; u++)
             {
@@ -236,12 +429,19 @@ internal static partial class RankGpu
                     work[u] = (byte)rv;
                     if (u < rMin)
                         rMin = u;
-                    if (u > rMax)
-                        rMax = u;
+                    rMax = u;
                 }
             }
             if (rMin > rMax)
+            {
+                ArrayPool<byte>.Shared.Return(denseArena);
+                ArrayPool<ushort>.Shared.Return(sparseArena);
+                ArrayPool<byte>.Shared.Return(workArr);
+                ArrayPool<byte>.Shared.Return(rowTouchedArr);
+                ArrayPool<int>.Shared.Return(pivLenArr);
+                ArrayPool<int>.Shared.Return(pivOffArr);
                 return new(hash, p, rkJ, 0, 0, []);
+            }
 
             // Reduce T_4 - P(x) across ALL pivot rows of J(x) to extract the complete normal-bundle
             // obstruction vector R_perp in F_p^{4096} / im(J(x)) without halting at the first pivot gap.
@@ -251,27 +451,49 @@ internal static partial class RankGpu
                 byte f = work[cur];
                 if (f == 0)
                     continue;
-                var pivRow = rows[cur];
-                if (pivRow == null)
+                int plen = pivLen[cur];
+                if (plen == 0)
                 {
                     normalPivots.Add((cur, f, rowTouched[cur] == 0));
                     continue;
                 }
                 int mult = p - f;
-                work[cur] = 0;
-                for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
+                int off = pivOff[cur];
+                if (plen > 0)
                 {
-                    ushort pk = pivRow[rIdx];
-                    int colCell = pk >> 4;
-                    work[colCell] = modP[work[colCell] + mult * (pk & 15)];
-                    if (colCell > rMax)
-                        rMax = colCell;
+                    int vecStart = cur & ~63;
+                    PrimeFieldSimd.RowAddMulModSmall64(work.Slice(vecStart, plen), denseArena.AsSpan(off, plen), mult, table);
+                    int lastCol = vecStart + plen - 1;
+                    if (lastCol > rMax)
+                        rMax = lastCol;
+                }
+                else
+                {
+                    int count = -plen;
+                    work[cur] = 0;
+                    for (int rIdx = 1; rIdx < count; rIdx++)
+                    {
+                        ushort pk = sparseArena[off + rIdx];
+                        int colCell = pk >> 4;
+                        work[colCell] = modP[work[colCell] + mult * (pk & 15)];
+                    }
+                    int lastCol = sparseArena[off + count - 1] >> 4;
+                    if (lastCol > rMax)
+                        rMax = lastCol;
                 }
             }
 
             int normalWeight = normalPivots.Count;
             if (normalWeight == 0)
+            {
+                ArrayPool<byte>.Shared.Return(denseArena);
+                ArrayPool<ushort>.Shared.Return(sparseArena);
+                ArrayPool<byte>.Shared.Return(workArr);
+                ArrayPool<byte>.Shared.Return(rowTouchedArr);
+                ArrayPool<int>.Shared.Return(pivLenArr);
+                ArrayPool<int>.Shared.Return(pivOffArr);
                 return new(hash, p, rkJ, 0, 0, []);
+            }
 
             // Order normal pivots so weight-1 zero-Jacobian-row (invisible) obstructions come first,
             // followed by low-index normal pivots (which have the fewest preceding pivot rows and sparsest back-substitutions).
@@ -289,7 +511,10 @@ internal static partial class RankGpu
             int extractCap = Math.Min(normalWeight, Math.Max(maxWitnesses, Math.Min(normalWeight, invCount + 16)));
             int backSubPool = Math.Min(normalWeight, Math.Max(extractCap, Math.Min(40, extractCap + 12)));
             var builtList = new List<(int WeightLen, int Order, (int Cell, int Weight)[] Vec)>(backSubPool);
-            byte[] wVec = new byte[4096];
+            byte[] wVecArr = ArrayPool<byte>.Shared.Rent(4096);
+            Span<byte> wVec = wVecArr.AsSpan(0, 4096);
+            var sparseSpan = sparseArena.AsSpan(0, sPos);
+            var denseSpan = denseArena.AsSpan(0, dPos);
 
             for (int idx = 0; idx < backSubPool; idx++)
             {
@@ -299,37 +524,8 @@ internal static partial class RankGpu
                     builtList.Add((1, idx, [(uCell, (int)inv[uVal])]));
                     continue;
                 }
-
-                Array.Clear(wVec, 0, uCell + 1);
-                wVec[uCell] = inv[uVal];
-                int wCount = 1;
-                for (int k = uCell - 1; k >= 0; k--)
-                {
-                    var pivRow = rows[k];
-                    if (pivRow == null)
-                        continue;
-                    int dot = 0;
-                    for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
-                    {
-                        ushort pk = pivRow[rIdx];
-                        int colCell = pk >> 4;
-                        if (colCell <= uCell && wVec[colCell] != 0)
-                            dot += (pk & 15) * wVec[colCell];
-                    }
-                    int wk = Mod(-dot, p);
-                    if (wk != 0)
-                    {
-                        wVec[k] = (byte)wk;
-                        wCount++;
-                    }
-                }
-
-                var witness = new (int Cell, int Weight)[wCount];
-                int wPos = 0;
-                for (int k = 0; k <= uCell; k++)
-                    if (wVec[k] != 0)
-                        witness[wPos++] = (k, wVec[k]);
-                builtList.Add((wCount, idx, witness));
+                var witness = BackSubstituteHybridWitness(uCell, inv[uVal], p, table, pivOff, pivLen, sparseSpan, denseSpan, wVec);
+                builtList.Add((witness.Length, idx, witness));
             }
 
             builtList.Sort((a, b) =>
@@ -346,15 +542,17 @@ internal static partial class RankGpu
             // Also extract up to 24 sparse homogeneous cokernel guards u in ker(J(x)^T) \cap R_0^\perp
             // (non-pivot cells u in B^c \ supp(r_elim)), prioritizing target monomials and zero-Jacobian-row
             // cells so multi-product quadratic updates avoid exciting new cokernel obstructions in K_0.
-            var isInhomNormal = new bool[4096];
+            byte[] isInhomArr = ArrayPool<byte>.Shared.Rent(4096);
+            Span<byte> isInhomNormal = isInhomArr.AsSpan(0, 4096);
+            isInhomNormal.Clear();
             for (int i = 0; i < normalPivots.Count; i++)
-                isInhomNormal[normalPivots[i].Cell] = true;
+                isInhomNormal[normalPivots[i].Cell] = 1;
 
             var homCandidates = new List<(int Tier, int Cell)>(36);
             int tier0Cnt = 0, tier1Cnt = 0, tier2Cnt = 0;
             for (int u = 0; u < 4096; u++)
             {
-                if (rows[u] != null || isInhomNormal[u])
+                if (pivLen[u] != 0 || isInhomNormal[u] != 0)
                     continue;
                 int u0 = u >> 8, u1 = (u >> 4) & 15, u2 = u & 15;
                 bool isTgt = (u0 & 3) == ((u1 >> 2) & 3) && (u1 & 3) == ((u2 >> 2) & 3) && (u2 & 3) == ((u0 >> 2) & 3);
@@ -376,6 +574,7 @@ internal static partial class RankGpu
                 if (tier0Cnt >= 12 && tier1Cnt >= 10 && tier2Cnt >= 18)
                     break;
             }
+            ArrayPool<byte>.Shared.Return(isInhomArr);
 
             var homList = new List<(int Tier, int WeightLen, int Order, (int Cell, int Weight)[] Vec)>(homCandidates.Count);
             for (int idx = 0; idx < homCandidates.Count; idx++)
@@ -386,36 +585,10 @@ internal static partial class RankGpu
                     homList.Add((tier, 1, idx, [(uCell, 1)]));
                     continue;
                 }
-                Array.Clear(wVec, 0, uCell + 1);
-                wVec[uCell] = 1;
-                int wCount = 1;
-                for (int k = uCell - 1; k >= 0; k--)
-                {
-                    var pivRow = rows[k];
-                    if (pivRow == null)
-                        continue;
-                    int dot = 0;
-                    for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
-                    {
-                        ushort pk = pivRow[rIdx];
-                        int colCell = pk >> 4;
-                        if (colCell <= uCell && wVec[colCell] != 0)
-                            dot += (pk & 15) * wVec[colCell];
-                    }
-                    int wk = Mod(-dot, p);
-                    if (wk != 0)
-                    {
-                        wVec[k] = (byte)wk;
-                        wCount++;
-                    }
-                }
-                var guard = new (int Cell, int Weight)[wCount];
-                int gPos = 0;
-                for (int k = 0; k <= uCell; k++)
-                    if (wVec[k] != 0)
-                        guard[gPos++] = (k, wVec[k]);
-                homList.Add((tier, wCount, idx, guard));
+                var guard = BackSubstituteHybridWitness(uCell, 1, p, table, pivOff, pivLen, sparseSpan, denseSpan, wVec);
+                homList.Add((tier, guard.Length, idx, guard));
             }
+            ArrayPool<byte>.Shared.Return(wVecArr);
 
             homList.Sort((a, b) =>
             {
@@ -430,7 +603,18 @@ internal static partial class RankGpu
             for (int i = 0; i < takeHom; i++)
                 outHomogeneous[i] = homList[i].Vec;
 
-            quotient = new HomogeneousQuotient(p, rows, work);
+            var retainedRows = new JacobianPivotRows(
+                pivOff.ToArray(), pivLen.ToArray(), sparseSpan.ToArray(), denseSpan.ToArray());
+            byte[] parentRemainder = work.ToArray();
+
+            ArrayPool<byte>.Shared.Return(denseArena);
+            ArrayPool<ushort>.Shared.Return(sparseArena);
+            ArrayPool<byte>.Shared.Return(workArr);
+            ArrayPool<byte>.Shared.Return(rowTouchedArr);
+            ArrayPool<int>.Shared.Return(pivLenArr);
+            ArrayPool<int>.Shared.Return(pivOffArr);
+
+            quotient = new HomogeneousQuotient(p, retainedRows, parentRemainder);
             return new(hash, p, rkJ, normalWeight, invCount, outWitnesses, outHomogeneous) { Reduction = new(quotient) };
         }
     }

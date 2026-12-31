@@ -1,3 +1,5 @@
+using System.Buffers;
+
 internal static partial class RankGpu
 {
     internal sealed partial class LiveState
@@ -8,52 +10,118 @@ internal static partial class RankGpu
             internal bool Quiet => Violations == 0;
         }
 
+        // Compact hybrid sparse/dense upper-triangular Jacobian basis:
+        // Lengths[cur] == 0: no pivot; < 0: -count sparse entries in Sparse[Offsets[cur]..];
+        // > 0: dense byte slice of length Lengths[cur] in Dense[Offsets[cur]..] covering [cur..cur+len-1].
+        internal sealed class JacobianPivotRows(int[] offsets, int[] lengths, ushort[] sparse, byte[] dense)
+        {
+            internal readonly int[] Offsets = offsets;
+            internal readonly int[] Lengths = lengths;
+            internal readonly ushort[] Sparse = sparse;
+            internal readonly byte[] Dense = dense;
+
+            internal static JacobianPivotRows FromSparse(ushort[]?[] rows)
+            {
+                int total = 0;
+                for (int i = 0; i < rows.Length; i++)
+                    if (rows[i] is { Length: > 0 } r)
+                        total += r.Length;
+                int[] offsets = new int[rows.Length];
+                int[] lengths = new int[rows.Length];
+                ushort[] sparse = new ushort[total];
+                int pos = 0;
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    if (rows[i] is not { Length: > 0 } r)
+                        continue;
+                    offsets[i] = pos;
+                    lengths[i] = -r.Length;
+                    r.CopyTo(sparse, pos);
+                    pos += r.Length;
+                }
+                return new(offsets, lengths, sparse, []);
+            }
+        }
+
         // All reductions use the parent's J. K_0 annihilates a candidate residual precisely
         // when its remainder is a scalar multiple of the parent's remainder.
-        internal sealed class HomogeneousQuotient(int p, ushort[]?[] rows, byte[] parent)
+        internal sealed class HomogeneousQuotient(int p, JacobianPivotRows rows, byte[] parent)
         {
+            internal HomogeneousQuotient(int p, ushort[]?[] rows, byte[] parent)
+                : this(p, JacobianPivotRows.FromSparse(rows), parent)
+            {
+            }
             private readonly int anchor = Array.FindIndex(parent, v => v != 0);
+            private readonly PrimeFieldSimd.SmallModTable table = PrimeFieldSimd.GetSmallTable(p);
             internal const int MaxFeedback = 6;
 
             internal HomogeneousCheck Check(int[] residual, List<(int Cell, int Weight)[]>? cuts = null)
             {
-                Span<byte> reduced = stackalloc byte[4096];
-                for (int i = 0; i < reduced.Length; i++)
+                byte[] reducedArr = ArrayPool<byte>.Shared.Rent(4096);
+                Span<byte> reduced = reducedArr.AsSpan(0, 4096);
+                byte[] modP = table.ModP;
+                int[] offsets = rows.Offsets;
+                int[] lengths = rows.Lengths;
+                ushort[] sparse = rows.Sparse;
+                byte[] dense = rows.Dense;
+
+                for (int i = 0; i < 4096; i++)
                     reduced[i] = (byte)Mod(residual[i], p);
-                for (int i = 0; i < reduced.Length; i++)
+                for (int i = 0; i < 4096; i++)
                 {
-                    if (reduced[i] == 0 || rows[i] is not { } pivot)
+                    byte v = reduced[i];
+                    if (v == 0)
                         continue;
-                    int f = p - reduced[i];
-                    foreach (ushort pk in pivot)
+                    int plen = lengths[i];
+                    if (plen == 0)
+                        continue;
+                    int mult = p - v;
+                    int off = offsets[i];
+                    if (plen > 0)
                     {
-                        int j = pk >> 4;
-                        reduced[j] = (byte)((reduced[j] + f * (pk & 15)) % p);
+                        int vecStart = i & ~63;
+                        PrimeFieldSimd.RowAddMulModSmall64(reduced.Slice(vecStart, plen), dense.AsSpan(off, plen), mult, table);
+                    }
+                    else
+                    {
+                        int count = -plen;
+                        reduced[i] = 0;
+                        for (int k = 1; k < count; k++)
+                        {
+                            ushort pk = sparse[off + k];
+                            int j = pk >> 4;
+                            reduced[j] = modP[reduced[j] + mult * (pk & 15)];
+                        }
                     }
                 }
 
-                int inv = anchor < 0 ? 0 : Reciprocal(parent[anchor], p);
-                int ratio = anchor < 0 ? 0 : reduced[anchor] * inv % p;
-                Span<int> spill = stackalloc int[MaxFeedback];
-                Span<int> mismatch = stackalloc int[MaxFeedback];
+                int inv = anchor < 0 ? 0 : table.Inv[parent[anchor]];
+                int ratio = anchor < 0 ? 0 : modP[reduced[anchor] * inv];
+                InlineBuf8<int> spillBuf = default;
+                InlineBuf8<int> mismatchBuf = default;
+                Span<int> spill = spillBuf;
+                Span<int> mismatch = mismatchBuf;
                 int ns = 0, nm = 0;
-                for (int i = 0; i < reduced.Length; i++)
+                for (int i = 0; i < 4096; i++)
                 {
-                    if (parent[i] == 0)
+                    byte pv = parent[i];
+                    if (pv == 0)
                     {
                         if (reduced[i] == 0)
                             continue;
-                        if (ns < spill.Length)
+                        if (ns < MaxFeedback)
                             spill[ns] = i;
                         ns++;
                     }
-                    else if (reduced[i] != ratio * parent[i] % p)
+                    else if (reduced[i] != modP[ratio * pv])
                     {
-                        if (nm < mismatch.Length)
+                        if (nm < MaxFeedback)
                             mismatch[nm] = i;
                         nm++;
                     }
                 }
+
+                ArrayPool<byte>.Shared.Return(reducedArr);
 
                 // Interleave both kinds so new support cannot crowd out violated old ratios.
                 if (cuts != null)
@@ -70,25 +138,63 @@ internal static partial class RankGpu
             // Pull back e_i - (parent_i / parent_anchor) e_anchor through the pivot elimination.
             private (int Cell, int Weight)[] LiftGuard(int cell, int inv)
             {
-                Span<byte> w = stackalloc byte[4096];
+                byte[] wArr = ArrayPool<byte>.Shared.Rent(4096);
+                Span<byte> w = wArr.AsSpan(0, cell + 1);
                 w.Clear();
                 w[cell] = 1;
                 if (parent[cell] != 0)
                     w[anchor] = (byte)Mod(-parent[cell] * inv, p);
+
+                int[] offsets = rows.Offsets;
+                int[] lengths = rows.Lengths;
+                ushort[] sparse = rows.Sparse;
+                byte[] dense = rows.Dense;
+                int wCount = 1 + (parent[cell] != 0 && anchor != cell ? 1 : 0);
                 for (int k = cell - 1; k >= 0; k--)
                 {
-                    if (rows[k] is not { } pivot)
+                    int plen = lengths[k];
+                    if (plen == 0)
                         continue;
+                    int off = offsets[k];
                     int dot = 0;
-                    for (int j = 1; j < pivot.Length; j++)
-                        dot += (pivot[j] & 15) * w[pivot[j] >> 4];
-                    w[k] = (byte)Mod(-dot, p);
+                    if (plen > 0)
+                    {
+                        int vecStart = k & ~63;
+                        int skip = (k - vecStart) + 1;
+                        int lim = Math.Min(plen - skip, cell - k);
+                        if (lim > 0)
+                            dot = PrimeFieldSimd.DotBytesSmall(dense.AsSpan(off + skip, lim), w.Slice(k + 1, lim));
+                    }
+                    else
+                    {
+                        int count = -plen;
+                        for (int j = 1; j < count; j++)
+                        {
+                            ushort pk = sparse[off + j];
+                            int col = pk >> 4;
+                            if (col > cell)
+                                break;
+                            byte wc = w[col];
+                            if (wc != 0)
+                                dot += (pk & 15) * wc;
+                        }
+                    }
+                    int wk = PrimeFieldSimd.ModSmallPositive(dot, table);
+                    if (wk != 0)
+                    {
+                        byte neg = (byte)(p - wk);
+                        if (w[k] == 0)
+                            wCount++;
+                        w[k] = neg;
+                    }
                 }
-                List<(int, int)> guard = [];
+                var guard = new (int Cell, int Weight)[wCount];
+                int pos = 0;
                 for (int i = 0; i <= cell; i++)
                     if (w[i] != 0)
-                        guard.Add((i, w[i]));
-                return [.. guard];
+                        guard[pos++] = (i, w[i]);
+                ArrayPool<byte>.Shared.Return(wArr);
+                return pos == wCount ? guard : guard[..pos];
             }
         }
 

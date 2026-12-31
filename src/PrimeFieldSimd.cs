@@ -525,6 +525,234 @@ internal static class PrimeFieldSimd
     }
 
     /// <summary>
+    /// Fast path for 64-byte-aligned, length-multiple-of-64 spans: computes
+    /// <c>dst[i] = (dst[i] + mult * src[i]) % p</c> with zero tail branches.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void RowAddMulModSmall64(Span<byte> dst, ReadOnlySpan<byte> src, int mult, SmallModTable tbl)
+    {
+        int len = dst.Length;
+        if (Avx512BW.IsSupported)
+        {
+            int vecLen = len >> 6;
+            var vd = MemoryMarshal.Cast<byte, Vector512<byte>>(dst)[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector512<byte>>(src)[..vecLen];
+            var lut512 = tbl.MulLut512[mult];
+            var mod512 = tbl.Mod512;
+            int v = 0;
+            for (; v + 1 < vecLen; v += 2)
+            {
+                var p0 = Avx512BW.Shuffle(lut512, vs[v]);
+                var p1 = Avx512BW.Shuffle(lut512, vs[v + 1]);
+                var s0 = vd[v] + p0;
+                var s1 = vd[v + 1] + p1;
+                vd[v] = Vector512.Min(s0, s0 - mod512);
+                vd[v + 1] = Vector512.Min(s1, s1 - mod512);
+            }
+            if (v < vecLen)
+            {
+                var p0 = Avx512BW.Shuffle(lut512, vs[v]);
+                var s0 = vd[v] + p0;
+                vd[v] = Vector512.Min(s0, s0 - mod512);
+            }
+            return;
+        }
+        RowAddMulModSmall(dst, src, mult, tbl);
+    }
+
+    /// <summary>
+    /// Safe span overload: computes <c>dst[i] = (dst[i] + mult * src[i]) % p</c> for canonical byte spans with <c>p &lt;= 15</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void RowAddMulModSmall(Span<byte> dst, ReadOnlySpan<byte> src, int mult, SmallModTable tbl)
+    {
+        int len = Math.Min(dst.Length, src.Length), i = 0;
+        if (Avx512BW.IsSupported && len >= 64)
+        {
+            int vecLen = len >> 6;
+            var vd = MemoryMarshal.Cast<byte, Vector512<byte>>(dst)[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector512<byte>>(src)[..vecLen];
+            var lut512 = tbl.MulLut512[mult];
+            var mod512 = tbl.Mod512;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var prod = Avx512BW.Shuffle(lut512, vs[v]);
+                var sum = vd[v] + prod;
+                vd[v] = Vector512.Min(sum, sum - mod512);
+            }
+            i = vecLen << 6;
+        }
+        if (Avx2.IsSupported && len - i >= 32)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 5;
+            var vd = MemoryMarshal.Cast<byte, Vector256<byte>>(dst[i..])[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector256<byte>>(src[i..])[..vecLen];
+            var lut256 = tbl.MulLut256[mult];
+            var mod256 = tbl.Mod256;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var prod = Avx2.Shuffle(lut256, vs[v]);
+                var sum = vd[v] + prod;
+                vd[v] = Vector256.Min(sum, sum - mod256);
+            }
+            i += vecLen << 5;
+        }
+        if ((Ssse3.IsSupported || AdvSimd.Arm64.IsSupported) && len - i >= 16)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 4;
+            var vd = MemoryMarshal.Cast<byte, Vector128<byte>>(dst[i..])[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector128<byte>>(src[i..])[..vecLen];
+            var lut128 = tbl.MulLut128[mult];
+            var mod128 = tbl.Mod128;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var prod = ShuffleBytes16(lut128, vs[v]);
+                var sum = vd[v] + prod;
+                vd[v] = Vector128.Min(sum, sum - mod128);
+            }
+            i += vecLen << 4;
+        }
+        if (i < len)
+        {
+            byte[] modP = tbl.ModP;
+            for (; i < len; i++)
+                dst[i] = modP[dst[i] + mult * src[i]];
+        }
+    }
+
+    /// <summary>
+    /// Safe span overload: computes <c>dst[i] = (src[i] * scale) % p</c> for canonical byte spans with <c>p &lt;= 15</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void RowCopyScaleModSmall(Span<byte> dst, ReadOnlySpan<byte> src, int scale, SmallModTable tbl)
+    {
+        int len = Math.Min(dst.Length, src.Length);
+        if (scale == 1)
+        {
+            src[..len].CopyTo(dst);
+            return;
+        }
+        int i = 0;
+        if (Avx512BW.IsSupported && len >= 64)
+        {
+            int vecLen = len >> 6;
+            var vd = MemoryMarshal.Cast<byte, Vector512<byte>>(dst)[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector512<byte>>(src)[..vecLen];
+            var lut512 = tbl.MulLut512[scale];
+            for (int v = 0; v < vecLen; v++)
+                vd[v] = Avx512BW.Shuffle(lut512, vs[v]);
+            i = vecLen << 6;
+        }
+        if (Avx2.IsSupported && len - i >= 32)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 5;
+            var vd = MemoryMarshal.Cast<byte, Vector256<byte>>(dst[i..])[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector256<byte>>(src[i..])[..vecLen];
+            var lut256 = tbl.MulLut256[scale];
+            for (int v = 0; v < vecLen; v++)
+                vd[v] = Avx2.Shuffle(lut256, vs[v]);
+            i += vecLen << 5;
+        }
+        if ((Ssse3.IsSupported || AdvSimd.Arm64.IsSupported) && len - i >= 16)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 4;
+            var vd = MemoryMarshal.Cast<byte, Vector128<byte>>(dst[i..])[..vecLen];
+            var vs = MemoryMarshal.Cast<byte, Vector128<byte>>(src[i..])[..vecLen];
+            var lut128 = tbl.MulLut128[scale];
+            for (int v = 0; v < vecLen; v++)
+                vd[v] = ShuffleBytes16(lut128, vs[v]);
+            i += vecLen << 4;
+        }
+        if (i < len)
+        {
+            byte[] mulMod = tbl.MulMod;
+            int mulOff = scale << 4;
+            for (; i < len; i++)
+                dst[i] = mulMod[mulOff | src[i]];
+        }
+    }
+
+    /// <summary>
+    /// Exact integer dot product of two canonical small-prime byte spans (<c>0 &lt;= a[i], b[i] &lt; 15</c>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int DotBytesSmall(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        int len = Math.Min(a.Length, b.Length), i = 0, sum = 0;
+        if (Avx512BW.IsSupported && len >= 64)
+        {
+            int vecLen = len >> 6;
+            var va = MemoryMarshal.Cast<byte, Vector512<byte>>(a)[..vecLen];
+            var vb = MemoryMarshal.Cast<byte, Vector512<byte>>(b)[..vecLen];
+            var ones = Vector512<short>.One;
+            var acc = Vector512<int>.Zero;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var prod16 = Avx512BW.MultiplyAddAdjacent(va[v], vb[v].AsSByte());
+                acc += Avx512BW.MultiplyAddAdjacent(prod16, ones);
+            }
+            sum = Vector512.Sum(acc);
+            i = vecLen << 6;
+        }
+        if (Avx2.IsSupported && len - i >= 32)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 5;
+            var va = MemoryMarshal.Cast<byte, Vector256<byte>>(a[i..])[..vecLen];
+            var vb = MemoryMarshal.Cast<byte, Vector256<byte>>(b[i..])[..vecLen];
+            var ones = Vector256<short>.One;
+            var acc = Vector256<int>.Zero;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var prod16 = Avx2.MultiplyAddAdjacent(va[v], vb[v].AsSByte());
+                acc += Avx2.MultiplyAddAdjacent(prod16, ones);
+            }
+            sum += Vector256.Sum(acc);
+            i += vecLen << 5;
+        }
+        if (Ssse3.IsSupported && len - i >= 16)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 4;
+            var va = MemoryMarshal.Cast<byte, Vector128<byte>>(a[i..])[..vecLen];
+            var vb = MemoryMarshal.Cast<byte, Vector128<byte>>(b[i..])[..vecLen];
+            var ones = Vector128<short>.One;
+            var acc = Vector128<int>.Zero;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var prod16 = Ssse3.MultiplyAddAdjacent(va[v], vb[v].AsSByte());
+                acc += Sse2.MultiplyAddAdjacent(prod16, ones);
+            }
+            sum += Vector128.Sum(acc);
+            i += vecLen << 4;
+        }
+        else if (AdvSimd.Arm64.IsSupported && len - i >= 16)
+        {
+            int rem = len - i;
+            int vecLen = rem >> 4;
+            var va = MemoryMarshal.Cast<byte, Vector128<byte>>(a[i..])[..vecLen];
+            var vb = MemoryMarshal.Cast<byte, Vector128<byte>>(b[i..])[..vecLen];
+            var acc = Vector128<uint>.Zero;
+            for (int v = 0; v < vecLen; v++)
+            {
+                var lo = AdvSimd.MultiplyWideningLower(va[v].GetLower(), vb[v].GetLower());
+                var hi = AdvSimd.MultiplyWideningUpper(va[v], vb[v]);
+                acc = AdvSimd.AddPairwiseWideningAndAdd(acc, lo);
+                acc = AdvSimd.AddPairwiseWideningAndAdd(acc, hi);
+            }
+            sum += (int)Vector128.Sum(acc);
+            i += vecLen << 4;
+        }
+        for (; i < len; i++)
+            sum += a[i] * b[i];
+        return sum;
+    }
+
+    /// <summary>
     /// Packs 16 canonical nonnegative ints into a single <see cref="Vector128{T}"/> of <see cref="byte"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
