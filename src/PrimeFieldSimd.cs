@@ -2178,6 +2178,13 @@ internal struct InlineBuf4<T>
     private T _e0;
 }
 
+/// <summary>Fixed-size inline buffer of 8 elements.</summary>
+[InlineArray(8)]
+internal struct InlineBuf8<T>
+{
+    private T _e0;
+}
+
 /// <summary>Fixed-size inline buffer of 16 elements (avoids stackalloc GS security cookies and dynamic frame probes).</summary>
 [InlineArray(16)]
 internal struct InlineBuf16<T>
