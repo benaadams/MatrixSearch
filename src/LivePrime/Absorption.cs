@@ -24,7 +24,7 @@ internal static partial class RankGpu
 
             int[] y = ownsFactors ? x : (int[])x.Clone();
             int rank = y.Length / Width;
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus && rank + 16 <= 64)
+            if (p is 2 or 3 or 5 or 7 or 11 or 13 && rank + 16 <= 64 && PrimeFieldSimd.AllInCanonicalRange(y, p))
             {
                 byte[] rentedB = ArrayPool<byte>.Shared.Rent(256 * 64);
                 int[] rentedRes = ArrayPool<int>.Shared.Rent(4096);

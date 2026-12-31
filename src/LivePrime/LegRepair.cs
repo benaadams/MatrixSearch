@@ -251,29 +251,32 @@ internal static partial class RankGpu
             int a = 3 - b - c;
             int shiftB = 8 - 4 * ((a + 1) % 3);
             int shiftC = 8 - 4 * ((a + 2) % 3);
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (p is 2 or 3 or 5 or 7 or 11 or 13)
             {
-                var tbl = PrimeFieldSimd.GetSmallTable(p);
                 var left = term.Slice(b << 4, 16);
                 var right = term.Slice(c << 4, 16);
-                byte[] mulMod = tbl.MulMod;
-                byte[] inv = tbl.Inv;
-                uint maskB = PrimeFieldSimd.NonZeroMask16(left);
-                uint maskC = PrimeFieldSimd.NonZeroMask16(right);
-                for (uint mb = maskB; mb != 0; mb &= mb - 1)
+                if (PrimeFieldSimd.AllInCanonicalRange(left, p) && PrimeFieldSimd.AllInCanonicalRange(right, p))
                 {
-                    int j = BitOperations.TrailingZeroCount(mb);
-                    int bRow = left[j] << 4;
-                    int jOff = j << shiftB;
-                    for (uint mc = maskC; mc != 0; mc &= mc - 1)
+                    var tbl = PrimeFieldSimd.GetSmallTable(p);
+                    byte[] mulMod = tbl.MulMod;
+                    byte[] inv = tbl.Inv;
+                    uint maskB = PrimeFieldSimd.NonZeroMask16(left);
+                    uint maskC = PrimeFieldSimd.NonZeroMask16(right);
+                    for (uint mb = maskB; mb != 0; mb &= mb - 1)
                     {
-                        int k = BitOperations.TrailingZeroCount(mc);
-                        int prod = mulMod[bRow | right[k]];
-                        if (prod != 0)
-                            coefficients[count++] = (jOff | (k << shiftC), inv[prod]);
+                        int j = BitOperations.TrailingZeroCount(mb);
+                        int bRow = left[j] << 4;
+                        int jOff = j << shiftB;
+                        for (uint mc = maskC; mc != 0; mc &= mc - 1)
+                        {
+                            int k = BitOperations.TrailingZeroCount(mc);
+                            int prod = mulMod[bRow | right[k]];
+                            if (prod != 0)
+                                coefficients[count++] = (jOff | (k << shiftC), inv[prod]);
+                        }
                     }
+                    return count;
                 }
-                return count;
             }
             for (int j = 0; j < 16; j++)
             {

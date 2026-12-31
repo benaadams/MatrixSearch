@@ -93,4 +93,19 @@ public sealed class LiveGaugeRelationTests
         Assert.Equal(0, budget);
         Assert.Equal(0, LiveGauge.Height(ratios, 1e-5, ref budget));
     }
+
+    /// <summary>A convergent passing the exact division tolerance must not be rejected by multiplication rounding.</summary>
+    [Fact]
+    public void AcceptsConvergentAtExactDivisionToleranceBoundary()
+    {
+        double[] ratios = new double[16];
+        ratios[0] = 1;
+        ratios[1] = .2;
+        ratios[2] = .4;
+        ratios[3] = .6;
+        ratios[4] = .8;
+        ratios[5] = 64d / 545 + 1e-10;
+        int budget = 48;
+        Assert.Equal(545, LiveGauge.Height(ratios, 1e-10, ref budget));
+    }
 }

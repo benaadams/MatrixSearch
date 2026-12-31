@@ -252,7 +252,7 @@ internal static partial class LiveGauge
             if (q > limit)
                 break;
             long p = a + digit * c;
-            if (Math.Abs(x * q - p) <= epsilon * q * 1.0000001 && Math.Abs(x - (double)p / q) <= epsilon)
+            if (Math.Abs(x - (double)p / q) <= epsilon)
                 return (Math.Sign(value) * p, (int)q);
             (a, b, c, d) = (c, d, p, q);
             tail = 1 / (tail - digit);

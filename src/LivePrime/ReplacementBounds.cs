@@ -367,7 +367,7 @@ internal static partial class RankGpu
             // separate so parallel and nested searches can safely reuse the scratch storage.
             var modes = new ModeFlat[3];
             bool allFullPaired;
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus && n + 16 <= 64 &&
+            if (p is 3 or 5 or 7 or 11 or 13 && n + 16 <= 64 &&
                 PrimeFieldSimd.AllInCanonicalRange(x, p) && PrimeFieldSimd.AllInCanonicalRange(res, p))
             {
                 allFullPaired = AnalyzeReplacementModesSmall(x, PrimeFieldSimd.GetSmallTable(p), res, modes,
@@ -448,7 +448,7 @@ internal static partial class RankGpu
             return bound;
         }
 
-        // Fast SIMD byte path for AnalyzeReplacementModes when 2 <= p <= 15 and n + 16 <= 64:
+        // Fast SIMD byte path for AnalyzeReplacementModes on odd primes 3 <= p <= 13 and n + 16 <= 64:
         // both the 256x64 augmented matrix and 256x64 quotient matrix fit in 32 KB (one Vector512<byte> per row),
         // eliminating ~1.6M scalar divisions per call.
         [SkipLocalsInit]

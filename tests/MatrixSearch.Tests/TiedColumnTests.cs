@@ -76,6 +76,56 @@ public sealed class TiedColumnTests
         CheckColumns(system);
     }
 
+    /// <summary>
+    /// Four distinct rank-46 maps whose fourth axis plan overflows 64 unique product keys at the
+    /// initial 256-key buffer boundary must stop deduplicating and fall back to the general emitter.
+    /// </summary>
+    [Fact]
+    public void WideTiedMapsAtKeyBufferBoundaryFallbackCleanly()
+    {
+        const int p = 7;
+        const int rank = 46;
+        var rng = new Random(907);
+        int[] x = new int[rank * 48];
+        for (int t = 0; t < rank; t++)
+            for (int m = 0; m < 3; m++)
+                x[t * 48 + m * 16 + (t + m) % 16] = rng.Next(1, p);
+
+        // First three maps fill 64 unique keys each (192 total); fourth map crosses 64 keys right at index 256.
+        int[]?[][] blocks = new int[]?[4][];
+        for (int slot = 0; slot < 4; slot++)
+        {
+            int[]?[] map = new int[]?[48];
+            int keysPerMap = slot < 3 ? 64 : 70;
+            for (int c = 0; c < 16; c++)
+            {
+                int[] img = new int[rank * 48];
+                int startKey = c * 4;
+                int endKey = slot == 3 && c == 15 ? keysPerMap : Math.Min(startKey + 4, keysPerMap);
+                for (int k = startKey; k < endKey; k++)
+                {
+                    int prod = k % rank;
+                    int leg = k / rank;
+                    int coord = (k + slot) % 16;
+                    img[prod * 48 + leg * 16 + coord] = (k % (p - 1)) + 1;
+                }
+                map[c] = img;
+            }
+            blocks[slot] = map;
+        }
+
+        int[] starts = [0, 0, 0, 0];
+        int[] axes = [0, 0, 0, 0];
+        var workspace = new RankGpu.TiedColumnWorkspace();
+        var actual = RankGpu.PrepareJoint(x, p, starts, axes, null, 77, 64, blocks, workspace: workspace);
+        var standalone = RankGpu.PrepareJoint(x, p, starts, axes, null, 77, 64, blocks);
+
+        Assert.Equal(standalone.Offsets, actual.Offsets);
+        Assert.Equal(standalone.Rhs, actual.Rhs);
+        Assert.True(actual.PackedTerms.SequenceEqual(standalone.Terms));
+        CheckColumns(actual);
+    }
+
     private static void CheckColumns(RankGpu.JointPrepared system)
     {
         int p = system.P;

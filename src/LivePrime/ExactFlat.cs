@@ -258,10 +258,15 @@ internal static partial class RankGpu
             int kept = n - k;
             if (!goal.ContainsAnyExcept(0))
             {
-                ArrayPool<int>.Shared.Return(goalArr);
                 repair = new int[kept * Width];
                 FlatKeepProducts(x, set, repair, 0);
-                return FlatVerdict.Live;
+                FieldResidual(repair, p, goal);
+                bool valid = !goal.ContainsAnyExcept(0);
+                ArrayPool<int>.Shared.Return(goalArr);
+                if (valid)
+                    return FlatVerdict.Live;
+                repair = null;
+                return FlatVerdict.Undecided;
             }
             FlatField prime = FlatField.Prime(p);
             int[] basisFlat = ArrayPool<int>.Shared.Rent(3 * 256);
@@ -1056,7 +1061,8 @@ internal static partial class RankGpu
         {
             ReadOnlySpan<int> xSpan = x;
             int baseT = Width * t;
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus &&
+                PrimeFieldSimd.AllInCanonicalRange(xSpan.Slice(baseT, Width), p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 byte[] mulMod = tbl.MulMod;
@@ -1098,20 +1104,22 @@ internal static partial class RankGpu
             }
             for (int i = 0; i < 16; i++)
             {
-                int a = x[baseT + i];
+                int a = Mod(x[baseT + i], p);
                 if (a == 0)
                     continue;
                 for (int j = 0; j < 16; j++)
                 {
-                    int b = x[baseT + 16 + j];
+                    int b = Mod(x[baseT + 16 + j], p);
                     if (b == 0)
                         continue;
-                    int ab = a * b % p;
+                    long ab = (long)a * b % p;
+                    if (ab == 0)
+                        continue;
                     for (int l = 0; l < 16; l++)
                     {
-                        int c = x[baseT + 32 + l];
+                        int c = Mod(x[baseT + 32 + l], p);
                         if (c != 0)
-                            sum[256 * i + 16 * j + l] = (sum[256 * i + 16 * j + l] + ab * c) % p;
+                            sum[256 * i + 16 * j + l] = Mod(sum[256 * i + 16 * j + l] + ab * c, p);
                     }
                 }
             }

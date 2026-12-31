@@ -272,8 +272,9 @@ internal static partial class RankGpu
 
     // Accumulates acc[u] = (seedTargets ? (p - 1)*target[u] : 0) + sum_t a_i * b_j * c_k into a 64-byte-aligned 8 KB ushort buffer.
     // Deferring target +1 until after SIMD reduction avoids 2-byte -> 32/64-byte store-to-load forwarding stalls.
-    // For p <= 11 (or rank <= 37 at p <= 13), max sum is <= 64,010 <= 65,535 with direct a * b.
-    // For 12 <= p <= 15 at rank > 37, reducing a * b mod p keeps max sum <= 12,558 <= 65,535.
+    // Direct a * b * c is used whenever (p - 1) + rank * (p - 1)^3 <= 65,535 (e.g., all ranks <= 64 for p <= 11,
+    // rank <= 37 for p = 13, rank <= 29 for p = 14, rank <= 23 for p = 15).
+    // Above that threshold, reducing a * b mod p keeps max sum <= 14 + 64 * 196 = 12,558 <= 65,535.
     private static void AccumulateResidualShort(ReadOnlySpan<int> factors, int p, Span<ushort> acc, bool seedTargets, int axis = 0)
     {
         acc.Clear();
@@ -288,7 +289,9 @@ internal static partial class RankGpu
 
         ref int fRef = ref MemoryMarshal.GetReference(factors);
         int len = factors.Length;
-        bool directMul = p <= 11 || len <= 37 * Width;
+        int maxCoeff = p - 1;
+        int maxCube = maxCoeff * maxCoeff * maxCoeff;
+        bool directMul = (len / Width) <= (ushort.MaxValue - maxCoeff) / maxCube;
         int offA = axis << 4;
         int offB = ((axis + 1) % 3) << 4;
         int offC = ((axis + 2) % 3) << 4;
@@ -403,7 +406,7 @@ internal static partial class RankGpu
             return;
         }
 
-        // Reduced ab path for 12 <= p <= 15 with rank > 37 (keeps acc <= 12,558).
+        // Reduced ab path when direct a * b * c could overflow ushort (keeps acc <= 14 + 64 * 196 = 12,558).
         ref byte mulModRef = ref MemoryMarshal.GetArrayDataReference(PrimeFieldSimd.GetSmallTable(p).MulMod);
         if (Vector256.IsHardwareAccelerated)
         {

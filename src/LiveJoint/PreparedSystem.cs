@@ -823,42 +823,45 @@ internal static partial class RankGpu
                     allUnitSigned = false;
             }
 
-            for (int e = 0; e < eLen; e++)
+            if (uniqueProds <= 64)
             {
-                var ent = entryBuf[eStart + e];
-                int key = (ent.LegDelta << 2) | ent.A;
-                int found = -1;
-                for (int u = 0; u < uniqueProds; u++)
-                    if (planProdKeys[keyBase + u] == key)
-                    {
-                        found = u;
-                        break;
-                    }
-                if (found < 0)
+                for (int e = 0; e < eLen; e++)
                 {
-                    if (uniqueProds < 64)
-                    {
-                        if (keyBase + uniqueProds >= planProdKeys.Length)
+                    var ent = entryBuf[eStart + e];
+                    int key = (ent.LegDelta << 2) | ent.A;
+                    int found = -1;
+                    for (int u = 0; u < uniqueProds; u++)
+                        if (planProdKeys[keyBase + u] == key)
                         {
-                            Array.Resize(ref planProdKeys, planProdKeys.Length * 2);
-                            scratch.PlanProdKeys = planProdKeys;
+                            found = u;
+                            break;
                         }
-                        found = uniqueProds;
-                        planProdKeys[keyBase + uniqueProds] = key;
-                        uniqueProds++;
-                    }
-                    else
+                    if (found < 0)
                     {
-                        uniqueProds = 65;
-                        found = 0;
+                        if (uniqueProds < 64)
+                        {
+                            if (keyBase + uniqueProds >= planProdKeys.Length)
+                            {
+                                Array.Resize(ref planProdKeys, Math.Max(planProdKeys.Length * 2, keyBase + uniqueProds + 1));
+                                scratch.PlanProdKeys = planProdKeys;
+                            }
+                            found = uniqueProds;
+                            planProdKeys[keyBase + uniqueProds] = key;
+                            uniqueProds++;
+                        }
+                        else
+                        {
+                            uniqueProds = 65;
+                            break;
+                        }
                     }
+                    ushort cellA = (ushort)(ent.CoordA << (8 - (ent.A << 2)));
+                    smallEntryBuf[eStart + e] = new(cellA, (byte)found, (byte)(ent.Coeff << 4));
                 }
-                ushort cellA = (ushort)(ent.CoordA << (8 - (ent.A << 2)));
-                smallEntryBuf[eStart + e] = new(cellA, (byte)found, (byte)(ent.Coeff << 4));
             }
         }
 
-        planProdKeyCount = keyBase + Math.Min(uniqueProds, 64);
+        planProdKeyCount = uniqueProds <= 64 ? keyBase + uniqueProds : keyBase;
         plan.ProdKeyCount = uniqueProds;
         plan.MaxColEntries = maxColEntries;
         if (allTwoSameAxis && uniqueProds <= 2 && twoKey0 >= 0)
