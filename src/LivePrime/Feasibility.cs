@@ -714,14 +714,16 @@ internal static partial class RankGpu
         }
 
         private static bool MeasurePairedRanks(ReadOnlySpan<int> factors, int p, Span<int> ranks,
-            int skipMode, bool requireFull)
+            int skipMode, bool requireFull, int onlyAxis = -1)
         {
             int n = factors.Length / Width;
+            int startAxis = onlyAxis >= 0 ? onlyAxis : 0;
+            int endAxis = onlyAxis >= 0 ? onlyAxis + 1 : 3;
             int[] rented = ArrayPool<int>.Shared.Rent(256 * n);
             try
             {
                 Span<int> matrix = rented.AsSpan(0, 256 * n);
-                for (int a = 0; a < 3; a++)
+                for (int a = startAxis; a < endAxis; a++)
                 {
                     if (a == skipMode)
                         continue;
@@ -801,25 +803,33 @@ internal static partial class RankGpu
         internal static bool FullPairedRanksSkippingMode(int[] x, int skipMode, int p) =>
             FullPairedRanksCore(x, p, skipMode);
 
+        internal static bool IsAxisPairedFullRank(int[] x, int axis, int p) =>
+            FullPairedRanksCore(x, p, skipMode: -1, onlyAxis: axis);
+
         // Pivot-column-indexed upper-triangular elimination over F_p^{256}:
         // each basis row b at pivot column pc has b[0..pc-1] == 0 and b[pc] == 1.
         // A new outer product b_t (x) c_t reduces only against occupied pivots
         // strictly ahead of its first unoccupied leading column, stopping immediately
         // upon hitting any free pivot column and preserving row sparsity.
         [SkipLocalsInit]
-        private static bool FullPairedRanksCore(int[] x, int p, int skipMode)
+        private static bool FullPairedRanksCore(int[] x, int p, int skipMode, int onlyAxis = -1)
         {
             int n = x.Length / Width;
             if (n > 64 || p > PrimeFieldSimd.MaxSmallModulus || !PrimeFieldSimd.AllInCanonicalRange(x, p))
-                return MeasurePairedRanks(x, p, default, skipMode, requireFull: true);
+                return MeasurePairedRanks(x, p, default, skipMode, requireFull: true, onlyAxis: onlyAxis);
+
+            int startAxis = onlyAxis >= 0 ? onlyAxis : 0;
+            int endAxis = onlyAxis >= 0 ? onlyAxis + 1 : 3;
 
             var tbl = PrimeFieldSimd.GetSmallTable(p);
             Span<byte> storage = GetAlignedPairedBasis();
             ref byte basisRef = ref MemoryMarshal.GetReference(storage);
             ref byte rowRef = ref Unsafe.Add(ref basisRef, 64 * 256);
             Span<byte> rowSpan = storage.Slice(64 * 256, 256);
-            Span<sbyte> slotOfCol = stackalloc sbyte[256];
-            Span<byte> maxCol = stackalloc byte[64];
+            InlineBuf256<sbyte> slotOfColBuf = default;
+            InlineBuf64<byte> maxColBuf = default;
+            Span<sbyte> slotOfCol = slotOfColBuf;
+            Span<byte> maxCol = maxColBuf;
             ref sbyte slotRef = ref MemoryMarshal.GetReference(slotOfCol);
             ref byte maxRef = ref MemoryMarshal.GetReference(maxCol);
             ref int xRef = ref MemoryMarshal.GetArrayDataReference(x);
@@ -832,7 +842,7 @@ internal static partial class RankGpu
                 ref Vector128<byte> lut128Ref = ref MemoryMarshal.GetArrayDataReference(tbl.MulLut128);
                 ref Vector512<byte> lut512Ref = ref MemoryMarshal.GetArrayDataReference(tbl.MulLut512);
 
-                for (int a = 0; a < 3; a++)
+                for (int a = startAxis; a < endAxis; a++)
                 {
                     if (a == skipMode)
                         continue;
@@ -951,7 +961,7 @@ internal static partial class RankGpu
                 int chunkShift = Avx2.IsSupported ? 5 : 4;
                 int chunkMask = ~((1 << chunkShift) - 1);
 
-                for (int a = 0; a < 3; a++)
+                for (int a = startAxis; a < endAxis; a++)
                 {
                     if (a == skipMode)
                         continue;
@@ -1022,7 +1032,7 @@ internal static partial class RankGpu
             // Scalar pivot-indexed path (zero divisions, sparse support iteration).
             ref byte modP = ref MemoryMarshal.GetArrayDataReference(tbl.ModP);
             ref byte mulMod = ref MemoryMarshal.GetArrayDataReference(tbl.MulMod);
-            for (int a = 0; a < 3; a++)
+            for (int a = startAxis; a < endAxis; a++)
             {
                 if (a == skipMode)
                     continue;

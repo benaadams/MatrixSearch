@@ -20,10 +20,13 @@ internal static class PrimeFieldSimd
         internal readonly int P;
         internal readonly ushort MagicUInt16;
         internal readonly ushort MagicExactUInt16;
+        internal readonly ulong MagicUInt32;
         internal readonly byte[] Inv;
         internal readonly byte[] Neg;
         internal readonly byte[] ModP;
         internal readonly byte[] MulMod;
+        internal readonly ushort[] MulAndInvPacked;
+        internal readonly ushort[] ModAndInvPacked;
         internal readonly int[] InvInt;
         internal readonly Vector128<byte> Mod128;
         internal readonly Vector256<byte> Mod256;
@@ -35,18 +38,23 @@ internal static class PrimeFieldSimd
         internal readonly Vector128<byte>[] MulLut128;
         internal readonly Vector128<byte>[] NegMulLut128;
         internal readonly Vector256<byte>[] MulLut256;
+        internal readonly Vector256<byte>[] NegMulLut256;
         internal readonly Vector512<byte>[] MulLut512;
+        internal readonly Vector512<byte>[] NegMulLut512;
 
         internal SmallModTable(int p)
         {
             P = p;
             MagicUInt16 = (ushort)(65536 / p);
             MagicExactUInt16 = (ushort)((65536 + p - 1) / p);
+            MagicUInt32 = ((1UL << 32) + (ulong)p - 1UL) / (ulong)p;
             Inv = new byte[16];
             InvInt = new int[p];
             Neg = new byte[16];
             ModP = new byte[256];
             MulMod = new byte[256];
+            MulAndInvPacked = new ushort[256];
+            ModAndInvPacked = new ushort[256];
             for (int v = 1; v < p; v++)
             {
                 int inv = TryReciprocal(v, p);
@@ -55,10 +63,18 @@ internal static class PrimeFieldSimd
                 Neg[v] = (byte)(p - v);
             }
             for (int u = 0; u < 256; u++)
-                ModP[u] = (byte)(u % p);
+            {
+                byte r = (byte)(u % p);
+                ModP[u] = r;
+                ModAndInvPacked[u] = r == 0 ? (ushort)0 : (ushort)((r << 4) | Inv[r]);
+            }
             for (int a = 0; a < 16; a++)
                 for (int b = 0; b < 16; b++)
-                    MulMod[(a << 4) | b] = (byte)((a * b) % p);
+                {
+                    byte prod = (byte)((a * b) % p);
+                    MulMod[(a << 4) | b] = prod;
+                    MulAndInvPacked[(a << 4) | b] = prod == 0 ? (ushort)0 : (ushort)((prod << 4) | Inv[prod]);
+                }
 
             Mod128 = Vector128.Create((byte)p);
             Mod256 = Vector256.Create((byte)p);
@@ -71,7 +87,9 @@ internal static class PrimeFieldSimd
             MulLut128 = new Vector128<byte>[16];
             NegMulLut128 = new Vector128<byte>[16];
             MulLut256 = new Vector256<byte>[16];
+            NegMulLut256 = new Vector256<byte>[16];
             MulLut512 = new Vector512<byte>[16];
+            NegMulLut512 = new Vector512<byte>[16];
             Span<byte> lane = stackalloc byte[16];
             for (int s = 0; s < 16; s++)
             {
@@ -84,7 +102,12 @@ internal static class PrimeFieldSimd
                 MulLut512[s] = Vector512.Create(v256, v256);
             }
             for (int v = 1; v < p; v++)
-                NegMulLut128[v] = MulLut128[Neg[v]];
+            {
+                int neg = Neg[v];
+                NegMulLut128[v] = MulLut128[neg];
+                NegMulLut256[v] = MulLut256[neg];
+                NegMulLut512[v] = MulLut512[neg];
+            }
         }
     }
 
@@ -165,6 +188,20 @@ internal static class PrimeFieldSimd
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int[]? TryGetInverseTable(int p) =>
         (uint)p <= MaxCachedInverseModulus ? InverseTables[p] : null;
+
+    /// <summary>
+    /// Extracts a 16-bit mask with bit <c>i</c> set iff <c>src[i] &gt; 0</c>, for canonical nonnegative 16-int legs.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint NonZeroMask16(ReadOnlySpan<int> src) =>
+        NonZeroMask16(ref MemoryMarshal.GetReference(src));
+
+    /// <summary>
+    /// Extracts a 16-bit mask with bit <c>i</c> set iff <c>src[i] != 0</c>, for arbitrary (possibly signed) 16-int legs.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint AnyNonZeroMask16(ReadOnlySpan<int> src) =>
+        AnyNonZeroMask16(ref MemoryMarshal.GetReference(src));
 
     /// <summary>
     /// Extracts a 16-bit mask with bit <c>i</c> set iff <c>src[i] &gt; 0</c>, for canonical nonnegative 16-int legs.
@@ -859,4 +896,229 @@ internal static class PrimeFieldSimd
         }
         return false;
     }
+
+    /// <summary>
+    /// Computes <c>x % p</c> without division for nonnegative <c>0 &lt;= x &lt;= 18_000_000</c> and <c>2 &lt;= p &lt;= 15</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int ModSmallPositive(int x, SmallModTable tbl)
+    {
+        if ((uint)x < 256u)
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl.ModP), x);
+        int q = (int)(((ulong)(uint)x * tbl.MagicUInt32) >> 32);
+        return x - q * tbl.P;
+    }
+
+    /// <summary>Returns the number of nonzero bytes in a 256-byte span using wide SIMD.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int CountNonZeroBytes256(ReadOnlySpan<byte> row)
+    {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var z = Vector512<byte>.Zero;
+            return BitOperations.PopCount(~Vector512.Equals(Vector512.Create<byte>(row), z).ExtractMostSignificantBits())
+                + BitOperations.PopCount(~Vector512.Equals(Vector512.Create<byte>(row[64..]), z).ExtractMostSignificantBits())
+                + BitOperations.PopCount(~Vector512.Equals(Vector512.Create<byte>(row[128..]), z).ExtractMostSignificantBits())
+                + BitOperations.PopCount(~Vector512.Equals(Vector512.Create<byte>(row[192..]), z).ExtractMostSignificantBits());
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var z = Vector256<byte>.Zero;
+            int cnt = 0;
+            for (int o = 0; o < 256; o += 32)
+                cnt += BitOperations.PopCount(~Vector256.Equals(Vector256.Create<byte>(row[o..]), z).ExtractMostSignificantBits());
+            return cnt;
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var z = Vector128<byte>.Zero;
+            int cnt = 0;
+            for (int o = 0; o < 256; o += 16)
+                cnt += BitOperations.PopCount((~Vector128.Equals(Vector128.Create<byte>(row[o..]), z).ExtractMostSignificantBits()) & 0xFFFFu);
+            return cnt;
+        }
+        int total = 0;
+        for (int i = 0; i < 256; i++)
+            if (row[i] != 0)
+                total++;
+        return total;
+    }
+
+    /// <summary>Copies <paramref name="src"/> into <paramref name="dst"/> while bitwise-ORing each element with <paramref name="mask"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void BitwiseOrInt32(ReadOnlySpan<int> src, int mask, Span<int> dst)
+    {
+        int len = src.Length;
+        if (len >= 4)
+        {
+            BitwiseOrInt32Wide(src, mask, dst);
+            return;
+        }
+        for (int i = 0; i < len; i++)
+            dst[i] = src[i] | mask;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void BitwiseOrInt32Wide(ReadOnlySpan<int> src, int mask, Span<int> dst)
+    {
+        int len = src.Length;
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            var vMask = Vector512.Create(mask);
+            for (; i + 16 <= len; i += 16)
+                (Vector512.Create<int>(src[i..]) | vMask).CopyTo(dst[i..]);
+        }
+        if (Vector256.IsHardwareAccelerated && i + 8 <= len)
+        {
+            var vMask = Vector256.Create(mask);
+            for (; i + 8 <= len; i += 8)
+                (Vector256.Create<int>(src[i..]) | vMask).CopyTo(dst[i..]);
+        }
+        if (Vector128.IsHardwareAccelerated && i + 4 <= len)
+        {
+            var vMask = Vector128.Create(mask);
+            for (; i + 4 <= len; i += 4)
+                (Vector128.Create<int>(src[i..]) | vMask).CopyTo(dst[i..]);
+        }
+        for (; i < len; i++)
+            dst[i] = src[i] | mask;
+    }
+
+    /// <summary>Returns the number of nonzero bytes in a 256-byte row using wide SIMD.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int CountNonZeroBytes256(ref byte row)
+    {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var z = Vector512<byte>.Zero;
+            return BitOperations.PopCount(~Vector512.Equals(Vector512.LoadUnsafe(ref row), z).ExtractMostSignificantBits())
+                + BitOperations.PopCount(~Vector512.Equals(Vector512.LoadUnsafe(ref row, 64), z).ExtractMostSignificantBits())
+                + BitOperations.PopCount(~Vector512.Equals(Vector512.LoadUnsafe(ref row, 128), z).ExtractMostSignificantBits())
+                + BitOperations.PopCount(~Vector512.Equals(Vector512.LoadUnsafe(ref row, 192), z).ExtractMostSignificantBits());
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var z = Vector256<byte>.Zero;
+            int cnt = 0;
+            for (nuint o = 0; o < 256; o += 32)
+                cnt += BitOperations.PopCount(~Vector256.Equals(Vector256.LoadUnsafe(ref row, o), z).ExtractMostSignificantBits());
+            return cnt;
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var z = Vector128<byte>.Zero;
+            int cnt = 0;
+            for (nuint o = 0; o < 256; o += 16)
+                cnt += BitOperations.PopCount((~Vector128.Equals(Vector128.LoadUnsafe(ref row, o), z).ExtractMostSignificantBits()) & 0xFFFFu);
+            return cnt;
+        }
+        int total = 0;
+        for (int i = 0; i < 256; i++)
+            if (Unsafe.Add(ref row, i) != 0)
+                total++;
+        return total;
+    }
+
+    /// <summary>Returns <see langword="true"/> iff all 256 bytes at <paramref name="row"/> are zero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsZeroBytes256(ref byte row)
+    {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var orAll = Vector512.LoadUnsafe(ref row) | Vector512.LoadUnsafe(ref row, 64)
+                | Vector512.LoadUnsafe(ref row, 128) | Vector512.LoadUnsafe(ref row, 192);
+            return Vector512.EqualsAll(orAll, Vector512<byte>.Zero);
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var or0 = Vector256.LoadUnsafe(ref row) | Vector256.LoadUnsafe(ref row, 32)
+                | Vector256.LoadUnsafe(ref row, 64) | Vector256.LoadUnsafe(ref row, 96);
+            var or1 = Vector256.LoadUnsafe(ref row, 128) | Vector256.LoadUnsafe(ref row, 160)
+                | Vector256.LoadUnsafe(ref row, 192) | Vector256.LoadUnsafe(ref row, 224);
+            return Vector256.EqualsAll(or0 | or1, Vector256<byte>.Zero);
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var acc = Vector128<byte>.Zero;
+            for (nuint o = 0; o < 256; o += 16)
+                acc |= Vector128.LoadUnsafe(ref row, o);
+            return Vector128.EqualsAll(acc, Vector128<byte>.Zero);
+        }
+        for (int i = 0; i < 256; i++)
+            if (Unsafe.Add(ref row, i) != 0)
+                return false;
+        return true;
+    }
+
+    /// <summary>Returns the index of the first nonzero byte in a 256-byte row, or <c>-1</c> if all zero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int FirstNonZeroByte256(ref byte row)
+    {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var z = Vector512<byte>.Zero;
+            for (nuint o = 0; o < 256; o += 64)
+            {
+                ulong nz = ~Vector512.Equals(Vector512.LoadUnsafe(ref row, o), z).ExtractMostSignificantBits();
+                if (nz != 0)
+                    return (int)o + BitOperations.TrailingZeroCount(nz);
+            }
+            return -1;
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var z = Vector256<byte>.Zero;
+            for (nuint o = 0; o < 256; o += 32)
+            {
+                uint nz = ~Vector256.Equals(Vector256.LoadUnsafe(ref row, o), z).ExtractMostSignificantBits();
+                if (nz != 0)
+                    return (int)o + BitOperations.TrailingZeroCount(nz);
+            }
+            return -1;
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var z = Vector128<byte>.Zero;
+            for (nuint o = 0; o < 256; o += 16)
+            {
+                uint nz = (~Vector128.Equals(Vector128.LoadUnsafe(ref row, o), z).ExtractMostSignificantBits()) & 0xFFFFu;
+                if (nz != 0)
+                    return (int)o + BitOperations.TrailingZeroCount(nz);
+            }
+            return -1;
+        }
+        for (int i = 0; i < 256; i++)
+            if (Unsafe.Add(ref row, i) != 0)
+                return i;
+        return -1;
+    }
+}
+
+/// <summary>Fixed-size inline buffer of 16 elements (avoids stackalloc GS security cookies and dynamic frame probes).</summary>
+[InlineArray(16)]
+internal struct InlineBuf16<T>
+{
+    private T _e0;
+}
+
+/// <summary>Fixed-size inline buffer of 48 elements.</summary>
+[InlineArray(48)]
+internal struct InlineBuf48<T>
+{
+    private T _e0;
+}
+
+/// <summary>Fixed-size inline buffer of 64 elements.</summary>
+[InlineArray(64)]
+internal struct InlineBuf64<T>
+{
+    private T _e0;
+}
+
+/// <summary>Fixed-size inline buffer of 256 elements.</summary>
+[InlineArray(256)]
+internal struct InlineBuf256<T>
+{
+    private T _e0;
 }

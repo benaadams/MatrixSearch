@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -173,7 +174,16 @@ internal static partial class RankGpu
     }
 
     [SkipLocalsInit]
-    internal static void FieldResidualBytes(ReadOnlySpan<int> factors, int modulus, Span<byte> residual)
+    internal static void FieldResidualBytes(ReadOnlySpan<int> factors, int modulus, Span<byte> residual) =>
+        FieldResidualBytesForAxis(factors, modulus, axis: 0, residual);
+
+    /// <summary>
+    /// Computes the cyclic-shifted residual byte table <c>residual[256 * i + (j &lt;&lt; 4) + k]</c> for the requested
+    /// <paramref name="axis"/> and optionally populates the 16 per-fibre error counts in <paramref name="fibreScores"/>.
+    /// </summary>
+    [SkipLocalsInit]
+    internal static void FieldResidualBytesForAxis(ReadOnlySpan<int> factors, int modulus, int axis,
+        Span<byte> residual, Span<int> fibreScores = default)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(residual.Length, 4096);
         ArgumentOutOfRangeException.ThrowIfNotEqual(factors.Length % Width, 0, nameof(factors));
@@ -183,15 +193,55 @@ internal static partial class RankGpu
             PrimeFieldSimd.AllInCanonicalRange(factors, modulus))
         {
             Span<ushort> acc = GetAlignedResidualAcc();
-            AccumulateResidualShort(factors, modulus, acc, seedTargets: false);
+            AccumulateResidualShort(factors, modulus, acc, seedTargets: false, axis: axis);
             ReduceShortToBytes(acc, modulus, residual);
             AddTargetOnesBytes(residual, modulus);
+            if (!fibreScores.IsEmpty)
+            {
+                for (int i = 0; i < 16; i++)
+                    fibreScores[i] = PrimeFieldSimd.CountNonZeroBytes256(residual.Slice(i << 8, 256));
+            }
             return;
         }
 
-        Span<int> wide = stackalloc int[4096];
+        FieldResidualBytesForAxisFallback(factors, modulus, axis, residual, fibreScores);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FieldResidualBytesForAxisFallback(ReadOnlySpan<int> factors, int modulus, int axis,
+        Span<byte> residual, Span<int> fibreScores)
+    {
+        int[] wideArr = ArrayPool<int>.Shared.Rent(4096);
+        Span<int> wide = wideArr.AsSpan(0, 4096);
         FieldResidual(factors, modulus, wide);
-        PrimeFieldSimd.NarrowCanonicalIntsToBytes(wide, residual);
+        if (axis == 0)
+        {
+            PrimeFieldSimd.NarrowCanonicalIntsToBytes(wide, residual);
+        }
+        else
+        {
+            int shiftA = 8 - 4 * axis;
+            int shiftB = 8 - 4 * ((axis + 1) % 3);
+            int shiftC = 8 - 4 * ((axis + 2) % 3);
+            for (int i = 0; i < 16; i++)
+            {
+                int iOff = i << shiftA;
+                int dstBase = i << 8;
+                for (int j = 0; j < 16; j++)
+                {
+                    int ijOff = iOff | (j << shiftB);
+                    int dstRow = dstBase | (j << 4);
+                    for (int k = 0; k < 16; k++)
+                        residual[dstRow | k] = (byte)wide[ijOff | (k << shiftC)];
+                }
+            }
+        }
+        ArrayPool<int>.Shared.Return(wideArr);
+        if (!fibreScores.IsEmpty)
+        {
+            for (int i = 0; i < 16; i++)
+                fibreScores[i] = PrimeFieldSimd.CountNonZeroBytes256(residual.Slice(i << 8, 256));
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -224,7 +274,7 @@ internal static partial class RankGpu
     // Deferring target +1 until after SIMD reduction avoids 2-byte -> 32/64-byte store-to-load forwarding stalls.
     // For p <= 11 (or rank <= 37 at p <= 13), max sum is <= 64,010 <= 65,535 with direct a * b.
     // For 12 <= p <= 15 at rank > 37, reducing a * b mod p keeps max sum <= 12,558 <= 65,535.
-    private static void AccumulateResidualShort(ReadOnlySpan<int> factors, int p, Span<ushort> acc, bool seedTargets)
+    private static void AccumulateResidualShort(ReadOnlySpan<int> factors, int p, Span<ushort> acc, bool seedTargets, int axis = 0)
     {
         acc.Clear();
         ref ushort accRef = ref MemoryMarshal.GetReference(acc);
@@ -239,6 +289,9 @@ internal static partial class RankGpu
         ref int fRef = ref MemoryMarshal.GetReference(factors);
         int len = factors.Length;
         bool directMul = p <= 11 || len <= 37 * Width;
+        int offA = axis << 4;
+        int offB = ((axis + 1) % 3) << 4;
+        int offC = ((axis + 2) % 3) << 4;
 
         if (directMul)
         {
@@ -247,20 +300,21 @@ internal static partial class RankGpu
                 for (int t = 0; t < len; t += Width)
                 {
                     ref int termRef = ref Unsafe.Add(ref fRef, t);
-                    uint maskA = PrimeFieldSimd.NonZeroMask16(ref termRef);
+                    ref int aBase = ref Unsafe.Add(ref termRef, offA);
+                    uint maskA = PrimeFieldSimd.NonZeroMask16(ref aBase);
                     if (maskA == 0)
                         continue;
-                    uint maskB = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 16));
+                    ref int bBase = ref Unsafe.Add(ref termRef, offB);
+                    uint maskB = PrimeFieldSimd.NonZeroMask16(ref bBase);
                     if (maskB == 0)
                         continue;
-                    var cVec = PrimeFieldSimd.LoadLegUInt16(ref Unsafe.Add(ref termRef, 32));
+                    var cVec = PrimeFieldSimd.LoadLegUInt16(ref Unsafe.Add(ref termRef, offC));
                     if (cVec == Vector256<ushort>.Zero)
                         continue;
-                    ref int bBase = ref Unsafe.Add(ref termRef, 16);
                     for (uint ma = maskA; ma != 0; ma &= ma - 1)
                     {
                         int i = BitOperations.TrailingZeroCount(ma);
-                        var ca = cVec * (ushort)Unsafe.Add(ref termRef, i);
+                        var ca = cVec * (ushort)Unsafe.Add(ref aBase, i);
                         ref ushort planeRef = ref Unsafe.Add(ref accRef, i << 8);
                         for (uint mb = maskB; mb != 0; mb &= mb - 1)
                         {
@@ -277,13 +331,15 @@ internal static partial class RankGpu
                 for (int t = 0; t < len; t += Width)
                 {
                     ref int termRef = ref Unsafe.Add(ref fRef, t);
-                    uint maskA = PrimeFieldSimd.NonZeroMask16(ref termRef);
+                    ref int aBase = ref Unsafe.Add(ref termRef, offA);
+                    uint maskA = PrimeFieldSimd.NonZeroMask16(ref aBase);
                     if (maskA == 0)
                         continue;
-                    uint maskB = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 16));
+                    ref int bBase = ref Unsafe.Add(ref termRef, offB);
+                    uint maskB = PrimeFieldSimd.NonZeroMask16(ref bBase);
                     if (maskB == 0)
                         continue;
-                    ref int cBase = ref Unsafe.Add(ref termRef, 32);
+                    ref int cBase = ref Unsafe.Add(ref termRef, offC);
                     var cLo = Vector128.Narrow(
                         Vector128.LoadUnsafe(ref cBase).AsUInt32(),
                         Vector128.LoadUnsafe(ref cBase, 4).AsUInt32());
@@ -292,11 +348,10 @@ internal static partial class RankGpu
                         Vector128.LoadUnsafe(ref cBase, 12).AsUInt32());
                     if ((cLo | cHi) == Vector128<ushort>.Zero)
                         continue;
-                    ref int bBase = ref Unsafe.Add(ref termRef, 16);
                     for (uint ma = maskA; ma != 0; ma &= ma - 1)
                     {
                         int i = BitOperations.TrailingZeroCount(ma);
-                        ushort a = (ushort)Unsafe.Add(ref termRef, i);
+                        ushort a = (ushort)Unsafe.Add(ref aBase, i);
                         var caLo = cLo * a;
                         var caHi = cHi * a;
                         ref ushort planeRef = ref Unsafe.Add(ref accRef, i << 8);
@@ -315,21 +370,22 @@ internal static partial class RankGpu
             for (int t = 0; t < len; t += Width)
             {
                 ref int termRef = ref Unsafe.Add(ref fRef, t);
-                uint maskA = PrimeFieldSimd.NonZeroMask16(ref termRef);
+                ref int aBase = ref Unsafe.Add(ref termRef, offA);
+                uint maskA = PrimeFieldSimd.NonZeroMask16(ref aBase);
                 if (maskA == 0)
                     continue;
-                uint maskB = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 16));
+                ref int bBase = ref Unsafe.Add(ref termRef, offB);
+                uint maskB = PrimeFieldSimd.NonZeroMask16(ref bBase);
                 if (maskB == 0)
                     continue;
-                uint maskC = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 32));
+                ref int cBase = ref Unsafe.Add(ref termRef, offC);
+                uint maskC = PrimeFieldSimd.NonZeroMask16(ref cBase);
                 if (maskC == 0)
                     continue;
-                ref int bBase = ref Unsafe.Add(ref termRef, 16);
-                ref int cBase = ref Unsafe.Add(ref termRef, 32);
                 for (uint ma = maskA; ma != 0; ma &= ma - 1)
                 {
                     int i = BitOperations.TrailingZeroCount(ma);
-                    int a = Unsafe.Add(ref termRef, i);
+                    int a = Unsafe.Add(ref aBase, i);
                     ref ushort planeRef = ref Unsafe.Add(ref accRef, i << 8);
                     for (uint mb = maskB; mb != 0; mb &= mb - 1)
                     {
@@ -354,20 +410,21 @@ internal static partial class RankGpu
             for (int t = 0; t < len; t += Width)
             {
                 ref int termRef = ref Unsafe.Add(ref fRef, t);
-                uint maskA = PrimeFieldSimd.NonZeroMask16(ref termRef);
+                ref int aBase = ref Unsafe.Add(ref termRef, offA);
+                uint maskA = PrimeFieldSimd.NonZeroMask16(ref aBase);
                 if (maskA == 0)
                     continue;
-                uint maskB = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 16));
+                ref int bBase = ref Unsafe.Add(ref termRef, offB);
+                uint maskB = PrimeFieldSimd.NonZeroMask16(ref bBase);
                 if (maskB == 0)
                     continue;
-                var cVec = PrimeFieldSimd.LoadLegUInt16(ref Unsafe.Add(ref termRef, 32));
+                var cVec = PrimeFieldSimd.LoadLegUInt16(ref Unsafe.Add(ref termRef, offC));
                 if (cVec == Vector256<ushort>.Zero)
                     continue;
-                ref int bBase = ref Unsafe.Add(ref termRef, 16);
                 for (uint ma = maskA; ma != 0; ma &= ma - 1)
                 {
                     int i = BitOperations.TrailingZeroCount(ma);
-                    int aShift = Unsafe.Add(ref termRef, i) << 4;
+                    int aShift = Unsafe.Add(ref aBase, i) << 4;
                     ref ushort planeRef = ref Unsafe.Add(ref accRef, i << 8);
                     for (uint mb = maskB; mb != 0; mb &= mb - 1)
                     {
@@ -387,13 +444,15 @@ internal static partial class RankGpu
             for (int t = 0; t < len; t += Width)
             {
                 ref int termRef = ref Unsafe.Add(ref fRef, t);
-                uint maskA = PrimeFieldSimd.NonZeroMask16(ref termRef);
+                ref int aBase = ref Unsafe.Add(ref termRef, offA);
+                uint maskA = PrimeFieldSimd.NonZeroMask16(ref aBase);
                 if (maskA == 0)
                     continue;
-                uint maskB = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 16));
+                ref int bBase = ref Unsafe.Add(ref termRef, offB);
+                uint maskB = PrimeFieldSimd.NonZeroMask16(ref bBase);
                 if (maskB == 0)
                     continue;
-                ref int cBase = ref Unsafe.Add(ref termRef, 32);
+                ref int cBase = ref Unsafe.Add(ref termRef, offC);
                 var cLo = Vector128.Narrow(
                     Vector128.LoadUnsafe(ref cBase).AsUInt32(),
                     Vector128.LoadUnsafe(ref cBase, 4).AsUInt32());
@@ -402,11 +461,10 @@ internal static partial class RankGpu
                     Vector128.LoadUnsafe(ref cBase, 12).AsUInt32());
                 if ((cLo | cHi) == Vector128<ushort>.Zero)
                     continue;
-                ref int bBase = ref Unsafe.Add(ref termRef, 16);
                 for (uint ma = maskA; ma != 0; ma &= ma - 1)
                 {
                     int i = BitOperations.TrailingZeroCount(ma);
-                    int aShift = Unsafe.Add(ref termRef, i) << 4;
+                    int aShift = Unsafe.Add(ref aBase, i) << 4;
                     ref ushort planeRef = ref Unsafe.Add(ref accRef, i << 8);
                     for (uint mb = maskB; mb != 0; mb &= mb - 1)
                     {
@@ -425,21 +483,22 @@ internal static partial class RankGpu
         for (int t = 0; t < len; t += Width)
         {
             ref int termRef = ref Unsafe.Add(ref fRef, t);
-            uint maskA = PrimeFieldSimd.NonZeroMask16(ref termRef);
+            ref int aBase = ref Unsafe.Add(ref termRef, offA);
+            uint maskA = PrimeFieldSimd.NonZeroMask16(ref aBase);
             if (maskA == 0)
                 continue;
-            uint maskB = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 16));
+            ref int bBase = ref Unsafe.Add(ref termRef, offB);
+            uint maskB = PrimeFieldSimd.NonZeroMask16(ref bBase);
             if (maskB == 0)
                 continue;
-            uint maskC = PrimeFieldSimd.NonZeroMask16(ref Unsafe.Add(ref termRef, 32));
+            ref int cBase = ref Unsafe.Add(ref termRef, offC);
+            uint maskC = PrimeFieldSimd.NonZeroMask16(ref cBase);
             if (maskC == 0)
                 continue;
-            ref int bBase = ref Unsafe.Add(ref termRef, 16);
-            ref int cBase = ref Unsafe.Add(ref termRef, 32);
             for (uint ma = maskA; ma != 0; ma &= ma - 1)
             {
                 int i = BitOperations.TrailingZeroCount(ma);
-                int aShift = Unsafe.Add(ref termRef, i) << 4;
+                int aShift = Unsafe.Add(ref aBase, i) << 4;
                 ref ushort planeRef = ref Unsafe.Add(ref accRef, i << 8);
                 for (uint mb = maskB; mb != 0; mb &= mb - 1)
                 {
