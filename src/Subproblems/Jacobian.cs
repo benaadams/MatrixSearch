@@ -41,7 +41,7 @@ internal static partial class RankGpu
 
         internal static JacobianWitnessProfile GetJacobianObstructionWitness(int[] x, int p, int[]? precomputedResidual = null)
         {
-            if (p is < 2 or > 15 || x.Length == 0 || x.Length % Width != 0)
+            if (!PrimeFieldSimd.IsSmallPrime(p) || x.Length == 0 || x.Length % Width != 0)
                 return new(0, p, 0, false, [], 0);
             if (ArrayWitnessCache.TryGetValue(x, out var cached) && cached.P == p)
                 return cached;
@@ -80,7 +80,7 @@ internal static partial class RankGpu
 
         internal static MultiWitnessProfile GetMultiWitnessObstructionBasis(int[] x, int p, int maxWitnesses = 24, int[]? precomputedResidual = null)
         {
-            if (p is < 2 or > 15 || x.Length == 0 || x.Length % Width != 0)
+            if (!PrimeFieldSimd.IsSmallPrime(p) || x.Length == 0 || x.Length % Width != 0)
                 return new(0, p, 0, 0, 0, []);
             int capW = Math.Max(1, maxWitnesses);
             if (ArrayMultiWitnessCache.TryGetValue(x, out var cached) && cached.P == p &&

@@ -48,10 +48,7 @@ internal static class LiveQR
         double[] real, double[]? imaginary, int steps, double ridge)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(steps);
-        var session = new Session(real, imaginary, ridge, pooled: true, needGradient: steps > 0);
-        var result = session.Advance(steps);
-        session.ReturnPooled();
-        return result;
+        return Session.RefinePooled(real, imaginary, steps, ridge);
     }
 
     // Keep one session per uninterrupted trajectory to reuse the 16 L-BFGS pairs.
@@ -67,6 +64,7 @@ internal static class LiveQR
         private int count;
         private double value, gamma = 1, bestRelative, bestCost;
         private bool gradientReady;
+        private bool returned;
 
         // Real-only state (double[] -> half memory, 4x fewer FLOPs).
         private readonly RealProjection? realQr;
@@ -80,12 +78,21 @@ internal static class LiveQR
         private Complex[]? cg, cp, cTrial, ch;
         private readonly Complex[]?[]? cs, cy;
 
+        internal static (double[] Real, double[] Imaginary, double Relative) RefinePooled(
+            double[] real, double[]? imaginary, int steps, double ridge)
+        {
+            var session = new Session(real, imaginary, ridge, pooled: true, needGradient: steps > 0);
+            var result = session.Advance(steps);
+            session.ReturnPooled();
+            return result;
+        }
+
         internal Session(double[] real, double[]? imaginary, double ridge)
-            : this(real, imaginary, ridge, pooled: false, needGradient: true)
+            : this(real, imaginary, ridge, pooled: false, needGradient: false)
         {
         }
 
-        internal Session(double[] real, double[]? imaginary, double ridge, bool pooled, bool needGradient)
+        private Session(double[] real, double[]? imaginary, double ridge, bool pooled, bool needGradient)
         {
             ArgumentNullException.ThrowIfNull(real);
             if (real.Length is 0 or > 48 * 48 || real.Length % 48 != 0)
@@ -438,10 +445,11 @@ internal static class LiveQR
             }
         }
 
-        internal void ReturnPooled()
+        private void ReturnPooled()
         {
-            if (!pooled)
+            if (!pooled || returned)
                 return;
+            returned = true;
             if (realOnly)
             {
                 realQr?.ReturnPooled();

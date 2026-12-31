@@ -29,6 +29,8 @@ internal static partial class RankGpu
 
             internal IncrementalProjectionState(ReadOnlySpan<int> baseX, int p, ReadOnlySpan<int> residual)
             {
+                if (!PrimeFieldSimd.IsSmallPrime(p))
+                    throw new ArgumentException("Expected a small prime modulus in [2, 13].", nameof(p));
                 P = p;
                 N = baseX.Length / Width;
                 table = PrimeFieldSimd.GetSmallTable(p);
@@ -347,7 +349,7 @@ internal static partial class RankGpu
             ReadOnlySpan<int> baseX, int p, ReadOnlySpan<int> residual,
             ReadOnlySpan<(int Prod, int FixedAxis)> slots, bool reachOnly = false)
         {
-            if (p is < 2 or > 15 || baseX.Length == 0 || baseX.Length % Width != 0 || residual.Length < 4096)
+            if (!PrimeFieldSimd.IsSmallPrime(p) || baseX.Length == 0 || baseX.Length % Width != 0 || residual.Length < 4096)
                 return new(false, 0, 0, 0, []);
             using var state = new IncrementalProjectionState(baseX, p, residual);
             for (int i = 0; i < slots.Length; i++)

@@ -787,7 +787,7 @@ internal static partial class RankGpu
                 Span<ulong> legSubActive = stackalloc ulong[3 * 36];
                 Span<ulong> support = stackalloc ulong[Width];
                 cand = ReducedCoordinates(cand, mod);
-                if (mod >= 2 && mod <= PrimeFieldSimd.MaxSmallModulus)
+                if (PrimeFieldSimd.IsSmallPrime(mod))
                 {
                     Span<byte> xBytes = stackalloc byte[3 * 64 * 16];
                     Span<ulong> firstBuckets = stackalloc ulong[3 * 36 * 4];
@@ -828,8 +828,11 @@ internal static partial class RankGpu
                 int[]? cachedInv = mod >= 2 ? PrimeFieldSimd.TryGetInverseTable(mod) : null;
                 Span<int> invBuf = mod >= 2 && cachedInv is null ? (mod <= 512 ? stackalloc int[mod] : new int[mod]) : default;
                 if (mod >= 2 && cachedInv is null)
+                {
+                    invBuf[0] = 0;
                     for (int v = 1; v < mod; v++)
                         invBuf[v] = Reciprocal(v, mod);
+                }
                 ReadOnlySpan<int> inv = cachedInv is not null ? cachedInv : invBuf;
 
                 Span<int> actProds = stackalloc int[64];

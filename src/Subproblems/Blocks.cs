@@ -474,8 +474,11 @@ internal static partial class RankGpu
         {
             if (blockIds.IsEmpty)
                 return true;
+            if (!precomputedResidual.IsEmpty && precomputedResidual.Length < 4096)
+                throw new ArgumentOutOfRangeException(nameof(precomputedResidual));
+            ArgumentOutOfRangeException.ThrowIfNotEqual(x.Length % Width, 0, nameof(x));
             int n = x.Length / Width;
-            Span<int> act = stackalloc int[64];
+            Span<int> act = n <= 64 ? stackalloc int[64] : new int[n];
             ref byte flatRef = ref MemoryMarshal.GetArrayDataReference(BlockCoordsFlat216);
             ref int xRef = ref MemoryMarshal.GetReference(x);
             for (int bi = 0; bi < blockIds.Length; bi++)

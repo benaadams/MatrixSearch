@@ -83,7 +83,7 @@ internal static partial class RankGpu
                 Identity4x4Data.AsSpan().CopyTo(invOut);
                 return true;
             }
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 ref byte invRef = ref MemoryMarshal.GetArrayDataReference(tbl.Inv);
@@ -207,13 +207,17 @@ internal static partial class RankGpu
         private static void TransformFrameCanonical(ReadOnlySpan<int> src, ReadOnlySpan<int> left48,
             ReadOnlySpan<int> right48, int p, Span<int> dst)
         {
+            ArgumentOutOfRangeException.ThrowIfNotEqual(src.Length % Width, 0, nameof(src));
+            ArgumentOutOfRangeException.ThrowIfLessThan(dst.Length, src.Length, nameof(dst));
+            ArgumentOutOfRangeException.ThrowIfLessThan(left48.Length, Width, nameof(left48));
+            ArgumentOutOfRangeException.ThrowIfLessThan(right48.Length, Width, nameof(right48));
             int len = src.Length;
             ref int srcRef = ref MemoryMarshal.GetReference(src);
             ref int dstRef = ref MemoryMarshal.GetReference(dst);
             ref int leftRef = ref MemoryMarshal.GetReference(left48);
             ref int rightRef = ref MemoryMarshal.GetReference(right48);
 
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 Span<int> tmpSmall = !Vector128.IsHardwareAccelerated ? stackalloc int[16] : default;

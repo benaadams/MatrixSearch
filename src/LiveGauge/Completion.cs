@@ -377,10 +377,10 @@ internal static partial class LiveGauge
                 for (int j = 0; j < 16; j++)
                 {
                     var (p, q) = fractions[j];
-                    Int128 z = common / q * p;
-                    if (z < int.MinValue || z > int.MaxValue)
+                    Int128 step = common / q;
+                    if (p != 0 && step > int.MaxValue / Math.Abs(p))
                         return false;
-                    coeff[legOff + j] = (int)z;
+                    coeff[legOff + j] = (int)(step * p);
                 }
                 if (!Pack(coeff, 1, common, result.Slice(i * 48, 48)))
                     return false;

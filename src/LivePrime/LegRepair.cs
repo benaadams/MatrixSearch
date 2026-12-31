@@ -15,7 +15,7 @@ internal static partial class RankGpu
             ReadOnlySpan<int> order, Span<bool> isPivot)
         {
             isPivot.Clear();
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p) && PrimeFieldSimd.AllInCanonicalRange(factors, p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 InlineBuf256<byte> basisBuf = default;
@@ -75,7 +75,9 @@ internal static partial class RankGpu
             int rank = 0;
             foreach (int term in order)
             {
-                factors.Slice(Width * term + 16 * axis, 16).CopyTo(row);
+                var src = factors.Slice(Width * term + 16 * axis, 16);
+                for (int j = 0; j < 16; j++)
+                    row[j] = Mod(src[j], p);
                 for (int j = 0; j < rank; j++)
                     EliminatePair(row, basis.Slice(j * 16, 16), pivots[j], p);
                 int pivot = row.IndexOfAnyExcept(0);
@@ -85,7 +87,7 @@ internal static partial class RankGpu
                 pivots[rank] = pivot;
                 int inv = Reciprocal(row[pivot], p);
                 for (int j = pivot; j < 16; j++)
-                    basis[16 * rank + j] = row[j] * inv % p;
+                    basis[16 * rank + j] = (int)((long)row[j] * inv % p);
                 if (++rank == 16)
                     return;
             }
@@ -251,7 +253,7 @@ internal static partial class RankGpu
             int a = 3 - b - c;
             int shiftB = 8 - 4 * ((a + 1) % 3);
             int shiftC = 8 - 4 * ((a + 2) % 3);
-            if (p is 2 or 3 or 5 or 7 or 11 or 13)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var left = term.Slice(b << 4, 16);
                 var right = term.Slice(c << 4, 16);
@@ -304,7 +306,7 @@ internal static partial class RankGpu
             int offset = column << (8 - 4 * axis);
             votes.Clear();
             int lost = 0;
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
             {
                 byte[] mulMod = PrimeFieldSimd.GetSmallTable(p).MulMod;
                 int[] tgt = TargetTensor4;

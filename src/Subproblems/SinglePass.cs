@@ -43,7 +43,7 @@ internal static partial class RankGpu
             int n = x.Length / Width;
             if (n == 0 || p < 2)
                 return true;
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
                 return CanCloseAll216InOnePassSmall(x, p, starts, axes, blocks, out obstructedBlocks);
             return CanCloseAll216InOnePassGeneral(x, p, starts, axes, blocks, out obstructedBlocks);
         }

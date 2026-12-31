@@ -316,11 +316,14 @@ internal static partial class RankGpu
                     {
                         int dstBase = (i * db + j) * dc;
                         for (int l = 0; l < dc; l++)
-                            view[dstBase + l] = CoreAt(core, d1, d2, a, i, j, l);
+                        {
+                            int v = CoreAt(core, d1, d2, a, i, j, l);
+                            view[dstBase + l] = (uint)v < (uint)p ? v : Mod(v, p);
+                        }
                     }
 
                 bool exceeded;
-                if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+                if (PrimeFieldSimd.IsSmallPrime(p))
                 {
                     int stride = (cols + 31) & ~31;
                     if (stride - cols < 8)
@@ -679,7 +682,7 @@ internal static partial class RankGpu
             Span<int> proj = projBuf;
             long[] slices = ArrayPool<long>.Shared.Rent(m * 256);
 
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 int maxStride = (maxDim + 31) & ~31;
                 ushort[] buf = ArrayPool<ushort>.Shared.Rent(maxDim * maxStride);
@@ -708,7 +711,10 @@ internal static partial class RankGpu
 
                         for (int h = 0; h < slLen; h++)
                         {
-                            int v = PrimeFieldSimd.ModSmallPositive((int)slices[h], tbl);
+                            long s = slices[h];
+                            int v = (ulong)s <= (ulong)int.MaxValue
+                                ? PrimeFieldSimd.ModSmallPositive((int)s, tbl)
+                                : Mod(s, p);
                             signed[h] = (ushort)v;
                             signed[slLen + h] = (ushort)(v == 0 ? 0 : p - v);
                         }
@@ -767,10 +773,19 @@ internal static partial class RankGpu
 
                         for (int h = 0; h < slLen; h++)
                         {
-                            uint raw = (uint)slices[h];
-                            uint v = raw - (uint)(((ulong)raw * um) >> 32) * up;
-                            if (v >= up)
-                                v -= up;
+                            long s = slices[h];
+                            uint v;
+                            if ((ulong)s <= uint.MaxValue)
+                            {
+                                uint raw = (uint)s;
+                                v = raw - (uint)(((ulong)raw * um) >> 32) * up;
+                                if (v >= up)
+                                    v -= up;
+                            }
+                            else
+                            {
+                                v = (uint)Mod(s, p);
+                            }
                             signed[h] = v;
                             signed[slLen + h] = v == 0 ? 0u : up - v;
                         }

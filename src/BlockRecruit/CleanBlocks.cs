@@ -57,13 +57,16 @@ internal static partial class RankGpu
         [SkipLocalsInit]
         private static int ScoreBlock(ReadOnlySpan<int> x, int p, int blockId, ReadOnlySpan<int> inv, bool stopOnDeficit)
         {
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)blockId, 216u, nameof(blockId));
+            ArgumentOutOfRangeException.ThrowIfNotEqual(x.Length % Width, 0, nameof(x));
+            int n = x.Length / Width;
+            if (PrimeFieldSimd.IsSmallPrime(p) && n <= 64)
                 return ScoreBlockSmall(x, PrimeFieldSimd.GetSmallTable(p), blockId, stopOnDeficit);
 
             // Store the twelve restricted entries once per active product. A partially
             // filled inactive slot is overwritten by the next product.
             var block = BlockCoords216[blockId];
-            Span<int> active = stackalloc int[12 * 64];
+            Span<int> active = n <= 64 ? stackalloc int[12 * 64] : new int[12 * n];
 
             // Distinct leading coordinates give independent columns. For a paired
             // column, its leading coordinate comes from the two leading leg entries.
@@ -419,7 +422,9 @@ internal static partial class RankGpu
         private static int CappedBlockRank(Span<int> matrix, int columns, int rows, int required,
             int p, ReadOnlySpan<int> inverse)
         {
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus && rows <= 16)
+            if (required <= 0)
+                return 0;
+            if (PrimeFieldSimd.IsSmallPrime(p) && rows <= 16)
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 Span<byte> basisB = stackalloc byte[16 * 16];
@@ -439,7 +444,8 @@ internal static partial class RankGpu
                     uint nz = 0;
                     for (int row = 0; row < rows; row++)
                     {
-                        int val = Unsafe.Add(ref matRef, row * columns + col);
+                        int raw = Unsafe.Add(ref matRef, row * columns + col);
+                        int val = (uint)raw < (uint)p ? raw : Mod(raw, p);
                         if (val != 0)
                         {
                             Unsafe.Add(ref colRef, row) = (byte)val;
@@ -527,8 +533,11 @@ internal static partial class RankGpu
             int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
             Span<int> invBuf = cachedInv is null ? (p <= 512 ? stackalloc int[p] : new int[p]) : default;
             if (cachedInv is null)
+            {
+                invBuf[0] = 0;
                 for (int v = 1; v < p; v++)
                     invBuf[v] = Reciprocal(v, p);
+            }
             ReadOnlySpan<int> inv = cachedInv is not null ? cachedInv : invBuf;
             Span<int> orig = x.Length <= 64 * Width ? stackalloc int[x.Length] : new int[x.Length];
             RestoreOriginalFrame(x, evalBasis, p, orig);

@@ -32,7 +32,7 @@ internal static partial class RankGpu
         {
             if (p <= 2 || x.Length == 0 || x.Length % Width != 0)
                 return;
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallOddPrime(p))
             {
                 CanonicalizeProductGaugeHeightSmall(x, PrimeFieldSimd.GetSmallTable(p));
                 return;
@@ -291,7 +291,7 @@ internal static partial class RankGpu
         {
             if (p <= 2 || x.Length == 0 || x.Length % Width != 0)
                 return ComputeBalancedFactorHeight(x, p);
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallOddPrime(p))
                 return ComputeGaugeCanonicalHeightSmall(x, PrimeFieldSimd.GetSmallTable(p));
             return ComputeGaugeCanonicalHeightGeneral(x, p);
         }

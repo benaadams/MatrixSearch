@@ -61,7 +61,7 @@ internal static partial class RankGpu
             offsets[0] = 0;
             int b = 16 * ((axis + 1) % 3), c = 16 * ((axis + 2) % 3);
 
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 bool canonical = PrimeFieldSimd.AllInCanonicalRange(x, p);
@@ -230,8 +230,11 @@ internal static partial class RankGpu
                 int[]? cachedInvC = PrimeFieldSimd.TryGetInverseTable(p);
                 Span<int> invBufC = cachedInvC is null ? (p <= 512 ? stackalloc int[p] : new int[p]) : default;
                 if (cachedInvC is null)
+                {
+                    invBufC[0] = 0;
                     for (int v = 1; v < p; v++)
                         invBufC[v] = Reciprocal(v, p);
+                }
                 ReadOnlySpan<int> inv = cachedInvC is not null ? cachedInvC : invBufC;
                 bool initClean4 = true;
                 for (int b = 0; b < 216; b++)
@@ -475,12 +478,13 @@ internal static partial class RankGpu
                 anyNonZero = false;
                 int h = 0;
                 int axisFibre = 16 * ax + fibre;
-                if (mod <= PrimeFieldSimd.MaxSmallModulus)
+                if (mod >= 2 && mod <= PrimeFieldSimd.MaxSmallModulus)
                 {
                     byte[] modP = PrimeFieldSimd.GetSmallTable(mod).ModP;
                     for (int t = 0; t < r; t++)
                     {
-                        int v = modP[src[Width * t + axisFibre] + dBuf[off + t]];
+                        int sum = src[Width * t + axisFibre] + dBuf[off + t];
+                        int v = (uint)sum < 256u ? modP[sum] : Mod(sum, mod);
                         if (v != 0)
                         {
                             anyNonZero = true;
@@ -491,7 +495,7 @@ internal static partial class RankGpu
                 }
                 for (int t = 0; t < r; t++)
                 {
-                    int v = (src[Width * t + axisFibre] + dBuf[off + t]) % mod;
+                    int v = Mod(src[Width * t + axisFibre] + dBuf[off + t], mod);
                     if (v != 0)
                     {
                         anyNonZero = true;

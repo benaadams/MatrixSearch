@@ -40,7 +40,7 @@ internal static partial class RankGpu
         internal static SubproblemSummary Evaluate216SingleFrame(ReadOnlySpan<int> x, ReadOnlySpan<int> residual,
             bool fromOriginalFrame = false, int p = 0)
         {
-            if (p > PrimeFieldSimd.MaxSmallModulus)
+            if (p >= 2 && !PrimeFieldSimd.IsSmallPrime(p))
                 return Evaluate216SingleFrameLargeP(x, residual, fromOriginalFrame, p);
 
             int n = x.Length / Width;
@@ -392,8 +392,11 @@ internal static partial class RankGpu
             int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
             Span<int> invBuf = cachedInv is null ? (p <= 512 ? stackalloc int[p] : new int[p]) : default;
             if (cachedInv is null)
+            {
+                invBuf[0] = 0;
                 for (int v = 1; v < p; v++)
                     invBuf[v] = Reciprocal(v, p);
+            }
             ReadOnlySpan<int> inv = cachedInv is not null ? cachedInv : invBuf;
 
             bool hasResidual = !residual.IsEmpty;

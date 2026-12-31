@@ -207,7 +207,7 @@ public sealed class LiveScheduleAndBoundsRegressionTests
 
     private static double[] LoadFirst46ProductsAsDouble()
     {
-        using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/rank48.json")));
         var terms = doc.RootElement.GetProperty("Terms");
         return Enumerable.Range(0, 46).SelectMany(t =>
         {
@@ -227,7 +227,7 @@ public sealed class LiveScheduleAndBoundsRegressionTests
 
     private static int[] LoadRank48Mod(int p)
     {
-        using var doc = JsonDocument.Parse(File.ReadAllBytes("fixtures/rank48.json"));
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/rank48.json")));
         var terms = doc.RootElement.GetProperty("Terms");
         return Enumerable.Range(0, terms.GetArrayLength()).SelectMany(t =>
         {

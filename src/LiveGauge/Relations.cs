@@ -119,13 +119,13 @@ internal static partial class LiveGauge
                 int jRow = j * 5;
                 for (int h = 0; h < n; h++)
                 {
-                    long next = b[kRow + h] - q * b[jRow + h];
-                    if (Math.Abs(next) > 1_000_000_000_000L)
+                    Int128 next = (Int128)b[kRow + h] - (Int128)q * b[jRow + h];
+                    if (Int128.Abs(next) > 1_000_000_000_000L)
                     {
                         result = 0;
                         return false;
                     }
-                    b[kRow + h] = next;
+                    b[kRow + h] = (long)next;
                 }
                 for (int h = 0; h < j; h++)
                     mu[kRow + h] -= q * mu[jRow + h];
@@ -152,6 +152,11 @@ internal static partial class LiveGauge
             }
         }
 
+        if (k < n)
+        {
+            result = 0;
+            return false;
+        }
         long q0 = Math.Abs(b[0]);
         result = q0 <= MaxHeight ? (int)q0 : 0;
         return true;

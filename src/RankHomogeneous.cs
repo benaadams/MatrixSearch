@@ -52,7 +52,9 @@ internal static partial class RankGpu
             {
             }
             private readonly int anchor = Array.FindIndex(parent, v => v != 0);
-            private readonly PrimeFieldSimd.SmallModTable table = PrimeFieldSimd.GetSmallTable(p);
+            private readonly PrimeFieldSimd.SmallModTable table = PrimeFieldSimd.IsSmallPrime(p)
+                ? PrimeFieldSimd.GetSmallTable(p)
+                : throw new ArgumentException("Expected a small prime modulus in [2, 13].", nameof(p));
             internal const int MaxFeedback = 6;
 
             internal HomogeneousCheck Check(int[] residual, List<(int Cell, int Weight)[]>? cuts = null)

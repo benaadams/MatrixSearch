@@ -31,7 +31,7 @@ internal static partial class RankGpu
             if (p < 2 || res.Length != 4096)
                 return 0;
 
-            if (p <= PrimeFieldSimd.MaxSmallModulus && PrimeFieldSimd.AllInCanonicalRange(res, p))
+            if (PrimeFieldSimd.IsSmallPrime(p) && PrimeFieldSimd.AllInCanonicalRange(res, p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 byte[] matArr = ArrayPool<byte>.Shared.Rent(4096);

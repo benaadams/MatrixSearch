@@ -225,11 +225,14 @@ internal static partial class LiveRepair
                 {
                     int dstBase = (i * db + j) * dc;
                     for (int l = 0; l < dc; l++)
-                        view[dstBase + l] = CoreEntry(core, d1, d2, a, i, j, l);
+                    {
+                        int v = CoreEntry(core, d1, d2, a, i, j, l);
+                        view[dstBase + l] = (uint)v < (uint)p ? v : ModP(v, p);
+                    }
                 }
 
             bool exceeded;
-            if (p >= 2 && p <= 15 && inv is not null)
+            if (p is 2 or 3 or 5 or 7 or 11 or 13 && inv is not null)
             {
                 int stride = (cols + 31) & ~31;
                 ushort[] mat = ArrayPool<ushort>.Shared.Rent(symRows * stride);
@@ -1057,6 +1060,19 @@ internal static partial class LiveRepair
         {
             if (rank + (cols - col) <= limit)
                 return false;
+            if ((rank & 32767) == 32767)
+            {
+                for (int r = rank; r < rows; r++)
+                {
+                    var rSpan = mat.Slice(r * stride + col, cols - col);
+                    for (int k = 0; k < rSpan.Length; k++)
+                    {
+                        uint v = rSpan[k];
+                        uint rem = v - (uint)(((ulong)v * um) >> 32) * up;
+                        rSpan[k] = rem >= up ? rem - up : rem;
+                    }
+                }
+            }
             int piv = -1;
             for (int r = rank; r < rows; r++)
             {

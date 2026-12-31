@@ -139,7 +139,7 @@ internal static partial class RankGpu
             if (!exact || mode.BasisCount > k || BitOperations.PopCount(available) < k)
                 return;
             if (mode.BasisBytes is { } basisB && mode.EditedBytes is { } editedB &&
-                p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+                PrimeFieldSimd.IsSmallPrime(p))
             {
                 ExtendModeFlatSmall(basisB, mode.Pivots, mode.BasisCount, editedB, available, k,
                     PrimeFieldSimd.GetSmallTable(p), output, ref statesUsed, maxStates, ref exact);
@@ -367,7 +367,7 @@ internal static partial class RankGpu
             // separate so parallel and nested searches can safely reuse the scratch storage.
             var modes = new ModeFlat[3];
             bool allFullPaired;
-            if (p is 3 or 5 or 7 or 11 or 13 && n + 16 <= 64 &&
+            if (PrimeFieldSimd.IsSmallOddPrime(p) && n + 16 <= 64 &&
                 PrimeFieldSimd.AllInCanonicalRange(x, p) && PrimeFieldSimd.AllInCanonicalRange(res, p))
             {
                 allFullPaired = AnalyzeReplacementModesSmall(x, PrimeFieldSimd.GetSmallTable(p), res, modes,

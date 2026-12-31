@@ -274,7 +274,7 @@ internal static partial class RankGpu
             InlineBuf4<int> dims = default;
             InlineBuf16<int> pivots = default;
 
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 byte[] spanBytesArr = ArrayPool<byte>.Shared.Rent(256 * 16);

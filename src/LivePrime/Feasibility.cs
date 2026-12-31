@@ -64,7 +64,7 @@ internal static partial class RankGpu
         internal static int MatrixRank4x4(ReadOnlySpan<int> m16, int p)
         {
             ref int mRef = ref MemoryMarshal.GetReference(m16);
-            if (p <= PrimeFieldSimd.MaxSmallModulus && IsCanonical16(ref mRef, p, out uint nz))
+            if (PrimeFieldSimd.IsSmallPrime(p) && IsCanonical16(ref mRef, p, out uint nz))
                 return MatrixRank4x4CanonicalInline(ref mRef, nz, PrimeFieldSimd.GetSmallTable(p));
             return MatrixRank4x4General(m16, p);
         }
@@ -205,7 +205,7 @@ internal static partial class RankGpu
                     if (v == 0)
                         continue;
                     for (int j = c + 1; j < 4; j++)
-                        m[4 * i + j] = Mod(m[4 * i + j] * pivotVal - v * m[4 * rk + j], p);
+                        m[4 * i + j] = Mod((long)m[4 * i + j] * pivotVal - (long)v * m[4 * rk + j], p);
                     m[4 * i + c] = 0;
                 }
                 rk++;
@@ -216,7 +216,7 @@ internal static partial class RankGpu
         internal static int AxisMatrixRankSum(ReadOnlySpan<int> x, int axis, int p)
         {
             int sum = 0;
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 ref int xRef = ref MemoryMarshal.GetReference(x);
@@ -299,7 +299,7 @@ internal static partial class RankGpu
         {
             int[] res = residual ?? FieldResidual(x, p);
             int[] ranks = new int[3];
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 Span<byte> bMat = GetAlignedCrossMat();
@@ -533,7 +533,7 @@ internal static partial class RankGpu
         [SkipLocalsInit]
         internal static int LegColumnPivots(ReadOnlySpan<int> x, int axis, int p, Span<bool> hasCol)
         {
-            if (p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
                 return LegColumnPivotsSmall(x, axis, PrimeFieldSimd.GetSmallTable(p), hasCol);
 
             int n = x.Length / Width;
@@ -555,14 +555,14 @@ internal static partial class RankGpu
                 // We only need pivot positions. Earlier pivot rows cannot affect future pivots.
                 if (inv != 1)
                     for (int j = c + 1; j < 16; j++)
-                        a[16 * rk + j] = Mod(a[16 * rk + j] * inv, p);
+                        a[16 * rk + j] = Mod((long)a[16 * rk + j] * inv, p);
                 for (int i = rk + 1; i < n; i++)
                 {
                     int f = Mod(a[16 * i + c], p);
                     if (f == 0)
                         continue;
                     for (int j = c + 1; j < 16; j++)
-                        a[16 * i + j] = Mod(a[16 * i + j] - f * a[16 * rk + j], p);
+                        a[16 * i + j] = Mod(a[16 * i + j] - (long)f * a[16 * rk + j], p);
                 }
                 hasCol[c] = true;
                 rk++;
@@ -815,7 +815,7 @@ internal static partial class RankGpu
         private static bool FullPairedRanksCore(int[] x, int p, int skipMode, int onlyAxis = -1)
         {
             int n = x.Length / Width;
-            if (n > 64 || p > PrimeFieldSimd.MaxSmallModulus || !PrimeFieldSimd.AllInCanonicalRange(x, p))
+            if (n > 64 || !PrimeFieldSimd.IsSmallPrime(p) || !PrimeFieldSimd.AllInCanonicalRange(x, p))
                 return MeasurePairedRanks(x, p, default, skipMode, requireFull: true, onlyAxis: onlyAxis);
 
             int startAxis = onlyAxis >= 0 ? onlyAxis : 0;

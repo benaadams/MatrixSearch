@@ -14,6 +14,8 @@ internal static partial class RankGpu
         internal static void ScoreCoordinateValues(ReadOnlySpan<int> x, int p, ReadOnlySpan<int> residual,
             int index, ReadOnlySpan<int> inverse, Span<int> deltas)
         {
+            if ((uint)index >= (uint)x.Length || x.Length % Width != 0 || residual.Length < 4096 || deltas.Length < p)
+                throw new IndexOutOfRangeException();
             deltas.Clear();
             int term = Math.DivRem(index, Width, out int rem);
             int axis = rem >> 4;
@@ -26,7 +28,7 @@ internal static partial class RankGpu
             int shiftB = 8 - 4 * ((axis + 1) % 3);
             int shiftC = 8 - 4 * ((axis + 2) % 3);
 
-            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
                 var tbl = PrimeFieldSimd.GetSmallTable(p);
                 ref int xRef = ref MemoryMarshal.GetReference(x);
@@ -108,6 +110,8 @@ internal static partial class RankGpu
         [SkipLocalsInit]
         internal static int SingleCoordErrorDelta(ReadOnlySpan<int> x, int p, ReadOnlySpan<int> res, int coordIdx, int newVal)
         {
+            if ((uint)coordIdx >= (uint)x.Length || x.Length % Width != 0 || res.Length < 4096)
+                throw new IndexOutOfRangeException();
             int oldVal = Mod(x[coordIdx], p);
             int diff = Mod(newVal - oldVal, p);
             if (diff == 0)
@@ -181,6 +185,8 @@ internal static partial class RankGpu
         [SkipLocalsInit]
         internal static void ApplySingleCoordResidualDelta(ReadOnlySpan<int> x, int p, Span<int> res, int coordIdx, int oldVal, int newVal)
         {
+            if ((uint)coordIdx >= (uint)x.Length || x.Length % Width != 0 || res.Length < 4096)
+                throw new IndexOutOfRangeException();
             int diff = Mod(newVal - oldVal, p);
             if (diff == 0)
                 return;

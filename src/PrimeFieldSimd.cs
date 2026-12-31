@@ -130,13 +130,13 @@ internal static class PrimeFieldSimd
         var tables = new int[]?[MaxCachedInverseModulus + 1];
         for (int p = 2; p <= MaxCachedInverseModulus; p++)
         {
+            if (!IsPrime(p))
+                continue;
             if (p <= MaxSmallModulus)
             {
                 tables[p] = SmallTables[p]!.InvInt;
                 continue;
             }
-            if (!IsPrime(p))
-                continue;
             int[] inv = new int[p];
             for (int v = 1; v < p; v++)
                 inv[v] = TryReciprocal(v, p);
@@ -181,6 +181,14 @@ internal static class PrimeFieldSimd
                     ids[pos++] = (ushort)(((4 * i + j) << 8) | ((4 * j + k) << 4) | (4 * k + i));
         return ids;
     }
+
+    /// <summary>Returns <see langword="true"/> iff <paramref name="p"/> is a prime in <c>[2, 13]</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsSmallPrime(int p) => p is 2 or 3 or 5 or 7 or 11 or 13;
+
+    /// <summary>Returns <see langword="true"/> iff <paramref name="p"/> is an odd prime in <c>[3, 13]</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsSmallOddPrime(int p) => p is 3 or 5 or 7 or 11 or 13;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static SmallModTable GetSmallTable(int p) => SmallTables[p]!;
@@ -362,7 +370,9 @@ internal static class PrimeFieldSimd
     internal static Vector512<uint> MultiplyHighUInt32(Vector512<uint> v, Vector512<uint> m)
     {
         var even = Avx512F.Multiply(v, m);
-        var odd = Avx512F.Multiply(Avx512F.ShiftRightLogical(v.AsUInt64(), 32).AsUInt32(), m);
+        var odd = Avx512F.Multiply(
+            Avx512F.ShiftRightLogical(v.AsUInt64(), 32).AsUInt32(),
+            Avx512F.ShiftRightLogical(m.AsUInt64(), 32).AsUInt32());
         return (Avx512F.ShiftRightLogical(even, 32) | (odd & Vector512.Create(0xFFFF_FFFF_0000_0000UL))).AsUInt32();
     }
 
@@ -371,7 +381,9 @@ internal static class PrimeFieldSimd
     internal static Vector256<uint> MultiplyHighUInt32(Vector256<uint> v, Vector256<uint> m)
     {
         var even = Avx2.Multiply(v, m);
-        var odd = Avx2.Multiply(Avx2.ShiftRightLogical(v.AsUInt64(), 32).AsUInt32(), m);
+        var odd = Avx2.Multiply(
+            Avx2.ShiftRightLogical(v.AsUInt64(), 32).AsUInt32(),
+            Avx2.ShiftRightLogical(m.AsUInt64(), 32).AsUInt32());
         return (Avx2.ShiftRightLogical(even, 32) | (odd & Vector256.Create(0xFFFF_FFFF_0000_0000UL))).AsUInt32();
     }
 
@@ -382,7 +394,9 @@ internal static class PrimeFieldSimd
         if (Sse2.IsSupported)
         {
             var even = Sse2.Multiply(v, m);
-            var odd = Sse2.Multiply(Sse2.ShiftRightLogical(v.AsUInt64(), 32).AsUInt32(), m);
+            var odd = Sse2.Multiply(
+                Sse2.ShiftRightLogical(v.AsUInt64(), 32).AsUInt32(),
+                Sse2.ShiftRightLogical(m.AsUInt64(), 32).AsUInt32());
             return (Sse2.ShiftRightLogical(even, 32) | (odd & Vector128.Create(0xFFFF_FFFF_0000_0000UL))).AsUInt32();
         }
         if (AdvSimd.IsSupported)

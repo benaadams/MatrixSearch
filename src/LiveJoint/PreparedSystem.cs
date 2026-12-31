@@ -30,6 +30,7 @@ internal static partial class RankGpu
         internal int ProdKeyStart;
         internal int ProdKeyCount;
         internal int MaxColEntries;
+        internal int MaxLegDelta;
         internal byte Axis0;
         internal byte TwoP1Idx;
         internal bool IsTwoEntrySameAxis;
@@ -180,7 +181,7 @@ internal static partial class RankGpu
     private static int[] BuildJointColumns(int[] x, int p, int[] starts, int[] axes, ReadOnlySpan<ushort> editable,
         int[] offsets, ReadOnlySpan<int> inverse)
     {
-        if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus && PrimeFieldSimd.AllInCanonicalRange(x, p))
+        if (PrimeFieldSimd.IsSmallPrime(p) && PrimeFieldSimd.AllInCanonicalRange(x, p))
         {
             var tbl = PrimeFieldSimd.GetSmallTable(p);
             ushort[] mulInv = tbl.MulAndInvPacked;
@@ -658,8 +659,15 @@ internal static partial class RankGpu
         for (int leg = 0; leg < legCount; leg++)
             support[leg] = (ushort)PrimeFieldSimd.AnyNonZeroMask16(xSpan.Slice(leg << 4, 16));
 
-        // Deduplicate identical orbit maps across slots (e.g., all 23 H2 slots or all 7 SkewS3 blocks).
+        // Validate slot starts and axes before touching reusable TLS scratch state.
         int slotCount = starts.Length;
+        for (int slot = 0; slot < slotCount; slot++)
+        {
+            if (starts[slot] < 0 || (starts[slot] & 15) != 0 || (uint)axes[slot] >= 3u)
+                throw new IndexOutOfRangeException();
+        }
+
+        // Deduplicate identical orbit maps across slots (e.g., all 23 H2 slots or all 7 SkewS3 blocks).
         int[] slotMapId = TiedColumnWorkspace.EnsureLength(ref scratch.SlotMapId, slotCount);
         int[]?[]?[] uniqueMaps = scratch.UniqueMaps;
         int mapCount = 0;
@@ -699,7 +707,7 @@ internal static partial class RankGpu
         int planProdKeyCount = 0;
         int cursor = 0;
         int[] terms = scratch.Terms;
-        bool fastSmall = p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus && PrimeFieldSimd.AllInCanonicalRange(x, p);
+        bool fastSmall = PrimeFieldSimd.IsSmallPrime(p) && PrimeFieldSimd.AllInCanonicalRange(x, p);
         var smallTbl = fastSmall ? PrimeFieldSimd.GetSmallTable(p) : null;
 
         for (int slot = 0; slot < slotCount; slot++)
@@ -716,6 +724,11 @@ internal static partial class RankGpu
                     scratch, entryStarts, entryLens, ref entryCount, ref planProdKeyCount, ref axisPlans[mapAxis]);
 
             ref readonly var plan = ref axisPlans[mapAxis];
+            if (plan.MaxLegDelta >= 0 && ((uint)startLeg >= (uint)legCount || startLeg + plan.MaxLegDelta + 2 >= legCount))
+            {
+                scratch.UniqueMaps.AsSpan(0, mapCount).Clear();
+                throw new IndexOutOfRangeException();
+            }
             if (smallTbl is not null)
             {
                 if (plan.IsTwoEntrySameAxis)
@@ -758,12 +771,19 @@ internal static partial class RankGpu
         ref int entryCount, ref int planProdKeyCount, ref AxisMapPlan plan)
     {
         var entryBuf = scratch.EntryBuf;
+        int maxLegDelta = -1;
         for (int c = 0; c < 16; c++)
         {
             int col = axisBase + c;
             ParseImageColumn(map?[col], col, p, ref entryBuf, ref entryCount, out int eStart, out int eLen);
             entryStarts[mapColBase + c] = eStart;
             entryLens[mapColBase + c] = eLen;
+            for (int e = 0; e < eLen; e++)
+            {
+                int ld = entryBuf[eStart + e].LegDelta;
+                if (ld > maxLegDelta)
+                    maxLegDelta = ld;
+            }
         }
         scratch.EntryBuf = entryBuf;
 
@@ -771,6 +791,7 @@ internal static partial class RankGpu
         plan.ProdKeyStart = planProdKeyCount;
         plan.ProdKeyCount = 0;
         plan.MaxColEntries = 0;
+        plan.MaxLegDelta = maxLegDelta;
         plan.IsTwoEntrySameAxis = false;
         plan.IsTwoEntryUnitSigned = false;
         plan.Axis0 = 0;

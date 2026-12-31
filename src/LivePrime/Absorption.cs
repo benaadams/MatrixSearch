@@ -24,7 +24,7 @@ internal static partial class RankGpu
 
             int[] y = ownsFactors ? x : (int[])x.Clone();
             int rank = y.Length / Width;
-            if (p is 2 or 3 or 5 or 7 or 11 or 13 && rank + 16 <= 64 && PrimeFieldSimd.AllInCanonicalRange(y, p))
+            if (PrimeFieldSimd.IsSmallPrime(p) && rank + 16 <= 64 && PrimeFieldSimd.AllInCanonicalRange(y, p))
             {
                 byte[] rentedB = ArrayPool<byte>.Shared.Rent(256 * 64);
                 int[] rentedRes = ArrayPool<int>.Shared.Rent(4096);
@@ -379,8 +379,11 @@ internal static partial class RankGpu
             int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
             Span<int> invBuf = cachedInv is null ? (p <= 512 ? stackalloc int[p] : new int[p]) : default;
             if (cachedInv is null)
+            {
+                invBuf[0] = 0;
                 for (int i = 1; i < p; ++i)
                     invBuf[i] = Reciprocal(i, p);
+            }
             ReadOnlySpan<int> inverse = cachedInv is not null ? cachedInv : invBuf;
 
             absorbed = 0;
