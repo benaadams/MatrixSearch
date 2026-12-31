@@ -13,10 +13,17 @@ internal static partial class RankGpu
 
         private readonly record struct CleanPolishOutcome(
             PrimeLane Lane,
+            int[] BasisSnap,
             int[] BestErrorX,
             int BestErrors,
+            int[]? BestRes,
+            SubproblemSummary? BestSub216,
+            PrecomputedCleanInfo? BestCleanInfo,
             int[]? BestStructX,
             int BestStructErrors,
+            int[]? BestStructRes,
+            SubproblemSummary? BestStructSub216,
+            PrecomputedCleanInfo? BestStructCleanInfo,
             int Attempts);
 
         internal readonly Queue<(PrimeLane Lane, int[] SnapshotX, int[] BasisSnap, int Seed)> cleanPolishPending = new();
@@ -35,7 +42,7 @@ internal static partial class RankGpu
 
         internal void EnqueueCleanCpuPolish(PrimeLane lane, int[] snapshot, int errors, bool allowRevisit = false)
         {
-            if (directory.Length == 0 || snapshot.Length != lane.Rank * Width || errors <= 0)
+            if (suppressNewBackgroundCpu || directory.Length == 0 || snapshot.Length != lane.Rank * Width || errors <= 0)
                 return;
             if (Skip47 && lane.Rank >= 47)
                 return;
@@ -96,22 +103,75 @@ internal static partial class RankGpu
 
         private void RunCleanCpuPolishLoop()
         {
-            while (true)
+            bool retired = false;
+            try
             {
-                (PrimeLane Lane, int[] SnapshotX, int[] BasisSnap, int Seed) item;
-                lock (cleanPolishGate)
+                while (true)
                 {
-                    // Retire under the producer lock so a concurrent enqueue always has a consumer.
-                    if (!cleanPolishPending.TryDequeue(out item))
+                    (PrimeLane Lane, int[] SnapshotX, int[] BasisSnap, int Seed) item;
+                    lock (cleanPolishGate)
                     {
-                        cleanPolishWorker = null;
-                        return;
+                        // Retire under the producer lock so a concurrent enqueue always has a consumer.
+                        if (!cleanPolishPending.TryDequeue(out item))
+                        {
+                            cleanPolishWorker = null;
+                            retired = true;
+                            return;
+                        }
+                    }
+
+                    var (bestX, bestErr, structX, structErr, attempts) = RunMultiAttemptCleanPolish(
+                        item.SnapshotX, item.Lane.P, item.BasisSnap, item.Seed);
+                    int p = item.Lane.P, w = item.Lane.Rank * Width;
+                    int[]? bestRes = null, structRes = null;
+                    SubproblemSummary? bestSub = null, structSub = null;
+                    PrecomputedCleanInfo? bestInfo = null, structInfo = null;
+                    if (bestErr > 0 && bestX.Length == w)
+                    {
+                        bestRes = FieldResidual(bestX, p);
+                        var sub = Evaluate216(bestX, p, item.BasisSnap, bestRes);
+                        bestSub = sub;
+                        if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                            sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0)
+                        {
+                            var cov = ComputeNonlinearSupportCover(bestX, p, bestRes);
+                            int holes = CountTargetHoles(bestRes);
+                            int maxRk = ComputeResidualMaxModeRank(bestRes, p, out _);
+                            int normW = GetJacobianObstructionWitness(bestX, p, bestRes).NormalWeight;
+                            int shear = EvaluateShearPanel8(bestX, p, out int firstFail);
+                            bestInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail, normW);
+                        }
+                    }
+                    if (structX is { Length: > 0 } sx && sx.Length == w && structErr > 0)
+                    {
+                        structRes = FieldResidual(sx, p);
+                        var sub = Evaluate216(sx, p, item.BasisSnap, structRes);
+                        structSub = sub;
+                        if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                            sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0)
+                        {
+                            var cov = ComputeNonlinearSupportCover(sx, p, structRes);
+                            int holes = CountTargetHoles(structRes);
+                            int maxRk = ComputeResidualMaxModeRank(structRes, p, out _);
+                            int shear = EvaluateShearPanel8(sx, p, out int firstFail);
+                            structInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail);
+                        }
+                    }
+                    cleanPolishDone.Enqueue(new(item.Lane, item.BasisSnap, bestX, bestErr, bestRes, bestSub, bestInfo,
+                        structX, structErr, structRes, structSub, structInfo, attempts));
+                }
+            }
+            finally
+            {
+                if (!retired)
+                {
+                    lock (cleanPolishGate)
+                    {
+                        cleanPolishWorker = cleanPolishPending.Count > 0
+                            ? Task.Run(RunCleanCpuPolishLoop)
+                            : null;
                     }
                 }
-
-                var (bestX, bestErr, structX, structErr, attempts) = RunMultiAttemptCleanPolish(
-                    item.SnapshotX, item.Lane.P, item.BasisSnap, item.Seed);
-                cleanPolishDone.Enqueue(new(item.Lane, bestX, bestErr, structX, structErr, attempts));
             }
         }
 
@@ -241,7 +301,15 @@ internal static partial class RankGpu
                 Task? worker;
                 lock (cleanPolishGate)
                     worker = cleanPolishWorker;
-                worker?.GetAwaiter().GetResult();
+                if (worker != null)
+                {
+                    worker.GetAwaiter().GetResult();
+                    lock (cleanPolishGate)
+                    {
+                        if (ReferenceEquals(cleanPolishWorker, worker) && cleanPolishPending.Count == 0)
+                            cleanPolishWorker = null;
+                    }
+                }
             }
             while (cleanPolishDone.TryDequeue(out var done))
             {
@@ -255,21 +323,36 @@ internal static partial class RankGpu
                 }
 
                 bool anyGain = false;
+                bool sameBasis = done.BasisSnap.AsSpan().SequenceEqual(done.Lane.BasisInv);
                 if (done.BestErrors > 0 && done.BestErrorX.Length == done.Lane.Rank * Width)
                 {
                     done.Lane.LastCleanPolishedHash = HashFactors64(done.BestErrorX);
-                    AcceptJointFeasible(done.Lane, done.BestErrorX, done.BestErrors, out bool rec, precheckedFeasible: true);
+                    SubproblemSummary? bSub = sameBasis ? done.BestSub216 : null;
+                    AcceptJointFeasible(done.Lane, done.BestErrorX, done.BestErrors, out bool rec,
+                        residual: done.BestRes, precheckedFeasible: true, precomputedSub216: bSub,
+                        precomputedClean: bSub.HasValue ? done.BestCleanInfo : null);
                     anyGain |= rec;
                 }
                 if (done.BestStructX is { Length: > 0 } sX && sX.Length == done.Lane.Rank * Width && done.BestStructErrors > 0)
                 {
-                    AcceptJointFeasible(done.Lane, sX, done.BestStructErrors, out bool sRec, precheckedFeasible: true);
+                    SubproblemSummary? sSub = sameBasis ? done.BestStructSub216 : null;
+                    AcceptJointFeasible(done.Lane, sX, done.BestStructErrors, out bool sRec,
+                        residual: done.BestStructRes, precheckedFeasible: true, precomputedSub216: sSub,
+                        precomputedClean: sSub.HasValue ? done.BestStructCleanInfo : null);
                     anyGain |= sRec;
                 }
                 if (anyGain)
                     CleanCpuPolishGains++;
             }
         }
+
+        internal void EnqueueCleanPolishOutcomeForTest(
+            PrimeLane lane, int[] basisSnap,
+            int[] bestErrorX, int bestErrors, int[]? bestRes, SubproblemSummary? bestSub, PrecomputedCleanInfo? bestCleanInfo,
+            int[]? bestStructX, int bestStructErrors, int[]? bestStructRes, SubproblemSummary? bestStructSub, PrecomputedCleanInfo? bestStructCleanInfo,
+            int attempts = 1) =>
+            cleanPolishDone.Enqueue(new(lane, basisSnap, bestErrorX, bestErrors, bestRes, bestSub, bestCleanInfo,
+                bestStructX, bestStructErrors, bestStructRes, bestStructSub, bestStructCleanInfo, attempts));
 
         internal Task<(PrimeLane Lane, int[] LoopY, int LoopErr, bool LoopImp)>? tightLoopWork;
 

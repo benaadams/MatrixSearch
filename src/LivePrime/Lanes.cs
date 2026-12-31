@@ -48,6 +48,8 @@ internal static partial class RankGpu
             [JsonIgnore]
             internal LiveState? OwnerState;
             [JsonIgnore]
+            internal int CachedLaneIndex = -1;
+            [JsonIgnore]
             internal long CurrentGeneration;
             [JsonIgnore]
             internal long BaselinePrimeVisits = -1;
@@ -178,17 +180,23 @@ internal static partial class RankGpu
             private int recentCursor;
             private readonly (int[]? Factors, LiveDefect.Entry? Entry)[] cachedEntries = new (int[]?, LiveDefect.Entry?)[16];
 
+            internal bool HasPermanentCleanFocus =>
+                CleanBestErrors <= BlockErrorCeiling(Rank) ||
+                CleanBestShearFailures <= 1 ||
+                CleanBestTargetHoles <= 2 ||
+                (CleanStructBest.Length == Rank * Width && CleanStructErrors > 0 && CleanStructShearFailures == 0);
+
             internal bool HasActiveProtectedClean =>
                 CleanBest.Length == Rank * Width && CleanBestErrors > 0 &&
-                (CleanBestErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
+                (HasPermanentCleanFocus || CleanExploreBudget > 0);
 
             internal bool HasActiveCleanStruct =>
                 CleanStructBest.Length == Rank * Width && CleanStructErrors > 0 &&
-                (CleanBestErrors <= BlockErrorCeiling(Rank) || CleanStructErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
+                (HasPermanentCleanFocus || CleanStructErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
 
             internal bool HasActiveCleanAlt =>
                 CleanAlt.Length == Rank * Width && CleanAltErrors > 0 &&
-                (CleanBestErrors <= BlockErrorCeiling(Rank) || CleanAltErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
+                (HasPermanentCleanFocus || CleanAltErrors <= BlockErrorCeiling(Rank) || CleanExploreBudget > 0);
 
             internal bool NeedsBlockOrSpanRecruit =>
                 FeasibleDeficientBlocks > 0 || FeasibleSpanDeficient > 0 ||
@@ -198,7 +206,7 @@ internal static partial class RankGpu
                     BlockBestPairedDeficient > 0 || BlockBestLocalRankSumDeficient > 0));
 
             internal bool IsPriorityFrontier =>
-                P is 7 or 11 && FeasibleBest.Length == Rank * Width &&
+                P is 7 or 11 or 13 && FeasibleBest.Length == Rank * Width &&
                 ((FeasibleErrors is > 0 and <= 28 &&
                   ((P == 7 && Rank == 47 && Origin == "orbit/SkewS3") ||
                    (P == 11 && Rank == 46 && Origin == "allgpu") ||
@@ -215,7 +223,23 @@ internal static partial class RankGpu
                    (CrossBest.Length == Rank * Width && CrossBestMinRank >= Rank + 4) ||
                    ExactBlockBestCount >= 16)));
 
-            internal int FrontierWeight => IsPriorityFrontier ? 3 : 1;
+            internal int FrontierWeight
+            {
+                get
+                {
+                    int w = IsPriorityFrontier ? 3 : 1;
+                    int rankOffset = Math.Max(0, 46 - Rank);
+                    if (FeasibleBest.Length == Rank * Width && FeasibleErrors is > 0 && FeasibleErrors <= 20 + 2 * rankOffset)
+                        w++;
+                    if ((CleanBest.Length == Rank * Width && CleanBestErrors > 0 &&
+                         (CleanBestErrors <= 48 + 10 * rankOffset || CleanBestShearFailures == 0)) ||
+                        (CleanStructBest.Length == Rank * Width && CleanStructErrors > 0 && CleanStructShearFailures == 0))
+                    {
+                        w++;
+                    }
+                    return Math.Min(5, w);
+                }
+            }
 
             internal int EffectiveRecentWeight
             {
@@ -226,7 +250,7 @@ internal static partial class RankGpu
                         w += (int)Math.Min(2, RecentJointGains);
                     if (StagnantJointStreak >= 24 && w > 1)
                         w--;
-                    return Math.Max(1, w);
+                    return Math.Clamp(w, 1, 6);
                 }
             }
 

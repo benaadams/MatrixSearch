@@ -57,7 +57,7 @@ internal static partial class RankGpu
                 index.Commit();
                 state = state with { Archive = index.Mark };
             }
-            _pending = QueueSnapshot(state);
+            _pending = QueueSnapshot(state, final);
             _queued = state.Rounds;
             _lastTime = state.Seconds;
             if (final)
@@ -72,15 +72,15 @@ internal static partial class RankGpu
             return elapsed >= 5 || (state.History?[0].Core == null && state.Rounds - _queued >= 8);
         }
 
-        private Task QueueSnapshot(Checkpoint state)
+        private Task QueueSnapshot(Checkpoint state, bool final)
         {
             string? backup = state.Options.Portfolio ? Previous(path) : null;
             int round = state.Rounds;
             if (state.Live is { } live)
             {
-                // Serialize mutable state once on the dispatch thread. The writer owns
-                // these bytes until _pending completes, including retries and rotation.
-                live.CollectPrimeWorkers(finish: true);
+                // Commit any pending CUDA batch, harvest completed CPU polish/transfer items immediately,
+                // and wait for remaining background CPU queues only on final shutdown saves.
+                live.CollectPrimeWorkers(finish: true, drainBackgroundCpu: final);
                 var buffer = _liveSnapshot ??= new SnapshotBuffer();
                 buffer.Capture(state);
                 return Task.Run(() =>

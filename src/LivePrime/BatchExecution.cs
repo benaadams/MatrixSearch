@@ -206,7 +206,8 @@ internal static partial class RankGpu
                         {
                             int[] cRes = buf.ComputeResidual(s, y, p);
                             var cSub = Evaluate216(y, p, lane.BasisInv, cRes);
-                            if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0)
+                            if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0 &&
+                                MayEnterProtectedCleanArchive(lane, y, err, cRes, in cSub))
                             {
                                 var cInfo = BuildPrecomputedCleanInfo(lane, y, p, err, cRes, in cSub);
                                 outputs[s] = (y, cRes, err, abs, true, null, null, cSub, cInfo);
@@ -225,8 +226,9 @@ internal static partial class RankGpu
                 int[] res = buf.ComputeResidual(s, y, p);
                 var sub216 = Evaluate216(y, p, lane.BasisInv, res);
                 bool isFourLawClean = sub216.DeficientBlocks == 0 && sub216.SpanDeficientBlocks == 0 &&
-                    sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0;
-                PrecomputedCleanInfo? cleanInfo = isFourLawClean && err <= cleanCeil
+                    sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0 &&
+                    MayEnterProtectedCleanArchive(lane, y, err, res, in sub216);
+                PrecomputedCleanInfo? cleanInfo = isFourLawClean
                     ? BuildPrecomputedCleanInfo(lane, y, p, err, res, in sub216)
                     : null;
                 if (!MayImproveAnyChampionOrPareto(lane, in sub216, err))

@@ -76,15 +76,69 @@ internal static partial class RankGpu
                 throw new InvalidDataException("Bad prime worker endpoint");
             PendingWorkerHits.Enqueue(new(p, hit));
         }
-        internal void CollectPrimeWorkers(bool finish)
+        private bool suppressNewBackgroundCpu;
+
+        internal bool HasPendingBackgroundCpuWork()
         {
+            if (tightLoopWork != null)
+                return true;
+            lock (cleanPolishGate)
+            {
+                if (cleanPolishWorker is { IsCompleted: false } || cleanPolishPending.Count > 0 || !cleanPolishDone.IsEmpty)
+                    return true;
+            }
+            lock (crossTransferGate)
+            {
+                if (crossTransferWorker is { IsCompleted: false } || crossTransferPending.Count > 0 || !crossTransferDone.IsEmpty)
+                    return true;
+            }
+            lock (flatGate)
+            {
+                if (flatWorker is { IsCompleted: false } || flatPending.Count > 0)
+                    return true;
+            }
+            lock (flatRepairsGate)
+            {
+                return flatDelivered < flatRepairs.Count;
+            }
+        }
+
+        internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null)
+        {
+            bool drainCpu = drainBackgroundCpu ?? finish;
             // A batch still on the thread pool is committed before anything freezes the state.
             if (finish)
                 FinishPendingPrime();
-            // Accepting a tight-loop improvement can enqueue another CPU polish.
-            CollectTightLoopStep(finish);
-            CollectCleanCpuPolish(finish);
-            CollectExactFlats(finish);
+            if (!drainCpu)
+            {
+                CollectTightLoopStep(false);
+                CollectCleanCpuPolish(false);
+                CollectCrossPrimeTransfers(false);
+                CollectExactFlats(false);
+                return;
+            }
+
+            // Accepting a tight-loop, CPU polish, or cross-prime transfer gain can enqueue follow-up
+            // background work; drain iteratively until all worker tasks and completion queues are idle.
+            bool prevSuppress = suppressNewBackgroundCpu;
+            try
+            {
+                for (int pass = 0; pass < 16; pass++)
+                {
+                    if (pass >= 4)
+                        suppressNewBackgroundCpu = true;
+                    CollectTightLoopStep(true);
+                    CollectCleanCpuPolish(true);
+                    CollectCrossPrimeTransfers(true);
+                    CollectExactFlats(true);
+                    if (!HasPendingBackgroundCpuWork())
+                        break;
+                }
+            }
+            finally
+            {
+                suppressNewBackgroundCpu = prevSuppress;
+            }
         }
         internal int[]? TakeWorkerProof(int ceiling = 48)
         {

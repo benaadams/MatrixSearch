@@ -50,21 +50,34 @@ internal static partial class RankGpu
                 2 * (Errors + 8 * Invisible - 6 * Cleared - 6 * Exact - (Cleared >= target ? 8 : 0)) + Check.Violations;
         }
 
-        internal static int TargetNonlinearProductWidth(int rank, int coverMin, Random rng, bool initClean = false, bool allowPartialCover = false)
+        internal static int TargetNonlinearProductWidth(int rank, int coverMin, Random rng, bool initClean = false,
+            bool allowPartialCover = false, int witnessCount = 0)
         {
+            int safeRank = Math.Max(1, rank);
             if (initClean && coverMin == 0)
-                return Math.Clamp(2 + rng.Next(3), 2, Math.Min(rank, 4));
-            int band = rank >= 46
+            {
+                if (witnessCount > 0)
+                {
+                    int maxW = Math.Clamp(safeRank - 10, Math.Min(safeRank, 2), Math.Min(safeRank, 12));
+                    return Math.Clamp(8 + rng.Next(5), Math.Min(8, maxW), maxW);
+                }
+                int maxSmall = Math.Min(safeRank, 4);
+                return Math.Clamp(2 + rng.Next(3), Math.Min(2, maxSmall), maxSmall);
+            }
+            int band = safeRank >= 46
                 ? 2 + rng.Next(3)
-                : rank == 45
+                : safeRank == 45
                     ? 3 + rng.Next(3)
-                    : rank >= 42
+                    : safeRank >= 42
                         ? 4 + rng.Next(3)
                         : 6 + rng.Next(3);
             int maxCap = allowPartialCover
-                ? Math.Max(2, Math.Min(rank - 10, 8))
-                : Math.Max(2, Math.Min(rank - 8, 16));
-            return Math.Clamp(Math.Max(band, coverMin), 2, maxCap);
+                ? Math.Max(2, Math.Min(safeRank - 10, 8))
+                : Math.Max(2, Math.Min(safeRank - 8, 16));
+            maxCap = Math.Min(safeRank, maxCap);
+            if (witnessCount > 0 && (!allowPartialCover || initClean))
+                band = Math.Max(band, 8 + rng.Next(5));
+            return Math.Clamp(Math.Max(band, coverMin), Math.Min(2, maxCap), maxCap);
         }
 
         internal static int TargetLinearHelperWidth(int rank, Random rng) =>

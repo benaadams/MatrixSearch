@@ -69,7 +69,7 @@ internal static partial class RankGpu
         // Singular pencils certified dead by a shrunk subspace or bivariate exhaustion; decisive runs
         // over an extension; uncertified singular runs over an extension and diagnostic verdicts.
         internal static long FlatExactShrunk, FlatExactExtended, FlatExactSingular, FlatExactSingularVerdicts;
-        internal static long FlatWindowTried, FlatWindowDead, FlatWindowUndecided, FlatWindowLive, FlatWindowSingular;
+        internal static long FlatWindowTried, FlatWindowDead, FlatWindowUndecided, FlatWindowLive, FlatWindowSingular, FlatWindowCoreExchanged;
 
         // A search delivers the repairs found from its creation on.
         public LiveState()
@@ -110,6 +110,227 @@ internal static partial class RankGpu
             else
                 Interlocked.Increment(ref FlatWindowUndecided);
             return verdict;
+        }
+
+        // Constructive Tucker-core window exchange: when G_S = (T_4 - P) + sum_{s in S} P_s is certified
+        // dead by exterior compound / Koszul or Kruskal-pencil screening, find outside products t not in S
+        // whose legs already lie inside the Tucker mode spans (U_S, V_S, W_S) of G_S and overlap G_S,
+        // and swap out boundary products s in S with fewest residual touches so G_{S'} compresses or cancels rank.
+        internal static bool TryExchangeDeadJointWindowByTuckerCore(
+            int[] x, int p, ReadOnlySpan<int> curIds, ulong strictNonlinearMask, Random rng, out int[] viableIds) =>
+            TryExchangeDeadJointWindowByTuckerCore(x, p, curIds, strictNonlinearMask, rng, out viableIds, out _);
+
+        internal static bool TryExchangeDeadJointWindowByTuckerCore(
+            int[] x, int p, ReadOnlySpan<int> curIds, ulong strictNonlinearMask, Random rng,
+            out int[] viableIds, out FlatVerdict settledVerdict, Func<ulong, bool>? acceptMask = null)
+        {
+            viableIds = [];
+            settledVerdict = FlatVerdict.Dead;
+            int k = curIds.Length, n = x.Length / Width;
+            if (k < 2 || k >= n || n > 64 || k > FlatMaxProducts || !PrimeFieldSimd.IsSmallPrime(p))
+                return false;
+
+            ulong mask = 0;
+            for (int i = 0; i < k; i++)
+            {
+                int id = curIds[i];
+                if ((uint)id >= (uint)n)
+                    return false;
+                mask |= 1UL << id;
+            }
+
+            var tbl = PrimeFieldSimd.GetSmallTable(p);
+            int[] resArr = ArrayPool<int>.Shared.Rent(4096);
+            int[] goalArr = ArrayPool<int>.Shared.Rent(4096);
+            byte[] spanArr = ArrayPool<byte>.Shared.Rent(256 * 16);
+            byte[] rrefFlat = ArrayPool<byte>.Shared.Rent(3 * 256);
+            Span<int> res = resArr.AsSpan(0, 4096);
+            Span<int> goal = goalArr.AsSpan(0, 4096);
+            Span<byte> spanBytes = spanArr.AsSpan(0, 256 * 16);
+
+            FieldResidual(x, p, res);
+            res.CopyTo(goal);
+            for (int i = 0; i < k; i++)
+                FlatAddTerm(goal, x, curIds[i], p);
+
+            ushort resCoord0 = 0, resCoord1 = 0, resCoord2 = 0;
+            for (int idx = 0; idx < 4096; idx++)
+            {
+                if (res[idx] == 0)
+                    continue;
+                resCoord0 |= (ushort)(1 << (idx >> 8));
+                resCoord1 |= (ushort)(1 << ((idx >> 4) & 15));
+                resCoord2 |= (ushort)(1 << (idx & 15));
+            }
+
+            InlineBuf4<int> dims = default;
+            InlineBuf48<int> pivCols = default;
+            InlineBuf16<int> pivots = default;
+            for (int a = 0; a < 3; a++)
+            {
+                if (a == 0)
+                {
+                    for (int h = 0; h < 256; h++)
+                    {
+                        int dst = h << 4;
+                        for (int i = 0; i < 16; i++)
+                            spanBytes[dst + i] = (byte)goal[(i << 8) | h];
+                    }
+                }
+                else if (a == 1)
+                {
+                    for (int h = 0; h < 256; h++)
+                    {
+                        int dst = h << 4;
+                        int hi = (h & 15) << 8, lo = h >> 4;
+                        for (int i = 0; i < 16; i++)
+                            spanBytes[dst + i] = (byte)goal[hi | (i << 4) | lo];
+                    }
+                }
+                else
+                {
+                    PrimeFieldSimd.NarrowCanonicalIntsToBytes(goal, spanBytes);
+                }
+                int dim = PrimeFieldSimd.RrefBytesBy16(spanBytes, 256, tbl, pivots);
+                dims[a] = dim;
+                spanBytes[..(dim << 4)].CopyTo(rrefFlat.AsSpan(a << 8, dim << 4));
+                for (int idx = 0; idx < dim; idx++)
+                    pivCols[(a << 4) + idx] = pivots[idx];
+            }
+
+            // Score outside products by 2-leg/3-leg coordinate overlap with supp(T_4 - P) (capturing partially
+            // overlapping donor products that vanish on one restricted leg) plus containment in (U_S, V_S, W_S).
+            InlineBuf64<int> outIds = default;
+            InlineBuf64<int> outScores = default;
+            int outCount = 0;
+            InlineBuf16<int> vec = default;
+            for (int t = 0; t < n; t++)
+            {
+                if (((mask >> t) & 1UL) != 0)
+                    continue;
+                int legsInSpan = 0;
+                for (int a = 0; a < 3; a++)
+                {
+                    int dim = dims[a];
+                    if (dim == 16)
+                    {
+                        legsInSpan++;
+                        continue;
+                    }
+                    int off = Width * t + (a << 4);
+                    for (int c = 0; c < 16; c++)
+                        vec[c] = Mod(x[off + c], p);
+                    int bOff = a << 8, pOff = a << 4;
+                    for (int r = 0; r < dim; r++)
+                    {
+                        int pc = pivCols[pOff + r];
+                        int f = vec[pc];
+                        if (f == 0)
+                            continue;
+                        int mult = p - f;
+                        int rowOff = bOff + (r << 4);
+                        for (int c = pc; c < 16; c++)
+                            vec[c] = (vec[c] + mult * rrefFlat[rowOff + c]) % p;
+                    }
+                    bool zero = true;
+                    for (int c = 0; c < 16; c++)
+                        if (vec[c] != 0)
+                        {
+                            zero = false;
+                            break;
+                        }
+                    if (zero)
+                        legsInSpan++;
+                }
+
+                int o0 = Width * t, o1 = o0 + 16, o2 = o0 + 32;
+                int m0 = 0, m1 = 0, m2 = 0;
+                for (int c = 0; c < 16; c++)
+                {
+                    if (Mod(x[o0 + c], p) != 0 && ((resCoord0 >> c) & 1) != 0)
+                        m0++;
+                    if (Mod(x[o1 + c], p) != 0 && ((resCoord1 >> c) & 1) != 0)
+                        m1++;
+                    if (Mod(x[o2 + c], p) != 0 && ((resCoord2 >> c) & 1) != 0)
+                        m2++;
+                }
+                int activeAxes = (m0 > 0 ? 1 : 0) + (m1 > 0 ? 1 : 0) + (m2 > 0 ? 1 : 0);
+                if (activeAxes < 2)
+                    continue;
+                outIds[outCount] = t;
+                outScores[outCount] = -(256 * activeAxes + 64 * legsInSpan + 16 * (m0 + m1 + m2) + rng.Next(8));
+                outCount++;
+            }
+
+            // Score removable products inside S by weakest mode-coordinate overlap with supp(T_4 - P).
+            InlineBuf64<int> remSlots = default;
+            InlineBuf64<int> remScores = default;
+            int remCount = 0;
+            for (int idx = 0; idx < k; idx++)
+            {
+                int s = curIds[idx];
+                if (((strictNonlinearMask >> s) & 1UL) != 0)
+                    continue;
+                int o0 = Width * s, o1 = o0 + 16, o2 = o0 + 32;
+                int m0 = 0, m1 = 0, m2 = 0;
+                for (int c = 0; c < 16; c++)
+                {
+                    if (Mod(x[o0 + c], p) != 0 && ((resCoord0 >> c) & 1) != 0)
+                        m0++;
+                    if (Mod(x[o1 + c], p) != 0 && ((resCoord1 >> c) & 1) != 0)
+                        m1++;
+                    if (Mod(x[o2 + c], p) != 0 && ((resCoord2 >> c) & 1) != 0)
+                        m2++;
+                }
+                int activeAxes = (m0 > 0 ? 1 : 0) + (m1 > 0 ? 1 : 0) + (m2 > 0 ? 1 : 0);
+                remSlots[remCount] = idx;
+                remScores[remCount] = 256 * activeAxes + 16 * (m0 + m1 + m2) + rng.Next(8);
+                remCount++;
+            }
+
+            ArrayPool<byte>.Shared.Return(rrefFlat);
+            ArrayPool<byte>.Shared.Return(spanArr);
+            ArrayPool<int>.Shared.Return(goalArr);
+            ArrayPool<int>.Shared.Return(resArr);
+
+            if (outCount == 0 || remCount == 0)
+                return false;
+
+            ((Span<int>)outScores)[..outCount].Sort(((Span<int>)outIds)[..outCount]);
+            ((Span<int>)remScores)[..remCount].Sort(((Span<int>)remSlots)[..remCount]);
+
+            int[] trialStarts = new int[k];
+            for (int i = 0; i < k; i++)
+                trialStarts[i] = curIds[i] * Width;
+
+            int maxOut = Math.Min(outCount, 4);
+            int maxRem = Math.Min(remCount, 3);
+            int probes = 0;
+            for (int oi = 0; oi < maxOut && probes < 6; oi++)
+            {
+                int inProd = outIds[oi];
+                for (int ri = 0; ri < maxRem && probes < 6; ri++)
+                {
+                    int slot = remSlots[ri];
+                    ulong swappedMask = (mask & ~(1UL << curIds[slot])) | (1UL << inProd);
+                    if (acceptMask != null && !acceptMask(swappedMask))
+                        continue;
+                    int origStart = trialStarts[slot];
+                    trialStarts[slot] = inProd * Width;
+                    probes++;
+                    var verdict = CheckJointWindow(x, p, trialStarts);
+                    if (verdict != FlatVerdict.Dead)
+                    {
+                        viableIds = curIds.ToArray();
+                        viableIds[slot] = inProd;
+                        settledVerdict = verdict;
+                        Interlocked.Increment(ref FlatWindowCoreExchanged);
+                        return true;
+                    }
+                    trialStarts[slot] = origStart;
+                }
+            }
+            return false;
         }
 
         // Applies the proven verdicts to the subsets a screen kept. Only proven-dead ones leave, so
@@ -230,7 +451,15 @@ internal static partial class RankGpu
                 Task? worker;
                 lock (flatGate)
                     worker = flatWorker;
-                worker?.GetAwaiter().GetResult();
+                if (worker != null)
+                {
+                    worker.GetAwaiter().GetResult();
+                    lock (flatGate)
+                    {
+                        if (ReferenceEquals(flatWorker, worker) && flatPending.Count == 0)
+                            flatWorker = null;
+                    }
+                }
             }
             (int P, int[] Factors)[] fresh;
             lock (flatRepairsGate)

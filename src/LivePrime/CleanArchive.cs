@@ -21,7 +21,8 @@ internal static partial class RankGpu
             int TargetHoles,
             int MaxResidualModeRank = -1,
             int? ShearFailures = null,
-            int FirstFailingShear = -1);
+            int FirstFailingShear = -1,
+            int NormalWeight = -1);
 
         // Exact GL_16(F_p)^3-invariant mode-flattening ranks r_a(E) = rk_{16x256}((T_4 - P)_{(a)}) in [0, 16]:
         // invariant under arbitrary invertible basis transformations (including ShearPanel8), with max_a r_a(E) <= R(T_4 - P).
@@ -140,19 +141,49 @@ internal static partial class RankGpu
                  targetHoles <= lane.CleanStructTargetHoles);
         }
 
-        internal static PrecomputedCleanInfo BuildPrecomputedCleanInfo(PrimeLane lane, int[] y, int p, int errors,
+        internal static bool MayEnterProtectedCleanArchive(PrimeLane lane, int[] y, int errors,
             ReadOnlySpan<int> res, in SubproblemSummary sub216)
+        {
+            if (errors <= 0 || errors > CleanErrorCeiling(lane.Rank))
+                return false;
+            int w = lane.Rank * Width;
+            int[] curCleanBest = lane.CleanBest;
+            if (curCleanBest.Length != w || errors <= lane.CleanBestErrors)
+                return true;
+            int[] curCleanAlt = lane.CleanAlt;
+            if ((curCleanAlt.Length != w || errors <= lane.CleanAltErrors) &&
+                FactorHammingDistance(curCleanBest, y) >= 24)
+            {
+                return true;
+            }
+            int holes = CountTargetHoles(res);
+            bool couldBeatMainStruct = holes < lane.CleanBestTargetHoles ||
+                sub216.ExactBlocks > lane.CleanBestExactBlocks ||
+                lane.CleanBestShearFailures > 0 ||
+                lane.CleanBestMaxResidualRank > 1;
+            if (!couldBeatMainStruct)
+                return false;
+            int[] curCleanStruct = lane.CleanStructBest;
+            return curCleanStruct.Length != w || holes <= lane.CleanStructTargetHoles;
+        }
+
+        internal static PrecomputedCleanInfo BuildPrecomputedCleanInfo(PrimeLane lane, int[] y, int p, int errors,
+            int[] res, in SubproblemSummary sub216)
         {
             var cover = ComputeNonlinearSupportCover(y, p, res);
             int nlCover = cover.TwoLegCoverSize + cover.ColdErrors;
             int targetHoles = CountTargetHoles(res);
             int maxResRank = ComputeResidualMaxModeRank(res, p, out _);
+            int w = lane.Rank * Width;
+            int normWeight = lane.CleanBest.Length != w || errors <= lane.CleanBestErrors
+                ? GetJacobianObstructionWitness(y, p, res).NormalWeight
+                : -1;
             if (MayNeedCleanShearPanel(lane, errors, targetHoles, sub216.ExactBlocks, maxResRank))
             {
                 int shearFail = EvaluateShearPanel8(y, p, out int firstFail);
-                return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank, shearFail, firstFail);
+                return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank, shearFail, firstFail, normWeight);
             }
-            return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank);
+            return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank, NormalWeight: normWeight);
         }
 
         // Protected structural archive for four-law complete (0/0/0/0) candidates up to CleanErrorCeiling(rank),
@@ -173,6 +204,8 @@ internal static partial class RankGpu
             int blockCeil = BlockErrorCeiling(lane.Rank);
             if (!isRefresh && errors > blockCeil)
                 lane.CleanAboveCeilingOffers++;
+            if (precomputedClean == null && !MayEnterProtectedCleanArchive(lane, y, errors, res, in sub216))
+                return 0;
 
             int invErrors, nlCover, targetHoles, maxResRank;
             if (precomputedClean is { } pre)
@@ -226,9 +259,20 @@ internal static partial class RankGpu
                 int[] prevStruct = lane.CleanStructBest;
                 int[] prevAlt = lane.CleanAlt;
                 int prevErr = lane.CleanBestErrors;
+                int prevHoles = lane.CleanBestTargetHoles;
+                int prevExact = lane.CleanBestExactBlocks;
+                int prevNlCov = lane.CleanBestNonlinearCover;
                 int prevShear = lane.CleanBestShearFailures;
                 int prevNormW = lane.CleanBestNormalWeight;
                 int prevMaxResRk = lane.CleanBestMaxResidualRank;
+                int prevStructErr = lane.CleanStructErrors;
+                int prevStructHoles = lane.CleanStructTargetHoles;
+                int prevStructExact = lane.CleanStructExactBlocks;
+                int prevStructShear = lane.CleanStructShearFailures;
+                int prevStructMaxRk = lane.CleanStructMaxResidualRank;
+                int prevAltErr = lane.CleanAltErrors;
+                int prevAltExact = lane.CleanAltExactBlocks;
+                int prevAltNlCov = lane.CleanAltNonlinearCover;
 
                 bool renewBudget = lane.CleanBest.Length != w ||
                     errors < lane.CleanBestErrors ||
@@ -237,8 +281,10 @@ internal static partial class RankGpu
                     maxResRank < lane.CleanBestMaxResidualRank ||
                     exactBlocks > lane.CleanBestExactBlocks;
 
-                var wit = GetJacobianObstructionWitness(y, lane.P);
-                if (wit.NormalWeight > 0 && wit.NormalWeight < prevNormW)
+                int normWeight = precomputedClean is { NormalWeight: >= 0 and int preNw }
+                    ? preNw
+                    : GetJacobianObstructionWitness(y, lane.P).NormalWeight;
+                if (normWeight > 0 && normWeight < prevNormW)
                     renewBudget = true;
 
                 lane.CleanBest = y;
@@ -247,7 +293,7 @@ internal static partial class RankGpu
                 lane.CleanBestExactBlocks = exactBlocks;
                 lane.CleanBestInvisibleErrors = invErrors;
                 lane.CleanBestNonlinearCover = nlCover;
-                lane.CleanBestNormalWeight = wit.NormalWeight;
+                lane.CleanBestNormalWeight = normWeight;
                 lane.CleanBestMaxResidualRank = maxResRank;
                 lane.CleanBestShearFailures = shearFail;
                 lane.CleanFirstFailingShear = firstFailIdx;
@@ -267,17 +313,22 @@ internal static partial class RankGpu
                         reward += 0.12 * (prevShear - shearFail);
                     if (prevMaxResRk <= 16 && maxResRank < prevMaxResRk)
                         reward += 0.08 * (prevMaxResRk - maxResRank);
-                    if (prevNormW < 4097 && wit.NormalWeight > 0 && wit.NormalWeight < prevNormW)
+                    if (prevNormW < 4097 && normWeight > 0 && normWeight < prevNormW)
                         reward += 0.06;
                 }
 
-                RevalidateCleanStructBest(lane, prevClean, prevStruct);
-                RevalidateCleanAlt(lane, prevClean, prevAlt);
+                RevalidateCleanStructBestOnPromotion(lane,
+                    prevClean, prevErr, prevHoles, prevExact, prevShear, prevMaxResRk,
+                    prevStruct, prevStructErr, prevStructHoles, prevStructExact, prevStructShear, prevStructMaxRk);
+                RevalidateCleanAltOnPromotion(lane,
+                    prevClean, prevErr, prevNlCov, prevExact,
+                    prevAlt, prevAltErr, prevAltNlCov, prevAltExact,
+                    prevStruct, prevStructErr, prevStructExact);
                 if (!isRefresh)
                 {
                     lane.OwnerState?.EnqueueCleanCpuPolish(lane, y, errors);
                     if (allowCrossPrimeTransfer && (prevErr == 4097 || errors < prevErr))
-                        lane.OwnerState?.TryTransferCleanRecordAcrossPrimes(lane, y, isRefresh: false);
+                        lane.OwnerState?.ScheduleOrRunCrossPrimeCleanTransfer(lane, y);
                 }
 
                 cleanRecord = true;
@@ -353,8 +404,8 @@ internal static partial class RankGpu
                 if (dFast != 0 || sFast != 0 || !FullFeasible(cand, p))
                     return;
                 int[] cRes = FieldResidual(cand, p);
-                int cErr = cRes.Count(v => v != 0);
-                if (cErr <= 0 || cErr > cleanCeil)
+                int cErr = cRes.Length - cRes.AsSpan().Count(0);
+                if (cErr <= 0 || cErr > cleanCeil || (bestAlt != null && cErr > bestErr))
                     return;
                 var cSub = Evaluate216(cand, p, lane.BasisInv, cRes);
                 if (cSub.DeficientBlocks != 0 || cSub.SpanDeficientBlocks != 0 ||
@@ -478,6 +529,94 @@ internal static partial class RankGpu
             Consider(lane.CleanAlt);
             Consider(lane.ExactBlockBest);
             Consider(lane.BlockBest);
+        }
+
+        // Fast-path promotion revalidation reusing already-verified metrics of outgoing CleanBest, CleanStructBest, and CleanAlt
+        // without repeating 8-frame shear panels or nonlinear support covers on unchanged arrays.
+        private static void RevalidateCleanStructBestOnPromotion(PrimeLane lane,
+            int[] prevClean, int prevErr, int prevHoles, int prevExact, int prevShear, int prevMaxRk,
+            int[] prevStruct, int prevStructErr, int prevStructHoles, int prevStructExact, int prevStructShear, int prevStructMaxRk)
+        {
+            int w = lane.Rank * Width;
+            lane.CleanStructBest = [];
+            lane.CleanStructErrors = 4097;
+            lane.CleanStructTargetHoles = 64;
+            lane.CleanStructExactBlocks = 0;
+            lane.CleanStructMaxResidualRank = 17;
+            lane.CleanStructShearFailures = 9;
+            if (lane.CleanBest.Length != w)
+                return;
+
+            if (prevStruct.Length == w && prevStructErr > 0 && prevStructShear <= 8 && prevStructMaxRk <= 16 &&
+                !prevStruct.AsSpan().SequenceEqual(lane.CleanBest))
+            {
+                TryConsiderCleanStructCandidate(lane, prevStruct, prevStructErr, prevStructHoles, prevStructExact, prevStructShear, prevStructMaxRk);
+            }
+            if (prevClean.Length == w && prevErr > 0 && prevShear <= 8 && prevMaxRk <= 16 &&
+                !prevClean.AsSpan().SequenceEqual(lane.CleanBest))
+            {
+                TryConsiderCleanStructCandidate(lane, prevClean, prevErr, prevHoles, prevExact, prevShear, prevMaxRk);
+            }
+        }
+
+        private static void RevalidateCleanAltOnPromotion(PrimeLane lane,
+            int[] prevClean, int prevErr, int prevNlCov, int prevExact,
+            int[] prevAlt, int prevAltErr, int prevAltNlCov, int prevAltExact,
+            int[] prevStruct, int prevStructErr, int prevStructExact)
+        {
+            int w = lane.Rank * Width;
+            if (lane.CleanBest.Length != w)
+            {
+                lane.CleanAlt = [];
+                lane.CleanAltErrors = 4097;
+                lane.CleanAltExactBlocks = 0;
+                lane.CleanAltNonlinearCover = 99;
+                return;
+            }
+
+            int cleanCeil = CleanErrorCeiling(lane.Rank);
+            int[]? bestAlt = null;
+            int bestErr = 4097, bestCov = 99, bestEx = -1;
+
+            void OfferKnown(int[] cand, int cErr, int nlCov, int ex)
+            {
+                if (cand.Length != w || cErr <= 0 || cErr > cleanCeil || nlCov >= 99)
+                    return;
+                if (FactorHammingDistance(lane.CleanBest, cand) < 24)
+                    return;
+                if (bestAlt == null || cErr < bestErr ||
+                    (cErr == bestErr && (nlCov < bestCov || (nlCov == bestCov && ex > bestEx))))
+                {
+                    bestAlt = cand;
+                    bestErr = cErr;
+                    bestCov = nlCov;
+                    bestEx = ex;
+                }
+            }
+
+            OfferKnown(prevAlt, prevAltErr, prevAltNlCov, prevAltExact);
+            OfferKnown(prevClean, prevErr, prevNlCov, prevExact);
+            if (prevStruct.Length == w && prevStructErr > 0 && prevStructErr <= cleanCeil &&
+                (bestAlt == null || prevStructErr <= bestErr) &&
+                !prevStruct.AsSpan().SequenceEqual(prevAlt) &&
+                !prevStruct.AsSpan().SequenceEqual(prevClean) &&
+                FactorHammingDistance(lane.CleanBest, prevStruct) >= 24)
+            {
+                int[] sRes = FieldResidual(prevStruct, lane.P);
+                var sCov = ComputeNonlinearSupportCover(prevStruct, lane.P, sRes);
+                OfferKnown(prevStruct, prevStructErr, sCov.TwoLegCoverSize + sCov.ColdErrors, prevStructExact);
+            }
+
+            if (bestAlt != null)
+            {
+                lane.CleanAlt = bestAlt;
+                lane.CleanAltErrors = bestErr;
+                lane.CleanAltNonlinearCover = bestCov;
+                lane.CleanAltExactBlocks = bestEx;
+                return;
+            }
+
+            RevalidateCleanAlt(lane, prevClean, prevAlt);
         }
     }
 }
