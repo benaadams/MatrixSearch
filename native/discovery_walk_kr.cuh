@@ -11,7 +11,7 @@ constexpr int wideBytes=64*(256+64);
     case 4:value=v[4];break;case 5:value=v[5];break;case 6:value=v[6];break;case 7:value=v[7];break;}
 
 template<int P,bool Reduced> __device__ __forceinline__ int rem(int x){
-    if constexpr(Reduced)return residue<P>(x);
+    if constexpr(Reduced)return residuePos<P>(unsigned(x));
     else return x%P;
 }
 // Reduced: every coordinate of the sum lies in [0, P), so each remainder below has a
@@ -54,16 +54,44 @@ template<int P,bool Wide,bool Reduced> __device__ __noinline__ int eliminate(Sum
         for(int h=0;h<used;h++){
             int loc=__shfl_sync(~0u,h<32?pivot:pivotHi,h%32),value=0;
             PICK8(value,v,loc>>5)
-            int factor=__shfl_sync(~0u,value,loc%32);
+            int factor=__shfl_sync(~0u,Reduced?residue<P>(value):value,loc%32);
             if(!factor)continue;
-            auto prev=scratch+h*row+lane;
-            #pragma unroll
-            for(int j=0;j<8;j++){
-                int sum=v[j]+(P-factor)*prev[32*j];
-                v[j]=rem<P,Reduced>(sum);
+            int mult=P-factor;
+            // Read all 8 bytes of lane's stored coordinates in a single 64-bit coalesced load (16-byte aligned base + 32-byte row stride).
+            uint2 p=*reinterpret_cast<const uint2*>(scratch+h*row+lane*8);
+            unsigned px=p.x,py=p.y;
+            if constexpr(Reduced){
+                // Unreduced sum stays <= 12 + 64 * 12 * 12 = 9,228 << (1 << 24), so defer reduction until after loop.
+                v[0]+=mult*int(px&0xFFu);
+                v[1]+=mult*int((px>>8)&0xFFu);
+                v[2]+=mult*int((px>>16)&0xFFu);
+                v[3]+=mult*int(px>>24);
+                v[4]+=mult*int(py&0xFFu);
+                v[5]+=mult*int((py>>8)&0xFFu);
+                v[6]+=mult*int((py>>16)&0xFFu);
+                v[7]+=mult*int(py>>24);
+                const unsigned char *wPtr=scratch+h*row+256+lane;
+                weight+=mult*int(wPtr[0]);
+                if constexpr(Wide)hi+=mult*int(wPtr[32]);
+            }else{
+                v[0]=rem<P,false>(v[0]+mult*int(px&0xFFu));
+                v[1]=rem<P,false>(v[1]+mult*int((px>>8)&0xFFu));
+                v[2]=rem<P,false>(v[2]+mult*int((px>>16)&0xFFu));
+                v[3]=rem<P,false>(v[3]+mult*int(px>>24));
+                v[4]=rem<P,false>(v[4]+mult*int(py&0xFFu));
+                v[5]=rem<P,false>(v[5]+mult*int((py>>8)&0xFFu));
+                v[6]=rem<P,false>(v[6]+mult*int((py>>16)&0xFFu));
+                v[7]=rem<P,false>(v[7]+mult*int(py>>24));
+                const unsigned char *wPtr=scratch+h*row+256+lane;
+                weight=rem<P,false>(weight+mult*int(wPtr[0]));
+                if constexpr(Wide)hi=rem<P,false>(hi+mult*int(wPtr[32]));
             }
-            weight=rem<P,Reduced>(weight+(P-factor)*prev[256]);
-            if constexpr(Wide)hi=rem<P,Reduced>(hi+(P-factor)*prev[288]);
+        }
+        if constexpr(Reduced){
+            #pragma unroll
+            for(int j=0;j<8;j++)v[j]=residuePos<P>(unsigned(v[j]));
+            weight=residuePos<P>(unsigned(weight));
+            if constexpr(Wide)hi=residuePos<P>(unsigned(hi));
         }
         int nz=0;
         #pragma unroll
@@ -113,11 +141,19 @@ template<int P,bool Wide,bool Reduced> __device__ __noinline__ int eliminate(Sum
         int scale=inverse<P>(__shfl_sync(~0u,value,lead));
         if(lane==used)pivot=loc;
         if constexpr(Wide)if(lane+32==used)pivotHi=loc;
-        auto dest=scratch+(used++)*row+lane;
-        #pragma unroll
-        for(int j=0;j<8;j++)dest[32*j]=rem<P,Reduced>(v[j]*scale);
-        dest[256]=rem<P,Reduced>(weight*scale);
-        if constexpr(Wide)dest[288]=rem<P,Reduced>(hi*scale);
+        unsigned char *destRow=scratch+(used++)*row;
+        uint2 dOut;
+        dOut.x=unsigned(rem<P,Reduced>(v[0]*scale))
+            |(unsigned(rem<P,Reduced>(v[1]*scale))<<8)
+            |(unsigned(rem<P,Reduced>(v[2]*scale))<<16)
+            |(unsigned(rem<P,Reduced>(v[3]*scale))<<24);
+        dOut.y=unsigned(rem<P,Reduced>(v[4]*scale))
+            |(unsigned(rem<P,Reduced>(v[5]*scale))<<8)
+            |(unsigned(rem<P,Reduced>(v[6]*scale))<<16)
+            |(unsigned(rem<P,Reduced>(v[7]*scale))<<24);
+        *reinterpret_cast<uint2*>(destRow+lane*8)=dOut;
+        destRow[256+lane]=static_cast<unsigned char>(rem<P,Reduced>(weight*scale));
+        if constexpr(Wide)destRow[288+lane]=static_cast<unsigned char>(rem<P,Reduced>(hi*scale));
         __syncwarp();
     }
     return 0;
