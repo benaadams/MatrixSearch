@@ -712,7 +712,7 @@ internal static partial class RankGpu
                         for (int h = 0; h < slLen; h++)
                         {
                             long s = slices[h];
-                            int v = (ulong)s <= (ulong)int.MaxValue
+                            int v = (ulong)s <= 18_000_000UL
                                 ? PrimeFieldSimd.ModSmallPositive((int)s, tbl)
                                 : Mod(s, p);
                             signed[h] = (ushort)v;

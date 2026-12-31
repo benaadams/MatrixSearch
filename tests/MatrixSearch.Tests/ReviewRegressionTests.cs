@@ -191,6 +191,28 @@ public sealed class ReviewRegressionTests
         }
     }
 
+    /// <summary>
+    /// Large positive noncanonical core entries above ModSmallPositive's ceiling-magic range (e.g. 613_566_766 == 10 mod 11)
+    /// must fall back to exact Mod rather than returning -1 and emitting a false Dead verdict.
+    /// </summary>
+    [Fact]
+    public void ExactFlatExteriorCoreCutHandlesLargePositiveNoncanonicalEntries()
+    {
+        const int p = 11;
+        // Rank-4 3 x 4 x 4 core over F_11 with an entry equal to 10.
+        int[] canonical = new int[3 * 4 * 4];
+        canonical[(0 * 4 + 0) * 4 + 0] = 10;
+        canonical[(0 * 4 + 1) * 4 + 1] = 1;
+        canonical[(1 * 4 + 2) * 4 + 2] = 1;
+        canonical[(2 * 4 + 3) * 4 + 3] = 1;
+
+        int[] large = (int[])canonical.Clone();
+        large[(0 * 4 + 0) * 4 + 0] = 613_566_766; // 613_566_766 % 11 == 10, > 2^32 / 10
+
+        Assert.False(LiveState.FlatCertifyCoreCompoundDead(canonical, 3, 4, 4, p, k: 4, seed: 1));
+        Assert.False(LiveState.FlatCertifyCoreCompoundDead(large, 3, 4, 4, p, k: 4, seed: 1));
+    }
+
     /// <summary>Internal fast-path APIs validate array/span bounds before Unsafe memory access.</summary>
     [Fact]
     public void InternalFastPathsValidateBoundsBeforeUnsafeAccess()
