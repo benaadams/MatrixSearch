@@ -152,7 +152,17 @@ internal static partial class RankGpu
             int[] laneCand = state.BlockRecruitMode && state.BlockRecruitUnapplied
                 ? LiveState.ApplyBasisFrame(rawCand, st.PrimeLane.BasisInv, st.P)
                 : rawCand;
-            int laneErr = ReferenceEquals(laneCand, rawCand) ? rawErrors : CountJointErrors(laneCand, st.P);
+            int[]? laneRes = null;
+            int laneErr;
+            if (ReferenceEquals(laneCand, rawCand))
+            {
+                laneErr = rawErrors;
+            }
+            else
+            {
+                laneRes = FieldResidual(laneCand, st.P);
+                laneErr = laneRes.Length - laneRes.AsSpan().Count(0);
+            }
             if (laneErr < st.Parent.Errors)
                 state.ParentErrorDrop = true;
             int prevFeasErr = st.PrimeLane.FeasibleErrors;
@@ -169,12 +179,13 @@ internal static partial class RankGpu
                 if (dFast != 0 || sFast != 0)
                     return;
             }
+            laneRes ??= FieldResidual(laneCand, st.P);
             long evalStart = Phases.Mark();
-            var candSub = LiveState.Evaluate216(laneCand, st.P, st.PrimeLane.BasisInv);
+            var candSub = LiveState.Evaluate216(laneCand, st.P, st.PrimeLane.BasisInv, laneRes);
             Phases.Named("joint.evaluate216", evalStart);
             long acceptStart = Phases.Mark();
-            LiveState.AcceptJointFeasible(st.PrimeLane, laneCand, laneErr, out bool anyRecord, precheckedFeasible: true,
-                precomputedSub216: candSub);
+            LiveState.AcceptJointFeasible(st.PrimeLane, laneCand, laneErr, out bool anyRecord, residual: laneRes,
+                precheckedFeasible: true, precomputedSub216: candSub);
             Phases.Named("joint.acceptFeasible", acceptStart);
             if (!anyRecord)
                 return;
@@ -203,6 +214,18 @@ internal static partial class RankGpu
             state.ConfirmedMulti = true;
             if (candSub.PairedDeficientBlocks == 0)
                 state.PairedClearedMulti = true;
+        }
+
+        internal void ProbeOfferPrimeJointCandidate(LiveState.PrimeLane lane, int[] candidate, int candidateErrors)
+        {
+            var (_, _, parentEntry) = lane.SelectFeasibleParentEntry(0);
+            var job = new PlannedJointJob(
+                SourceKind: 1, Target: -1, P: lane.P, ParentRank: lane.Rank, WidthIdx: 0,
+                Perturb: false, UseQuotient: true, Exploratory: false, BlockRecruit: false, MultiBlockRecruit: false,
+                CutTurn: 0, Parent: parentEntry, PrimeLane: lane, Seed: 1);
+            var win = new JointWindow(job, candidate, [0], [0], null, null, new Random(1), false);
+            JointProgress progress = default;
+            OfferJointCandidate(ref win, ref progress, candidate, candidateErrors, fromGpuPass: true);
         }
 
         private void CommitWindowOutcome(in JointWindow st, in JointProgress state, int target, int finalErr)

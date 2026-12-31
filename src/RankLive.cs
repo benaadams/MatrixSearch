@@ -76,15 +76,17 @@ internal static partial class RankGpu
                 throw new InvalidDataException("Bad prime worker endpoint");
             PendingWorkerHits.Enqueue(new(p, hit));
         }
-        internal void CollectPrimeWorkers(bool finish)
+        internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null)
         {
+            bool drainCpu = drainBackgroundCpu ?? finish;
             // A batch still on the thread pool is committed before anything freezes the state.
             if (finish)
                 FinishPendingPrime();
-            // Accepting a tight-loop improvement can enqueue another CPU polish.
-            CollectTightLoopStep(finish);
-            CollectCleanCpuPolish(finish);
-            CollectExactFlats(finish);
+            // Accepting a tight-loop improvement can enqueue another CPU polish or cross-prime transfer.
+            CollectTightLoopStep(drainCpu);
+            CollectCleanCpuPolish(drainCpu);
+            CollectCrossPrimeTransfers(drainCpu);
+            CollectExactFlats(drainCpu);
         }
         internal int[]? TakeWorkerProof(int ceiling = 48)
         {

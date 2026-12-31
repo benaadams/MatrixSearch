@@ -24,7 +24,15 @@ internal static partial class RankGpu
             double totalMs = 0;
             for (int pass = 0; pass < 4; pass++)
             {
-                int[] slots = pass < 3 ? liveMap : Array.FindAll(liveMap, k => batch.Progress[k].BlockRecruitMode);
+                int[] slots = pass switch
+                {
+                    < 2 => liveMap,
+                    2 => Array.FindAll(liveMap, k => !batch.Progress[k].FlatDead ||
+                        batch.Progress[k].BlockRecruitMode ||
+                        batch.Progress[k].RetainedGain ||
+                        batch.ActiveStates[k].Best < batch.ActiveStates[k].Parent.Errors),
+                    _ => Array.FindAll(liveMap, k => batch.Progress[k].BlockRecruitMode),
+                };
                 if (slots.Length == 0)
                     break;
                 long rebuildStart = Phases.Mark();

@@ -27,7 +27,7 @@ internal static partial class RankGpu
             int n = baseX.Length / Width, m = mw.Witnesses.Length, invCount = invCells.Length;
             int[] res = precomputedResidual ?? FieldResidual(baseX, p);
             int errCount = res.Length - res.AsSpan().Count(0);
-            int targetK = TargetNonlinearProductWidth(n, initCover.SelectedCover.Length, rng, initClean, allowPartialCover);
+            int targetK = TargetNonlinearProductWidth(n, initCover.SelectedCover.Length, rng, initClean, allowPartialCover, m);
             var chosen = new List<NonlinearSlot>(Math.Max(targetK, 14));
             ulong usedProds = 0;
             UInt128 coveredInvisible = UInt128.Zero;

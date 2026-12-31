@@ -50,10 +50,15 @@ internal static partial class RankGpu
                 2 * (Errors + 8 * Invisible - 6 * Cleared - 6 * Exact - (Cleared >= target ? 8 : 0)) + Check.Violations;
         }
 
-        internal static int TargetNonlinearProductWidth(int rank, int coverMin, Random rng, bool initClean = false, bool allowPartialCover = false)
+        internal static int TargetNonlinearProductWidth(int rank, int coverMin, Random rng, bool initClean = false,
+            bool allowPartialCover = false, int witnessCount = 0)
         {
             if (initClean && coverMin == 0)
+            {
+                if (witnessCount > 0)
+                    return Math.Clamp(8 + rng.Next(4), 8, Math.Min(rank - 10, 12));
                 return Math.Clamp(2 + rng.Next(3), 2, Math.Min(rank, 4));
+            }
             int band = rank >= 46
                 ? 2 + rng.Next(3)
                 : rank == 45
@@ -64,6 +69,8 @@ internal static partial class RankGpu
             int maxCap = allowPartialCover
                 ? Math.Max(2, Math.Min(rank - 10, 8))
                 : Math.Max(2, Math.Min(rank - 8, 16));
+            if (witnessCount > 0 && (!allowPartialCover || initClean))
+                band = Math.Max(band, 8 + rng.Next(4));
             return Math.Clamp(Math.Max(band, coverMin), 2, maxCap);
         }
 

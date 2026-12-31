@@ -223,6 +223,16 @@ internal static partial class RankGpu
                     axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
                     primeLane.RememberWindow(ToMask(ids));
                 }
+                if (!replaced && starts.Length <= LiveState.FlatMaxProducts &&
+                    LiveState.TryExchangeDeadJointWindowByTuckerCore(x, p, ids, 0UL, rng, out int[] coreIds) &&
+                    !Screen(parent, p, ToMask(coreIds), out _))
+                {
+                    ids = coreIds;
+                    starts = Array.ConvertAll(ids, static t => t * Width);
+                    axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                    primeLane.RememberWindow(ToMask(ids));
+                    replaced = true;
+                }
                 if (replaced)
                 {
                     state.ExactViable = true;
@@ -341,6 +351,29 @@ internal static partial class RankGpu
                         if (state.StrictNonlinearMask != 0)
                             axes.CopyTo(expandedAxes, 0);
                         axes = expandedAxes;
+                    }
+                }
+                if (state.ExactMode && starts.Length <= LiveState.FlatMaxProducts &&
+                    LiveState.CheckJointWindow(x, p, starts) == LiveState.FlatVerdict.Dead)
+                {
+                    int[] curIds = Array.ConvertAll(starts, static s => s / Width);
+                    if (LiveState.TryExchangeDeadJointWindowByTuckerCore(x, p, curIds, state.StrictNonlinearMask, rng, out int[] coreMergedIds))
+                    {
+                        starts = Array.ConvertAll(coreMergedIds, static t => t * Width);
+                        int[] coreAxes = LiveState.SelectBlockAwareJointAxes(x, p, coreMergedIds, null, rng);
+                        if (state.StrictNonlinearMask != 0)
+                        {
+                            for (int i = 0; i < coreMergedIds.Length; i++)
+                            {
+                                int t = coreMergedIds[i];
+                                if (((state.StrictNonlinearMask >> t) & 1UL) == 0)
+                                    continue;
+                                int prevIdx = Array.IndexOf(curIds, t);
+                                if (prevIdx >= 0 && prevIdx < axes.Length)
+                                    coreAxes[i] = axes[prevIdx];
+                            }
+                        }
+                        axes = coreAxes;
                     }
                 }
 

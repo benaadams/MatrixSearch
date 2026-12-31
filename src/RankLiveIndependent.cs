@@ -150,72 +150,157 @@ internal static partial class RankGpu
                 PrimeLanes[i].EnsureSessionBaselines();
         }
 
+        // Zero-allocation rank-bucketed lower-rank Prime selector:
+        //   mode == 0 (25%): guaranteed per-rank neglect / exploration floor by unweighted SessionPrimeVisits,
+        //   mode == 1 (25%): reserved active 0/0/0/0 clean-lane rotation by SessionPrimeVisits,
+        //   mode >= 2 (50%): recent/session weighted merit ((SessionPrimeVisits + softInFlightPenalty) / EffectiveRecentWeight),
+        //                    preventing two-deep pipeline reservation from flattening merit across small-lane ranks (R41..R45).
+        private PrimeLane ChooseLowerPrimeFast(int maxRank, ReadOnlySpan<bool> pickedMask, ReadOnlySpan<bool> inFlightMask,
+            ReadOnlySpan<long> baseRankSessionVisits, ref long simDispatches,
+            Span<int> simRankOffsets, Span<int> wave, ReadOnlySpan<int> issued)
+        {
+            var lower = cachedLowerPrimeLanes!;
+            int maxIdx = Math.Clamp(Math.Min(maxRank, 46) - 40, 0, 6);
+            long request = simDispatches++;
+            int requested = LowerRank(request);
+            if (LowerGpu.PrimeSlots >= 400 && simRankOffsets.Length >= 7)
+            {
+                int available = 0, ready = 0;
+                for (int ri = 0; ri <= maxIdx; ri++)
+                {
+                    var bucket = lower[ri];
+                    bool hasAvail = false, hasReady = false;
+                    for (int i = 0; i < bucket.Length; i++)
+                    {
+                        int idx = bucket[i].CachedLaneIndex;
+                        if ((uint)idx < (uint)pickedMask.Length && pickedMask[idx])
+                            continue;
+                        hasAvail = true;
+                        if ((uint)idx >= (uint)inFlightMask.Length || !inFlightMask[idx])
+                        {
+                            hasReady = true;
+                            break;
+                        }
+                    }
+                    if (hasAvail)
+                        available |= 1 << ri;
+                    if (hasReady)
+                        ready |= 1 << ri;
+                }
+                requested = LowerGpu.Choose(request, ready != 0 ? ready : available, simRankOffsets, wave);
+            }
+
+            int rIdx = Math.Clamp(requested - 40, 0, maxIdx);
+            long rankSessionTurn = simRankOffsets.Length > rIdx ? simRankOffsets[rIdx]++ : 0;
+            if (issued.Length > rIdx)
+                rankSessionTurn -= issued[rIdx];
+            if (wave.Length > rIdx)
+                wave[rIdx]++;
+            rankSessionTurn += baseRankSessionVisits[rIdx];
+            long mode = rankSessionTurn & 3;
+
+            PrimeLane? best = SelectBestInRankBucket(lower[rIdx], mode, pickedMask, inFlightMask);
+            if (best != null)
+                return best;
+
+            for (int ri = maxIdx; ri >= 0; ri--)
+            {
+                if (ri == rIdx)
+                    continue;
+                var candidate = SelectBestInRankBucket(lower[ri], mode, pickedMask, inFlightMask);
+                if (candidate != null)
+                    return candidate;
+            }
+            throw new InvalidOperationException("No distinct lower-rank field lane");
+
+            static PrimeLane? SelectBestInRankBucket(PrimeLane[] bucket, long turnMode,
+                ReadOnlySpan<bool> picked, ReadOnlySpan<bool> inFlight)
+            {
+                PrimeLane? chosen = null;
+                (int K0, int K1, int K2, long K3, int K4, int K5, long K6) bestKey = default;
+                for (int i = 0; i < bucket.Length; i++)
+                {
+                    var l = bucket[i];
+                    int idx = l.CachedLaneIndex;
+                    if ((uint)idx < (uint)picked.Length && picked[idx])
+                        continue;
+                    int busy = (uint)idx < (uint)inFlight.Length && inFlight[idx] ? 1 : 0;
+                    int notBurst = l.PendingBurst > 0 ? 0 : 1;
+                    long sessVis = l.SessionPrimeVisits;
+                    int visitedFlag = l.Visits == 0 ? 0 : 1;
+                    (int K0, int K1, int K2, long K3, int K4, int K5, long K6) key;
+
+                    if (turnMode == 0)
+                    {
+                        key = (busy, notBurst, 0, sessVis, visitedFlag, l.FeasibleErrors, l.Visits);
+                    }
+                    else if (turnMode == 1)
+                    {
+                        int notClean = l.HasActiveProtectedClean ? 0 : 1;
+                        int cleanScore = l.HasActiveProtectedClean ? l.CleanBestErrors : l.FeasibleErrors;
+                        key = (busy, notBurst, notClean, sessVis, 0, cleanScore, l.Visits);
+                    }
+                    else if (turnMode == 2 && sessVis == 0)
+                    {
+                        key = (busy, notBurst, 0, 0L, visitedFlag, l.FeasibleErrors, l.Visits);
+                    }
+                    else
+                    {
+                        bool focused = l.FeasibleErrors <= 36 + 8 * (47 - l.Rank) ||
+                            l.HasActiveProtectedClean ||
+                            l.BlockBestDeficient == 0 ||
+                            l.CrossBestMinRank >= l.Rank + 3 ||
+                            l.ExactBlockBestCount >= 16;
+                        int weight = l.EffectiveRecentWeight;
+                        // Soft virtual-visit penalty (+16 visits) prefers idle lanes when merit is close,
+                        // without blocking high-weight frontier leaders behind two-deep pipeline reservation.
+                        long meritRatio = (sessVis + (busy != 0 ? 16L : 0L)) / weight;
+                        key = (notBurst, focused ? 0 : 1, 0, meritRatio, visitedFlag, l.FeasibleErrors, sessVis);
+                    }
+
+                    if (chosen == null || key.CompareTo(bestKey) < 0)
+                    {
+                        chosen = l;
+                        bestKey = key;
+                    }
+                }
+                return chosen;
+            }
+        }
+
         private PrimeLane ChoosePrimeAt(int rank, HashSet<PrimeLane>? exclude, ref long simDispatches,
             HashSet<PrimeLane>? inFlightLanes = null, Span<int> simRankOffsets = default,
             Span<int> wave = default, ReadOnlySpan<int> issued = default)
         {
             if (Skip47)
             {
+                EnsurePrimeLaneIndex();
                 EnsurePrimeSessionBaselines();
-                long request = simDispatches++;
-                int requested = LowerRank(request);
-                if (LowerGpu.PrimeSlots >= 400 && simRankOffsets.Length >= 7)
+                int n = PrimeLanes.Count;
+                Span<bool> pickedMask = n <= 512 ? stackalloc bool[n] : new bool[n];
+                Span<bool> inFlightMask = n <= 512 ? stackalloc bool[n] : new bool[n];
+                pickedMask.Clear();
+                inFlightMask.Clear();
+                if (exclude != null)
+                    foreach (var ex in exclude)
+                        if ((uint)ex.CachedLaneIndex < (uint)n)
+                            pickedMask[ex.CachedLaneIndex] = true;
+                if (inFlightLanes != null)
+                    foreach (var inf in inFlightLanes)
+                        if ((uint)inf.CachedLaneIndex < (uint)n)
+                            inFlightMask[inf.CachedLaneIndex] = true;
+                Span<long> baseSums = stackalloc long[7];
+                baseSums.Clear();
+                var lower = cachedLowerPrimeLanes!;
+                for (int ri = 0; ri < 7; ri++)
                 {
-                    int available = 0, ready = 0;
-                    foreach (var lane in PrimeLanes)
-                        if (lane.Rank is >= 40 and <= 46 && lane.Rank <= rank && exclude?.Contains(lane) != true)
-                        {
-                            available |= 1 << (lane.Rank - 40);
-                            if (inFlightLanes?.Contains(lane) != true)
-                                ready |= 1 << (lane.Rank - 40);
-                        }
-                    requested = LowerGpu.Choose(request, ready != 0 ? ready : available, simRankOffsets, wave);
+                    var arr = lower[ri];
+                    long s = 0;
+                    for (int i = 0; i < arr.Length; i++)
+                        s += arr[i].SessionPrimeVisits;
+                    baseSums[ri] = s;
                 }
-                int rIdx = Math.Clamp(requested - 40, 0, 7);
-                long rankSessionTurn = simRankOffsets.Length > rIdx ? simRankOffsets[rIdx]++ : 0;
-                if (issued.Length > rIdx)
-                    rankSessionTurn -= issued[rIdx];
-                if (wave.Length > rIdx)
-                    wave[rIdx]++;
-                for (int i = 0; i < PrimeLanes.Count; i++)
-                {
-                    var pl = PrimeLanes[i];
-                    if (pl.Rank == requested)
-                        rankSessionTurn += pl.SessionPrimeVisits;
-                }
-                long mode = rankSessionTurn & 3;
-                // Rank first, then prefer lanes disjoint from the currently in-flight prefetched batch,
-                // then pending bursts. Rotate each rank's turns across:
-                //   mode == 0 (25%): guaranteed per-rank neglect / exploration floor by unweighted SessionPrimeVisits,
-                //   mode == 1 (25%): reserved active 0/0/0/0 clean-lane rotation by SessionPrimeVisits,
-                //   mode >= 2 (50%): recent/session weighted merit (SessionPrimeVisits / EffectiveRecentWeight, never historical Visits).
-                return PrimeLanes.Where(l => l.Rank is >= 40 and <= 46 && l.Rank <= rank &&
-                        (exclude == null || !exclude.Contains(l)))
-                    .MinBy(l =>
-                    {
-                        int wrongRank = l.Rank == requested ? 0 : 1;
-                        int busyInFlight = inFlightLanes != null && inFlightLanes.Contains(l) ? 1 : 0;
-                        int notBurst = l.PendingBurst > 0 ? 0 : 1;
-                        long sessVis = l.SessionPrimeVisits;
-                        if (mode == 0)
-                            return (wrongRank, busyInFlight, notBurst, 0, sessVis, l.Visits == 0 ? 0 : 1, l.FeasibleErrors, l.Visits);
-                        if (mode == 1)
-                        {
-                            int notClean = l.HasActiveProtectedClean ? 0 : 1;
-                            int cleanScore = l.HasActiveProtectedClean ? l.CleanBestErrors : l.FeasibleErrors;
-                            return (wrongRank, busyInFlight, notBurst, notClean, sessVis, 0, cleanScore, l.Visits);
-                        }
-                        if (mode == 2 && sessVis == 0)
-                            return (wrongRank, busyInFlight, notBurst, 0, 0L, l.Visits == 0 ? 0 : 1, l.FeasibleErrors, l.Visits);
-                        bool focused = l.FeasibleErrors <= 36 + 8 * (47 - l.Rank) ||
-                            l.HasActiveProtectedClean ||
-                            l.BlockBestDeficient == 0 ||
-                            l.CrossBestMinRank >= l.Rank + 3 ||
-                            l.ExactBlockBestCount >= 16;
-                        return (wrongRank, busyInFlight, notBurst, focused ? 0 : 1,
-                            sessVis / l.EffectiveRecentWeight, l.Visits == 0 ? 0 : 1, l.FeasibleErrors, sessVis);
-                    })
-                    ?? throw new InvalidOperationException("No distinct lower-rank field lane");
+                return ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseSums, ref simDispatches, simRankOffsets, wave, issued);
             }
             var urgent = PrimeLanes.Where(l => (exclude == null || !exclude.Contains(l)) &&
                 l.PendingBurst > 0 && l.Rank <= rank && (rank - l.Rank) % 2 == 0)

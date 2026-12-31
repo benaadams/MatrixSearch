@@ -464,10 +464,10 @@ internal static partial class RankGpu
         }
 
         internal static void AcceptJointFeasible(PrimeLane lane, int[] winner, int errors, out bool anyRecord,
-            bool? precheckedFeasible = null, SubproblemSummary? precomputedSub216 = null)
+            int[]? residual = null, bool? precheckedFeasible = null, SubproblemSummary? precomputedSub216 = null)
         {
-            UpdateFeasibleChampions(lane, winner, errors, out anyRecord, precheckedFeasible: precheckedFeasible,
-                precomputedSub216: precomputedSub216);
+            UpdateFeasibleChampions(lane, winner, errors, out anyRecord, residual: residual,
+                precheckedFeasible: precheckedFeasible, precomputedSub216: precomputedSub216);
             if (anyRecord)
                 lane.Current = winner;
             if (errors < lane.Errors && FullStructure(winner, lane.P))

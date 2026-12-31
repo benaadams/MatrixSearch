@@ -15,8 +15,14 @@ internal static partial class RankGpu
             PrimeLane Lane,
             int[] BestErrorX,
             int BestErrors,
+            int[]? BestRes,
+            SubproblemSummary? BestSub216,
+            PrecomputedCleanInfo? BestCleanInfo,
             int[]? BestStructX,
             int BestStructErrors,
+            int[]? BestStructRes,
+            SubproblemSummary? BestStructSub216,
+            PrecomputedCleanInfo? BestStructCleanInfo,
             int Attempts);
 
         internal readonly Queue<(PrimeLane Lane, int[] SnapshotX, int[] BasisSnap, int Seed)> cleanPolishPending = new();
@@ -111,7 +117,43 @@ internal static partial class RankGpu
 
                 var (bestX, bestErr, structX, structErr, attempts) = RunMultiAttemptCleanPolish(
                     item.SnapshotX, item.Lane.P, item.BasisSnap, item.Seed);
-                cleanPolishDone.Enqueue(new(item.Lane, bestX, bestErr, structX, structErr, attempts));
+                int p = item.Lane.P, w = item.Lane.Rank * Width;
+                int[]? bestRes = null, structRes = null;
+                SubproblemSummary? bestSub = null, structSub = null;
+                PrecomputedCleanInfo? bestInfo = null, structInfo = null;
+                if (bestErr > 0 && bestX.Length == w)
+                {
+                    bestRes = FieldResidual(bestX, p);
+                    var sub = Evaluate216(bestX, p, item.BasisSnap, bestRes);
+                    bestSub = sub;
+                    if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                        sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0)
+                    {
+                        var cov = ComputeNonlinearSupportCover(bestX, p, bestRes);
+                        int holes = CountTargetHoles(bestRes);
+                        int maxRk = ComputeResidualMaxModeRank(bestRes, p, out _);
+                        int normW = GetJacobianObstructionWitness(bestX, p, bestRes).NormalWeight;
+                        int shear = EvaluateShearPanel8(bestX, p, out int firstFail);
+                        bestInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail, normW);
+                    }
+                }
+                if (structX is { Length: > 0 } sx && sx.Length == w && structErr > 0)
+                {
+                    structRes = FieldResidual(sx, p);
+                    var sub = Evaluate216(sx, p, item.BasisSnap, structRes);
+                    structSub = sub;
+                    if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                        sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0)
+                    {
+                        var cov = ComputeNonlinearSupportCover(sx, p, structRes);
+                        int holes = CountTargetHoles(structRes);
+                        int maxRk = ComputeResidualMaxModeRank(structRes, p, out _);
+                        int shear = EvaluateShearPanel8(sx, p, out int firstFail);
+                        structInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail);
+                    }
+                }
+                cleanPolishDone.Enqueue(new(item.Lane, bestX, bestErr, bestRes, bestSub, bestInfo,
+                    structX, structErr, structRes, structSub, structInfo, attempts));
             }
         }
 
@@ -258,12 +300,31 @@ internal static partial class RankGpu
                 if (done.BestErrors > 0 && done.BestErrorX.Length == done.Lane.Rank * Width)
                 {
                     done.Lane.LastCleanPolishedHash = HashFactors64(done.BestErrorX);
-                    AcceptJointFeasible(done.Lane, done.BestErrorX, done.BestErrors, out bool rec, precheckedFeasible: true);
+                    SubproblemSummary? bSub = done.BestSub216.HasValue && done.Lane.BasisInv.Length == 0 ? done.BestSub216 : null;
+                    UpdateFeasibleChampions(done.Lane, done.BestErrorX, done.BestErrors, out bool rec,
+                        residual: done.BestRes, precheckedFeasible: true, precomputedSub216: bSub,
+                        precomputedClean: bSub.HasValue ? done.BestCleanInfo : null);
+                    if (rec)
+                        done.Lane.Current = done.BestErrorX;
+                    if (done.BestErrors < done.Lane.Errors && FullStructure(done.BestErrorX, done.Lane.P))
+                    {
+                        done.Lane.Best = done.BestErrorX;
+                        done.Lane.Errors = done.BestErrors;
+                        EnsureBaselineSupport(done.Lane);
+                        done.Lane.Gains++;
+                        done.Lane.LastGain = done.Lane.Visits;
+                        rec = true;
+                    }
                     anyGain |= rec;
                 }
                 if (done.BestStructX is { Length: > 0 } sX && sX.Length == done.Lane.Rank * Width && done.BestStructErrors > 0)
                 {
-                    AcceptJointFeasible(done.Lane, sX, done.BestStructErrors, out bool sRec, precheckedFeasible: true);
+                    SubproblemSummary? sSub = done.BestStructSub216.HasValue && done.Lane.BasisInv.Length == 0 ? done.BestStructSub216 : null;
+                    UpdateFeasibleChampions(done.Lane, sX, done.BestStructErrors, out bool sRec,
+                        residual: done.BestStructRes, precheckedFeasible: true, precomputedSub216: sSub,
+                        precomputedClean: sSub.HasValue ? done.BestStructCleanInfo : null);
+                    if (sRec)
+                        done.Lane.Current = sX;
                     anyGain |= sRec;
                 }
                 if (anyGain)

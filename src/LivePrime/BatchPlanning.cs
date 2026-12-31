@@ -42,53 +42,157 @@ internal static partial class RankGpu
         // The index of the prime engine among Engines.
         private const int PrimeEngine = 7;
         private readonly HashSet<PrimeLane> lastPlannedPrimeLanes = [];
+        private readonly List<int> lastPlannedPrimeIndices = new(16);
         private readonly HashSet<PrimeLane> cleanAnchoredInSession = [];
+        private PrimeLane[][]? cachedLowerPrimeLanes;
+        private int cachedPrimeLaneCount = -1;
+
+        private void EnsurePrimeLaneIndex()
+        {
+            int n = PrimeLanes.Count;
+            if (cachedLowerPrimeLanes != null && cachedPrimeLaneCount == n &&
+                (n == 0 || (PrimeLanes[0].CachedLaneIndex == 0 && PrimeLanes[n - 1].CachedLaneIndex == n - 1)))
+            {
+                return;
+            }
+            var buckets = new List<PrimeLane>[7];
+            for (int r = 0; r < 7; r++)
+                buckets[r] = new List<PrimeLane>(40);
+            for (int i = 0; i < n; i++)
+            {
+                var lane = PrimeLanes[i];
+                lane.CachedLaneIndex = i;
+                if (lane.Rank is >= 40 and <= 46)
+                    buckets[lane.Rank - 40].Add(lane);
+            }
+            var built = new PrimeLane[7][];
+            for (int r = 0; r < 7; r++)
+                built[r] = [.. buckets[r]];
+            cachedLowerPrimeLanes = built;
+            cachedPrimeLaneCount = n;
+        }
 
         private PrimeBatchPlan PlanPrimeJobsReadOnly(int rank, int seed, int batchCount, int trials, int slot = -1)
         {
-            int available = Skip47 ? PrimeLanes.Count(l => l.Rank >= 40 && l.Rank <= Math.Min(rank, 46)) : PrimeLanes.Count;
+            EnsurePrimeLaneIndex();
+            int totalLanes = PrimeLanes.Count;
+            int maxLowerRank = Math.Min(rank, 46);
+            int available = 0;
+            if (Skip47)
+            {
+                EnsurePrimeSessionBaselines();
+                var lower = cachedLowerPrimeLanes!;
+                for (int rIdx = 0; rIdx <= maxLowerRank - 40; rIdx++)
+                    available += lower[rIdx].Length;
+            }
+            else
+            {
+                available = totalLanes;
+            }
             int count = Math.Clamp(batchCount, 1, Math.Max(1, available));
-            HashSet<PrimeLane>? picked = count > 1 ? new(count) : null;
+            HashSet<PrimeLane>? picked = !Skip47 && count > 1 ? new(count) : null;
+            Span<bool> pickedMask = Skip47 && totalLanes <= 512 ? stackalloc bool[totalLanes] : (Skip47 ? new bool[totalLanes] : default);
+            Span<bool> inFlightMask = Skip47 && totalLanes <= 512 ? stackalloc bool[totalLanes] : (Skip47 ? new bool[totalLanes] : default);
+            pickedMask.Clear();
+            inFlightMask.Clear();
+
             var slots = new PrimeSlotPlan[count];
             long startDispatches = PrimeDispatches;
             Span<int> simRankOffsets = stackalloc int[8];
             simRankOffsets.Clear();
             Span<int> issued = stackalloc int[8];
             issued.Clear();
-            HashSet<PrimeLane> excludeInFlight = lastPlannedPrimeLanes;
-            if ((uint)slot < 2 && (pendingPrime[slot].Count > 0 || stagedPrime[slot].Count > 0 || launchingPrime[slot] != null))
+            bool hasSlotPipeline = (uint)slot < 2 &&
+                (pendingPrime[slot].Count > 0 || stagedPrime[slot].Count > 0 || launchingPrime[slot] != null);
+
+            if (Skip47)
             {
-                excludeInFlight = new HashSet<PrimeLane>(64);
-                foreach (var pend in pendingPrime[slot])
+                if (hasSlotPipeline)
                 {
-                    foreach (var sl in pend.Batch.Plan.Slots)
+                    foreach (var pend in pendingPrime[slot])
                     {
-                        excludeInFlight.Add(sl.Lane);
-                        if (sl.Lane.Rank is >= 40 and <= 46)
-                            issued[sl.Lane.Rank - 40]++;
+                        foreach (var sl in pend.Batch.Plan.Slots)
+                        {
+                            int idx = sl.Lane.CachedLaneIndex;
+                            if ((uint)idx < (uint)totalLanes)
+                                inFlightMask[idx] = true;
+                            if (sl.Lane.Rank is >= 40 and <= 46)
+                                issued[sl.Lane.Rank - 40]++;
+                        }
+                    }
+                    if (launchingPrime[slot] is { } launching)
+                    {
+                        foreach (var sl in launching.Slots)
+                        {
+                            int idx = sl.Lane.CachedLaneIndex;
+                            if ((uint)idx < (uint)totalLanes)
+                                inFlightMask[idx] = true;
+                            if (sl.Lane.Rank is >= 40 and <= 46)
+                                issued[sl.Lane.Rank - 40]++;
+                        }
+                    }
+                    issued.CopyTo(simRankOffsets);
+                    foreach (var st in stagedPrime[slot])
+                    {
+                        startDispatches = st.Plan.NextPrimeDispatches;
+                        foreach (var sl in st.Plan.Slots)
+                        {
+                            int idx = sl.Lane.CachedLaneIndex;
+                            if ((uint)idx < (uint)totalLanes)
+                                inFlightMask[idx] = true;
+                            if (sl.Lane.Rank is >= 40 and <= 46)
+                                simRankOffsets[sl.Lane.Rank - 40]++;
+                        }
                     }
                 }
-                if (launchingPrime[slot] is { } launching)
+                else
                 {
-                    foreach (var sl in launching.Slots)
+                    for (int i = 0; i < lastPlannedPrimeIndices.Count; i++)
                     {
-                        excludeInFlight.Add(sl.Lane);
-                        if (sl.Lane.Rank is >= 40 and <= 46)
-                            issued[sl.Lane.Rank - 40]++;
-                    }
-                }
-                issued.CopyTo(simRankOffsets);
-                foreach (var st in stagedPrime[slot])
-                {
-                    startDispatches = st.Plan.NextPrimeDispatches;
-                    foreach (var sl in st.Plan.Slots)
-                    {
-                        excludeInFlight.Add(sl.Lane);
-                        if (sl.Lane.Rank is >= 40 and <= 46)
-                            simRankOffsets[sl.Lane.Rank - 40]++;
+                        int idx = lastPlannedPrimeIndices[i];
+                        if ((uint)idx < (uint)totalLanes)
+                            inFlightMask[idx] = true;
                     }
                 }
             }
+
+            HashSet<PrimeLane>? excludeInFlight = null;
+            if (!Skip47)
+            {
+                excludeInFlight = lastPlannedPrimeLanes;
+                if (hasSlotPipeline)
+                {
+                    excludeInFlight = new HashSet<PrimeLane>(64);
+                    foreach (var pend in pendingPrime[slot])
+                        foreach (var sl in pend.Batch.Plan.Slots)
+                            excludeInFlight.Add(sl.Lane);
+                    if (launchingPrime[slot] is { } launching)
+                        foreach (var sl in launching.Slots)
+                            excludeInFlight.Add(sl.Lane);
+                    foreach (var st in stagedPrime[slot])
+                    {
+                        startDispatches = st.Plan.NextPrimeDispatches;
+                        foreach (var sl in st.Plan.Slots)
+                            excludeInFlight.Add(sl.Lane);
+                    }
+                }
+            }
+
+            Span<long> baseRankSessionVisits = stackalloc long[7];
+            baseRankSessionVisits.Clear();
+            if (Skip47)
+            {
+                var lower = cachedLowerPrimeLanes!;
+                for (int rIdx = 0; rIdx < 7; rIdx++)
+                {
+                    var arr = lower[rIdx];
+                    long sum = 0;
+                    for (int i = 0; i < arr.Length; i++)
+                        sum += arr[i].SessionPrimeVisits;
+                    baseRankSessionVisits[rIdx] = sum;
+                }
+            }
+
             long simDispatches = startDispatches;
             Span<int> wave = stackalloc int[8];
             wave.Clear();
@@ -96,13 +200,29 @@ internal static partial class RankGpu
             for (int s = 0; s < count; s++)
             {
                 int stepSeed = s == 0 ? seed : unchecked(seed + s * 1000000007) & int.MaxValue;
-                var lane = ChoosePrimeAt(rank, picked, ref simDispatches, excludeInFlight, simRankOffsets, wave, issued);
-                picked?.Add(lane);
+                PrimeLane lane;
+                bool laneInFlight = false;
+                if (Skip47)
+                {
+                    lane = ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseRankSessionVisits,
+                        ref simDispatches, simRankOffsets, wave, issued);
+                    int lIdx = lane.CachedLaneIndex;
+                    if ((uint)lIdx < (uint)totalLanes)
+                    {
+                        pickedMask[lIdx] = true;
+                        laneInFlight = inFlightMask[lIdx];
+                    }
+                }
+                else
+                {
+                    lane = ChoosePrimeAt(rank, picked, ref simDispatches, excludeInFlight, simRankOffsets, wave, issued);
+                    picked?.Add(lane);
+                }
                 int r = lane.Rank;
                 long visit = lane.Visits;
                 bool burst = lane.PendingBurst > 0;
                 bool finishBurst = burst && lane.PendingBurst == 1;
-                int axis = (int)((visit + visit / 6) % 3);
+                int axis = (int)((visit + visit / 6 + (laneInFlight ? s + 1 : 0)) % 3);
                 int[] anchor = lane.Current;
                 bool anchorKnownFeasible = false;
                 bool fresh = false, useAnchor = false, perturb = false, cleanGuard = false, atCrossFloor = false;
@@ -181,6 +301,10 @@ internal static partial class RankGpu
                     {
                         perturb = true;
                     }
+                    // When a merit slot overlaps an in-flight batch on the same lane, anchor on the immutable
+                    // champion rather than lane.Current so parallel fibre draws stay 100% free of stale continuations.
+                    if (laneInFlight && !fresh && !useAnchor && !perturb)
+                        useAnchor = true;
                     if (cleanGuard && (useAnchor || perturb))
                         cleanAnchoredInSession.Add(lane);
                     atCrossFloor = feasibleAtCrossFloor && ReferenceEquals(anchor, lane.FeasibleBest);
@@ -208,11 +332,39 @@ internal static partial class RankGpu
                     lane.CurrentGeneration);
             }
 
-            lastPlannedPrimeLanes.Clear();
-            for (int s = 0; s < count; s++)
-                lastPlannedPrimeLanes.Add(slots[s].Lane);
+            if (Skip47)
+            {
+                lastPlannedPrimeIndices.Clear();
+                for (int s = 0; s < count; s++)
+                    lastPlannedPrimeIndices.Add(slots[s].Lane.CachedLaneIndex);
+            }
+            else
+            {
+                lastPlannedPrimeLanes.Clear();
+                for (int s = 0; s < count; s++)
+                    lastPlannedPrimeLanes.Add(slots[s].Lane);
+            }
 
             return new PrimeBatchPlan(rank, seed, trials, startDispatches, simDispatches, slots);
+        }
+
+        internal (PrimeLane Lane, bool UseAnchor, bool IsContinuation, int Axis)[] PlanPrimeSlotsForTest(
+            int rank, int seed, int batchCount, int trials, int slot = -1, bool advanceVisits = false)
+        {
+            var plan = PlanPrimeJobsReadOnly(rank, seed, batchCount, trials, slot);
+            if (advanceVisits)
+            {
+                PrimeDispatches = plan.NextPrimeDispatches;
+                for (int i = 0; i < plan.Slots.Length; i++)
+                    plan.Slots[i].Lane.Visits++;
+            }
+            var res = new (PrimeLane Lane, bool UseAnchor, bool IsContinuation, int Axis)[plan.Slots.Length];
+            for (int i = 0; i < plan.Slots.Length; i++)
+            {
+                var sl = plan.Slots[i];
+                res[i] = (sl.Lane, sl.UseAnchor, sl.IsContinuation, sl.Axis);
+            }
+            return res;
         }
 
         private static PreparedPrimeBatch BuildPreparedPrimeBatch(PrimeBatchPlan plan)
