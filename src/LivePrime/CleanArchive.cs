@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -27,10 +30,56 @@ internal static partial class RankGpu
             modeRankSum = 0;
             if (p < 2 || res.Length != 4096)
                 return 0;
-            Span<int> inv = stackalloc int[p];
-            for (int v = 1; v < p; v++)
-                inv[v] = Reciprocal(v, p);
-            Span<int> mat = stackalloc int[16 * 256];
+
+            if (PrimeFieldSimd.IsSmallPrime(p) && PrimeFieldSimd.AllInCanonicalRange(res, p))
+            {
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                byte[] matArr = ArrayPool<byte>.Shared.Rent(4096);
+                Span<byte> mat = matArr.AsSpan(0, 4096);
+
+                // Axis 0: res is already laid out as (i << 8) | h.
+                PrimeFieldSimd.NarrowCanonicalIntsToBytes(res, mat);
+                int rk0 = PrimeFieldSimd.RowRankBytes16x256(mat, tbl);
+
+                // Axis 1: Index47(1, i, h) = ((h & 15) << 8) | (i << 4) | (h >> 4).
+                for (int i = 0; i < 16; i++)
+                {
+                    int rowOff = i << 8;
+                    int iShift = i << 4;
+                    for (int h = 0; h < 256; h++)
+                        mat[rowOff + h] = (byte)res[((h & 15) << 8) | iShift | (h >> 4)];
+                }
+                int rk1 = PrimeFieldSimd.RowRankBytes16x256(mat, tbl);
+
+                // Axis 2: Index47(2, i, h) = (h << 4) | i.
+                for (int i = 0; i < 16; i++)
+                {
+                    int rowOff = i << 8;
+                    for (int h = 0; h < 256; h++)
+                        mat[rowOff + h] = (byte)res[(h << 4) | i];
+                }
+                int rk2 = PrimeFieldSimd.RowRankBytes16x256(mat, tbl);
+
+                ArrayPool<byte>.Shared.Return(matArr);
+                modeRankSum = rk0 + rk1 + rk2;
+                return Math.Max(rk0, Math.Max(rk1, rk2));
+            }
+
+            return ComputeResidualMaxModeRankGeneral(res, p, out modeRankSum);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int ComputeResidualMaxModeRankGeneral(ReadOnlySpan<int> res, int p, out int modeRankSum)
+        {
+            modeRankSum = 0;
+            int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
+            int[]? invArr = cachedInv is null ? new int[p] : null;
+            if (invArr is not null)
+                for (int v = 1; v < p; v++)
+                    invArr[v] = Reciprocal(v, p);
+            ReadOnlySpan<int> inv = cachedInv ?? invArr!;
+            int[] matArr = ArrayPool<int>.Shared.Rent(16 * 256);
+            Span<int> mat = matArr.AsSpan(0, 16 * 256);
             int maxRk = 0;
             for (int a = 0; a < 3; a++)
             {
@@ -74,6 +123,7 @@ internal static partial class RankGpu
                 if (rk > maxRk)
                     maxRk = rk;
             }
+            ArrayPool<int>.Shared.Return(matArr);
             return maxRk;
         }
 

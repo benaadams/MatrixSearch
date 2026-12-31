@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 internal static partial class RankGpu
 {
@@ -289,12 +291,13 @@ internal static partial class RankGpu
             if (k < 2)
                 return false;
             int rankLimit = k * (k - 1) / 2;
-            int[] dims = [d0, d1, d2];
-            int[]? inv = p <= 257 ? BuildSmallInverseTable(p) : null;
+            int[]? inv = PrimeFieldSimd.TryGetInverseTable(p);
 
             for (int a = 0; a < 3; a++)
             {
-                int da = dims[a], dbFull = dims[(a + 1) % 3], dcFull = dims[(a + 2) % 3];
+                int da = a == 0 ? d0 : (a == 1 ? d1 : d2);
+                int dbFull = a == 0 ? d1 : (a == 1 ? d2 : d0);
+                int dcFull = a == 0 ? d2 : (a == 1 ? d0 : d1);
                 int symRows = da * (da + 1) / 2;
                 if (symRows <= rankLimit || dbFull < 2 || dcFull < 2)
                     continue;
@@ -304,48 +307,305 @@ internal static partial class RankGpu
                 if (cols <= rankLimit)
                     continue;
 
-                ulong[] mat = ArrayPool<ulong>.Shared.Rent(symRows * cols);
-                try
+                // Materialize the truncated da x db x dc axis view once to eliminate CoreAt switch in the 5-deep inner loop.
+                int viewLen = da * db * dc;
+                int[] viewArr = ArrayPool<int>.Shared.Rent(viewLen);
+                var view = viewArr.AsSpan(0, viewLen);
+                for (int i = 0; i < da; i++)
+                    for (int j = 0; j < db; j++)
+                    {
+                        int dstBase = (i * db + j) * dc;
+                        for (int l = 0; l < dc; l++)
+                        {
+                            int v = CoreAt(core, d1, d2, a, i, j, l);
+                            view[dstBase + l] = (uint)v < (uint)p ? v : Mod(v, p);
+                        }
+                    }
+
+                bool exceeded;
+                if (PrimeFieldSimd.IsSmallPrime(p))
                 {
+                    int stride = (cols + 31) & ~31;
+                    if (stride - cols < 8)
+                        stride += 32;
+                    ushort[] mat = ArrayPool<ushort>.Shared.Rent(symRows * stride);
+                    var tbl = PrimeFieldSimd.GetSmallTable(p);
+                    var span = mat.AsSpan(0, symRows * stride);
+                    if (Vector128.IsHardwareAccelerated)
+                    {
+                        // Padded da x db x 16 ushort view lets Vector128<ushort> evaluate all l2 = l1+1..dc-1 in one op.
+                        int vLen = da * db * 16;
+                        ushort[] vArr = ArrayPool<ushort>.Shared.Rent(vLen);
+                        var vSpan = vArr.AsSpan(0, vLen);
+                        vSpan.Clear();
+                        for (int i = 0; i < da; i++)
+                            for (int j = 0; j < db; j++)
+                            {
+                                int srcBase = (i * db + j) * dc;
+                                int dstBase = (i * db + j) << 4;
+                                for (int l = 0; l < dc; l++)
+                                    vSpan[dstBase + l] = (ushort)view[srcBase + l];
+                            }
+                        var vP = tbl.ModUShort128;
+                        var vMe = tbl.MagicExact128;
+                        var vPSq = Vector128.Create((ushort)(p * p));
+                        var vPSq2 = Vector128.Create((ushort)(2 * p * p));
+                        int row = 0;
+                        for (int i = 0; i < da; i++)
+                        {
+                            int iBase = (i * db) << 4;
+                            for (int ip = i; ip < da; ip++)
+                            {
+                                int rowOff = row * stride;
+                                int colB = 0;
+                                if (i == ip)
+                                {
+                                    for (int j1 = 0; j1 < db; j1++)
+                                    {
+                                        int r1 = iBase + (j1 << 4);
+                                        for (int j2 = j1 + 1; j2 < db; j2++)
+                                        {
+                                            int r2 = iBase + (j2 << 4);
+                                            int colBase = rowOff + colB * nc;
+                                            int colC = 0;
+                                            for (int l1 = 0; l1 < dc - 1; l1++)
+                                            {
+                                                var vA11 = Vector128.Create(vSpan[r1 + l1]);
+                                                var vA21 = Vector128.Create(vSpan[r2 + l1]);
+                                                var vR2 = Vector128.Create<ushort>(vSpan.Slice(r2 + l1 + 1, 8));
+                                                var vR1 = Vector128.Create<ushort>(vSpan.Slice(r1 + l1 + 1, 8));
+                                                var raw = vA11 * vR2 + vPSq - vA21 * vR1;
+                                                (raw - PrimeFieldSimd.MultiplyHighUInt16(raw, vMe) * vP).CopyTo(span.Slice(colBase + colC, 8));
+                                                colC += dc - 1 - l1;
+                                            }
+                                            colB++;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    int ipBase = (ip * db) << 4;
+                                    for (int j1 = 0; j1 < db; j1++)
+                                    {
+                                        int r1 = iBase + (j1 << 4), q1 = ipBase + (j1 << 4);
+                                        for (int j2 = j1 + 1; j2 < db; j2++)
+                                        {
+                                            int r2 = iBase + (j2 << 4), q2 = ipBase + (j2 << 4);
+                                            int colBase = rowOff + colB * nc;
+                                            int colC = 0;
+                                            for (int l1 = 0; l1 < dc - 1; l1++)
+                                            {
+                                                var vA11 = Vector128.Create(vSpan[r1 + l1]);
+                                                var vA21 = Vector128.Create(vSpan[r2 + l1]);
+                                                var vB11 = Vector128.Create(vSpan[q1 + l1]);
+                                                var vB21 = Vector128.Create(vSpan[q2 + l1]);
+                                                var vQ2 = Vector128.Create<ushort>(vSpan.Slice(q2 + l1 + 1, 8));
+                                                var vR2 = Vector128.Create<ushort>(vSpan.Slice(r2 + l1 + 1, 8));
+                                                var vR1 = Vector128.Create<ushort>(vSpan.Slice(r1 + l1 + 1, 8));
+                                                var vQ1 = Vector128.Create<ushort>(vSpan.Slice(q1 + l1 + 1, 8));
+                                                var raw = vA11 * vQ2 + vB11 * vR2 + vPSq2 - vB21 * vR1 - vA21 * vQ1;
+                                                (raw - PrimeFieldSimd.MultiplyHighUInt16(raw, vMe) * vP).CopyTo(span.Slice(colBase + colC, 8));
+                                                colC += dc - 1 - l1;
+                                            }
+                                            colB++;
+                                        }
+                                    }
+                                }
+                                row++;
+                            }
+                        }
+                        ArrayPool<ushort>.Shared.Return(vArr);
+                    }
+                    else
+                    {
+                        byte[] mulMod = tbl.MulMod;
+                        byte[] modP = tbl.ModP;
+                        int p2 = p << 1;
+                        int row = 0;
+                        for (int i = 0; i < da; i++)
+                        {
+                            int iBase = i * db * dc;
+                            for (int ip = i; ip < da; ip++)
+                            {
+                                int rowOff = row * stride;
+                                int colB = 0;
+                                if (i == ip)
+                                {
+                                    for (int j1 = 0; j1 < db; j1++)
+                                    {
+                                        int r1 = iBase + j1 * dc;
+                                        for (int j2 = j1 + 1; j2 < db; j2++)
+                                        {
+                                            int r2 = iBase + j2 * dc;
+                                            int colBase = rowOff + colB * nc;
+                                            int colC = 0;
+                                            for (int l1 = 0; l1 < dc; l1++)
+                                            {
+                                                int a11 = view[r1 + l1] << 4;
+                                                int a21 = view[r2 + l1] << 4;
+                                                for (int l2 = l1 + 1; l2 < dc; l2++)
+                                                {
+                                                    int det = mulMod[a11 | view[r2 + l2]] + p - mulMod[a21 | view[r1 + l2]];
+                                                    span[colBase + colC++] = modP[det];
+                                                }
+                                            }
+                                            colB++;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    int ipBase = ip * db * dc;
+                                    for (int j1 = 0; j1 < db; j1++)
+                                    {
+                                        int r1 = iBase + j1 * dc, q1 = ipBase + j1 * dc;
+                                        for (int j2 = j1 + 1; j2 < db; j2++)
+                                        {
+                                            int r2 = iBase + j2 * dc, q2 = ipBase + j2 * dc;
+                                            int colBase = rowOff + colB * nc;
+                                            int colC = 0;
+                                            for (int l1 = 0; l1 < dc; l1++)
+                                            {
+                                                int a11 = view[r1 + l1] << 4;
+                                                int a21 = view[r2 + l1] << 4;
+                                                int b11 = view[q1 + l1] << 4;
+                                                int b21 = view[q2 + l1] << 4;
+                                                for (int l2 = l1 + 1; l2 < dc; l2++)
+                                                {
+                                                    int det = mulMod[a11 | view[q2 + l2]] + mulMod[b11 | view[r2 + l2]] + p2
+                                                        - mulMod[b21 | view[r1 + l2]] - mulMod[a21 | view[q1 + l2]];
+                                                    span[colBase + colC++] = modP[det];
+                                                }
+                                            }
+                                            colB++;
+                                        }
+                                    }
+                                }
+                                row++;
+                            }
+                        }
+                    }
+                    exceeded = PrimeFieldSimd.ExceedsRankUShort(span, symRows, cols, stride, p, rankLimit);
+                    ArrayPool<ushort>.Shared.Return(mat);
+                }
+                else if (p <= PrimeFieldSimd.MaxCachedInverseModulus && inv is not null)
+                {
+                    int stride = (cols + 15) & ~15;
+                    uint[] mat = ArrayPool<uint>.Shared.Rent(symRows * stride);
+                    uint up = (uint)p;
+                    ulong um = (1UL << 32) / up;
+                    uint pSq = up * up;
+                    uint pSq2 = pSq << 1;
+                    var span = mat.AsSpan(0, symRows * stride);
+                    int row = 0;
+                    for (int i = 0; i < da; i++)
+                    {
+                        int iBase = i * db * dc;
+                        for (int ip = i; ip < da; ip++)
+                        {
+                            int rowOff = row * stride;
+                            int colB = 0;
+                            if (i == ip)
+                            {
+                                for (int j1 = 0; j1 < db; j1++)
+                                {
+                                    int r1 = iBase + j1 * dc;
+                                    for (int j2 = j1 + 1; j2 < db; j2++)
+                                    {
+                                        int r2 = iBase + j2 * dc;
+                                        int colBase = rowOff + colB * nc;
+                                        int colC = 0;
+                                        for (int l1 = 0; l1 < dc; l1++)
+                                        {
+                                            uint a11 = (uint)view[r1 + l1];
+                                            uint a21 = (uint)view[r2 + l1];
+                                            for (int l2 = l1 + 1; l2 < dc; l2++)
+                                            {
+                                                uint raw = a11 * (uint)view[r2 + l2] + pSq - (uint)view[r1 + l2] * a21;
+                                                uint rem = raw - (uint)(((ulong)raw * um) >> 32) * up;
+                                                span[colBase + colC++] = rem >= up ? rem - up : rem;
+                                            }
+                                        }
+                                        colB++;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                int ipBase = ip * db * dc;
+                                for (int j1 = 0; j1 < db; j1++)
+                                {
+                                    int r1 = iBase + j1 * dc, q1 = ipBase + j1 * dc;
+                                    for (int j2 = j1 + 1; j2 < db; j2++)
+                                    {
+                                        int r2 = iBase + j2 * dc, q2 = ipBase + j2 * dc;
+                                        int colBase = rowOff + colB * nc;
+                                        int colC = 0;
+                                        for (int l1 = 0; l1 < dc; l1++)
+                                        {
+                                            uint a11 = (uint)view[r1 + l1];
+                                            uint a21 = (uint)view[r2 + l1];
+                                            uint b11 = (uint)view[q1 + l1];
+                                            uint b21 = (uint)view[q2 + l1];
+                                            for (int l2 = l1 + 1; l2 < dc; l2++)
+                                            {
+                                                uint raw = a11 * (uint)view[q2 + l2] + b11 * (uint)view[r2 + l2] + pSq2
+                                                    - (uint)view[r1 + l2] * b21 - (uint)view[q1 + l2] * a21;
+                                                uint rem = raw - (uint)(((ulong)raw * um) >> 32) * up;
+                                                span[colBase + colC++] = rem >= up ? rem - up : rem;
+                                            }
+                                        }
+                                        colB++;
+                                    }
+                                }
+                            }
+                            row++;
+                        }
+                    }
+                    exceeded = PrimeFieldSimd.ExceedsRankUInt32(span, symRows, cols, stride, p, rankLimit, inv);
+                    ArrayPool<uint>.Shared.Return(mat);
+                }
+                else
+                {
+                    ulong[] mat = ArrayPool<ulong>.Shared.Rent(symRows * cols);
                     var span = mat.AsSpan(0, symRows * cols);
                     int row = 0;
                     for (int i = 0; i < da; i++)
                     {
+                        int iBase = i * db * dc;
                         for (int ip = i; ip < da; ip++)
                         {
+                            int ipBase = ip * db * dc;
                             int rowOff = row * cols;
                             int colB = 0;
                             for (int j1 = 0; j1 < db; j1++)
                             {
+                                int r1 = iBase + j1 * dc, q1 = ipBase + j1 * dc;
                                 for (int j2 = j1 + 1; j2 < db; j2++)
                                 {
+                                    int r2 = iBase + j2 * dc, q2 = ipBase + j2 * dc;
                                     int colBase = rowOff + colB * nc;
                                     int colC = 0;
                                     for (int l1 = 0; l1 < dc; l1++)
                                     {
-                                        long a11 = CoreAt(core, d1, d2, a, i, j1, l1);
-                                        long a21 = CoreAt(core, d1, d2, a, i, j2, l1);
+                                        long a11 = view[r1 + l1];
+                                        long a21 = view[r2 + l1];
                                         if (i == ip)
                                         {
                                             for (int l2 = l1 + 1; l2 < dc; l2++)
                                             {
-                                                long a12 = CoreAt(core, d1, d2, a, i, j1, l2);
-                                                long a22 = CoreAt(core, d1, d2, a, i, j2, l2);
-                                                long det = (a11 * a22 - a12 * a21) % p;
+                                                long det = (a11 * view[r2 + l2] - (long)view[r1 + l2] * a21) % p;
                                                 span[colBase + colC++] = (ulong)(det < 0 ? det + p : det);
                                             }
                                         }
                                         else
                                         {
-                                            long b11 = CoreAt(core, d1, d2, a, ip, j1, l1);
-                                            long b21 = CoreAt(core, d1, d2, a, ip, j2, l1);
+                                            long b11 = view[q1 + l1];
+                                            long b21 = view[q2 + l1];
                                             for (int l2 = l1 + 1; l2 < dc; l2++)
                                             {
-                                                long a12 = CoreAt(core, d1, d2, a, i, j1, l2);
-                                                long a22 = CoreAt(core, d1, d2, a, i, j2, l2);
-                                                long b12 = CoreAt(core, d1, d2, a, ip, j1, l2);
-                                                long b22 = CoreAt(core, d1, d2, a, ip, j2, l2);
-                                                long det = (a11 * b22 - a12 * b21 + b11 * a22 - b12 * a21) % p;
+                                                long det = (a11 * view[q2 + l2] - (long)view[r1 + l2] * b21
+                                                    + b11 * view[r2 + l2] - (long)view[q1 + l2] * a21) % p;
                                                 span[colBase + colC++] = (ulong)(det < 0 ? det + p : det);
                                             }
                                         }
@@ -356,27 +616,50 @@ internal static partial class RankGpu
                             row++;
                         }
                     }
-                    if (ExceedsUlongMatrixRank(span, symRows, cols, p, rankLimit, inv))
-                        return true;
-                }
-                finally
-                {
+                    exceeded = ExceedsUlongMatrixRank(span, symRows, cols, p, rankLimit, inv);
                     ArrayPool<ulong>.Shared.Return(mat);
                 }
+
+                ArrayPool<int>.Shared.Return(viewArr);
+                if (exceeded)
+                    return true;
             }
             return false;
         }
 
+        [SkipLocalsInit]
         private static bool FlatTryExteriorCoreCut(int[] core, int d0, int d1, int d2, int p, int k,
             int m, int perTermRank, ExteriorBlock[] blocks, int nBlocks, int trials, Random rng)
         {
             if (k <= 0)
                 return false;
-            int[] dims = [d0, d1, d2];
             int rankLimit = perTermRank * k;
-            int[] modeOrder = [0, 1, 2];
-            Array.Sort(modeOrder, (a, b) => Math.Min(dims[(b + 1) % 3], dims[(b + 2) % 3])
-                .CompareTo(Math.Min(dims[(a + 1) % 3], dims[(a + 2) % 3])));
+            int s0 = Math.Min(d1, d2), s1 = Math.Min(d2, d0), s2 = Math.Min(d0, d1);
+            int m0 = 0, m1 = 1, m2 = 2;
+            if (s1 > s0)
+            {
+                (s0, s1) = (s1, s0);
+                (m0, m1) = (m1, m0);
+            }
+            if (s2 > s1)
+            {
+                (s1, s2) = (s2, s1);
+                (m1, m2) = (m2, m1);
+            }
+            if (s1 > s0)
+            {
+                (s0, s1) = (s1, s0);
+                (m0, m1) = (m1, m0);
+            }
+
+            InlineBuf4<int> modeOrder = default;
+            modeOrder[0] = m0;
+            modeOrder[1] = m1;
+            modeOrder[2] = m2;
+            InlineBuf4<int> dims = default;
+            dims[0] = d0;
+            dims[1] = d1;
+            dims[2] = d2;
 
             bool anyEligible = false;
             for (int mi = 0; mi < 3; mi++)
@@ -391,16 +674,23 @@ internal static partial class RankGpu
             if (!anyEligible)
                 return false;
 
-            int[]? inv = p <= 257 ? BuildSmallInverseTable(p) : null;
+            int[]? inv = PrimeFieldSimd.TryGetInverseTable(p);
             int maxDim = nBlocks * 16;
-            ulong[] buf = ArrayPool<ulong>.Shared.Rent(maxDim * maxDim);
-            int[] perm = new int[16];
-            int[] proj = new int[m * 16];
-            long[] slices = new long[m * 256];
-            ulong[] signed = new ulong[2 * m * 256];
-            try
+            InlineBuf16<int> permBuf = default;
+            Span<int> perm = permBuf;
+            InlineBuf256<int> projBuf = default;
+            Span<int> proj = projBuf;
+            long[] slices = ArrayPool<long>.Shared.Rent(m * 256);
+
+            if (PrimeFieldSimd.IsSmallPrime(p))
             {
-                for (int mi = 0; mi < 3; mi++)
+                int maxStride = (maxDim + 31) & ~31;
+                ushort[] buf = ArrayPool<ushort>.Shared.Rent(maxDim * maxStride);
+                ushort[] signed = ArrayPool<ushort>.Shared.Rent(2 * m * 256);
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                bool result = false;
+
+                for (int mi = 0; mi < 3 && !result; mi++)
                 {
                     int a = modeOrder[mi];
                     int da = dims[a], db = dims[(a + 1) % 3], dc = dims[(a + 2) % 3];
@@ -409,68 +699,27 @@ internal static partial class RankGpu
                     int rows = nBlocks * db, cols = nBlocks * dc;
                     if (Math.Min(rows, cols) <= rankLimit)
                         continue;
-
+                    int stride = (cols + 31) & ~31;
                     int actualTrials = da == m ? 1 : trials;
                     int slArea = db * dc;
                     int slLen = m * slArea;
 
                     for (int tr = 0; tr < actualTrials; tr++)
                     {
-                        Array.Clear(proj, 0, m * da);
-                        if (da == m)
-                        {
-                            for (int s = 0; s < m; s++)
-                                proj[s * da + s] = 1;
-                        }
-                        else
-                        {
-                            for (int i = 0; i < da; i++)
-                                perm[i] = i;
-                            if (tr > 0)
-                                rng.Shuffle(perm.AsSpan(0, da));
-                            for (int s = 0; s < m; s++)
-                            {
-                                proj[s * da + perm[s]] = 1;
-                                for (int rem = m; rem < da; rem++)
-                                    proj[s * da + perm[rem]] = rng.Next(p);
-                            }
-                        }
-
-                        Array.Clear(slices, 0, slLen);
-                        for (int i0 = 0; i0 < d0; i0++)
-                        {
-                            for (int i1 = 0; i1 < d1; i1++)
-                            {
-                                int base01 = (i0 * d1 + i1) * d2;
-                                for (int i2 = 0; i2 < d2; i2++)
-                                {
-                                    int val = core[base01 + i2];
-                                    if (val == 0)
-                                        continue;
-                                    int ca = a == 0 ? i0 : (a == 1 ? i1 : i2);
-                                    int cb = a == 0 ? i1 : (a == 1 ? i2 : i0);
-                                    int cc = a == 0 ? i2 : (a == 1 ? i0 : i1);
-                                    int bc = cb * dc + cc;
-                                    for (int s = 0; s < m; s++)
-                                    {
-                                        int w = proj[s * da + ca];
-                                        if (w != 0)
-                                            slices[s * slArea + bc] += (long)w * val;
-                                    }
-                                }
-                            }
-                        }
+                        FillExteriorProjection(proj, perm, m, da, p, tr, rng);
+                        ProjectCoreSlices(core, d0, d1, d2, a, da, dc, m, slArea, proj, slices);
 
                         for (int h = 0; h < slLen; h++)
                         {
-                            int v = (int)(slices[h] % p);
-                            if (v < 0)
-                                v += p;
-                            signed[h] = (ulong)v;
-                            signed[slLen + h] = (ulong)(v == 0 ? 0 : p - v);
+                            long s = slices[h];
+                            int v = (ulong)s <= (ulong)int.MaxValue
+                                ? PrimeFieldSimd.ModSmallPositive((int)s, tbl)
+                                : Mod(s, p);
+                            signed[h] = (ushort)v;
+                            signed[slLen + h] = (ushort)(v == 0 ? 0 : p - v);
                         }
 
-                        var mat = buf.AsSpan(0, rows * cols);
+                        var mat = buf.AsSpan(0, rows * stride);
                         mat.Clear();
                         for (int bi = 0; bi < blocks.Length; bi++)
                         {
@@ -478,18 +727,194 @@ internal static partial class RankGpu
                             int srcBase = (blk.Neg ? slLen : 0) + blk.SliceIdx * slArea;
                             int rBase = blk.RowIdx * db, cBase = blk.ColIdx * dc;
                             for (int jb = 0; jb < db; jb++)
-                                signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * cols + cBase, dc));
+                                signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * stride + cBase, dc));
                         }
 
-                        if (ExceedsUlongMatrixRank(mat, rows, cols, p, rankLimit, inv))
-                            return true;
+                        if (PrimeFieldSimd.ExceedsRankUShort(mat, rows, cols, stride, p, rankLimit))
+                        {
+                            result = true;
+                            break;
+                        }
                     }
                 }
-                return false;
+                ArrayPool<ushort>.Shared.Return(signed);
+                ArrayPool<ushort>.Shared.Return(buf);
+                ArrayPool<long>.Shared.Return(slices);
+                return result;
             }
-            finally
+
+            if (p <= PrimeFieldSimd.MaxCachedInverseModulus && inv is not null)
             {
-                ArrayPool<ulong>.Shared.Return(buf);
+                int maxStride = (maxDim + 15) & ~15;
+                uint[] buf = ArrayPool<uint>.Shared.Rent(maxDim * maxStride);
+                uint[] signed = ArrayPool<uint>.Shared.Rent(2 * m * 256);
+                uint up = (uint)p;
+                ulong um = (1UL << 32) / up;
+                bool result = false;
+
+                for (int mi = 0; mi < 3 && !result; mi++)
+                {
+                    int a = modeOrder[mi];
+                    int da = dims[a], db = dims[(a + 1) % 3], dc = dims[(a + 2) % 3];
+                    if (da < m)
+                        continue;
+                    int rows = nBlocks * db, cols = nBlocks * dc;
+                    if (Math.Min(rows, cols) <= rankLimit)
+                        continue;
+                    int stride = (cols + 15) & ~15;
+                    int actualTrials = da == m ? 1 : trials;
+                    int slArea = db * dc;
+                    int slLen = m * slArea;
+
+                    for (int tr = 0; tr < actualTrials; tr++)
+                    {
+                        FillExteriorProjection(proj, perm, m, da, p, tr, rng);
+                        ProjectCoreSlices(core, d0, d1, d2, a, da, dc, m, slArea, proj, slices);
+
+                        for (int h = 0; h < slLen; h++)
+                        {
+                            long s = slices[h];
+                            uint v;
+                            if ((ulong)s <= uint.MaxValue)
+                            {
+                                uint raw = (uint)s;
+                                v = raw - (uint)(((ulong)raw * um) >> 32) * up;
+                                if (v >= up)
+                                    v -= up;
+                            }
+                            else
+                            {
+                                v = (uint)Mod(s, p);
+                            }
+                            signed[h] = v;
+                            signed[slLen + h] = v == 0 ? 0u : up - v;
+                        }
+
+                        var mat = buf.AsSpan(0, rows * stride);
+                        mat.Clear();
+                        for (int bi = 0; bi < blocks.Length; bi++)
+                        {
+                            var blk = blocks[bi];
+                            int srcBase = (blk.Neg ? slLen : 0) + blk.SliceIdx * slArea;
+                            int rBase = blk.RowIdx * db, cBase = blk.ColIdx * dc;
+                            for (int jb = 0; jb < db; jb++)
+                                signed.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * stride + cBase, dc));
+                        }
+
+                        if (PrimeFieldSimd.ExceedsRankUInt32(mat, rows, cols, stride, p, rankLimit, inv))
+                        {
+                            result = true;
+                            break;
+                        }
+                    }
+                }
+                ArrayPool<uint>.Shared.Return(signed);
+                ArrayPool<uint>.Shared.Return(buf);
+                ArrayPool<long>.Shared.Return(slices);
+                return result;
+            }
+
+            ulong[] bufU64 = ArrayPool<ulong>.Shared.Rent(maxDim * maxDim);
+            ulong[] signedU64 = ArrayPool<ulong>.Shared.Rent(2 * m * 256);
+            bool resU64 = false;
+            for (int mi = 0; mi < 3 && !resU64; mi++)
+            {
+                int a = modeOrder[mi];
+                int da = dims[a], db = dims[(a + 1) % 3], dc = dims[(a + 2) % 3];
+                if (da < m)
+                    continue;
+                int rows = nBlocks * db, cols = nBlocks * dc;
+                if (Math.Min(rows, cols) <= rankLimit)
+                    continue;
+                int actualTrials = da == m ? 1 : trials;
+                int slArea = db * dc;
+                int slLen = m * slArea;
+
+                for (int tr = 0; tr < actualTrials; tr++)
+                {
+                    FillExteriorProjection(proj, perm, m, da, p, tr, rng);
+                    ProjectCoreSlices(core, d0, d1, d2, a, da, dc, m, slArea, proj, slices);
+
+                    for (int h = 0; h < slLen; h++)
+                    {
+                        int v = (int)(slices[h] % p);
+                        if (v < 0)
+                            v += p;
+                        signedU64[h] = (ulong)v;
+                        signedU64[slLen + h] = (ulong)(v == 0 ? 0 : p - v);
+                    }
+
+                    var mat = bufU64.AsSpan(0, rows * cols);
+                    mat.Clear();
+                    for (int bi = 0; bi < blocks.Length; bi++)
+                    {
+                        var blk = blocks[bi];
+                        int srcBase = (blk.Neg ? slLen : 0) + blk.SliceIdx * slArea;
+                        int rBase = blk.RowIdx * db, cBase = blk.ColIdx * dc;
+                        for (int jb = 0; jb < db; jb++)
+                            signedU64.AsSpan(srcBase + jb * dc, dc).CopyTo(mat.Slice((rBase + jb) * cols + cBase, dc));
+                    }
+
+                    if (ExceedsUlongMatrixRank(mat, rows, cols, p, rankLimit, inv))
+                    {
+                        resU64 = true;
+                        break;
+                    }
+                }
+            }
+            ArrayPool<ulong>.Shared.Return(signedU64);
+            ArrayPool<ulong>.Shared.Return(bufU64);
+            ArrayPool<long>.Shared.Return(slices);
+            return resU64;
+        }
+
+        private static void FillExteriorProjection(Span<int> proj, Span<int> perm, int m, int da, int p, int tr, Random rng)
+        {
+            proj[..(m * da)].Clear();
+            if (da == m)
+            {
+                for (int s = 0; s < m; s++)
+                    proj[s * da + s] = 1;
+                return;
+            }
+            for (int i = 0; i < da; i++)
+                perm[i] = i;
+            if (tr > 0)
+                rng.Shuffle(perm[..da]);
+            for (int s = 0; s < m; s++)
+            {
+                proj[s * da + perm[s]] = 1;
+                for (int rem = m; rem < da; rem++)
+                    proj[s * da + perm[rem]] = rng.Next(p);
+            }
+        }
+
+        private static void ProjectCoreSlices(int[] core, int d0, int d1, int d2, int a, int da, int dc,
+            int m, int slArea, ReadOnlySpan<int> proj, long[] slices)
+        {
+            Array.Clear(slices, 0, m * slArea);
+            for (int i0 = 0; i0 < d0; i0++)
+            {
+                for (int i1 = 0; i1 < d1; i1++)
+                {
+                    int base01 = (i0 * d1 + i1) * d2;
+                    for (int i2 = 0; i2 < d2; i2++)
+                    {
+                        int val = core[base01 + i2];
+                        if (val == 0)
+                            continue;
+                        int ca = a == 0 ? i0 : (a == 1 ? i1 : i2);
+                        int cb = a == 0 ? i1 : (a == 1 ? i2 : i0);
+                        int cc = a == 0 ? i2 : (a == 1 ? i0 : i1);
+                        int bc = cb * dc + cc;
+                        for (int s = 0; s < m; s++)
+                        {
+                            int w = proj[s * da + ca];
+                            if (w != 0)
+                                slices[s * slArea + bc] += (long)w * val;
+                        }
+                    }
+                }
             }
         }
 
@@ -527,14 +952,6 @@ internal static partial class RankGpu
                 pivots[rank++] = col;
             }
             return rank;
-        }
-
-        private static int[] BuildSmallInverseTable(int p)
-        {
-            int[] inv = new int[p];
-            for (int v = 1; v < p; v++)
-                inv[v] = Reciprocal(v, p);
-            return inv;
         }
 
         // Lazy-modulo ulong row reduction over F_p (64-bit accumulators hold >= 4.29e9 row operations
@@ -584,18 +1001,10 @@ internal static partial class RankGpu
                     pivRow[k] = (pivRow[k] % up) * invPiv % up;
                 pivRow[col] = 1;
 
-                var pivTail = pivRow[(col + 1)..];
-                for (int r = rank + 1; r < rows; r++)
-                {
-                    int rOff = r * cols;
-                    ulong rc = mat[rOff + col];
-                    if (rc == 0)
-                        continue;
-                    ulong scale = up - rc;
-                    var rowTail = mat.Slice(rOff + col + 1, cols - col - 1);
-                    for (int k = 0; k < rowTail.Length; k++)
-                        rowTail[k] += scale * pivTail[k];
-                }
+                int tailStart = col + 1;
+                int tailLen = cols - tailStart;
+                if (tailLen > 0)
+                    PrimeFieldSimd.EliminateUInt64Rows4Blocked(mat, rank, rows, col, tailStart, tailLen, cols, up);
                 rank++;
             }
             return false;

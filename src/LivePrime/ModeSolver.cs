@@ -1,3 +1,6 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -48,17 +51,87 @@ internal static partial class RankGpu
             int[] X, int[] Offsets, int[] Terms, byte[] Rhs, int[] OrigFibreScore, bool InputKnownFeasible,
             bool CleanGuard = false, int[]? EvalBasis = null);
 
+        [SkipLocalsInit]
         internal static ModePrepared PrepareModeSystem(int[] x, int p, int axis, int seed, int trials,
             bool inputKnownFeasible = false, bool cleanGuard = false, int[]? evalBasis = null)
         {
             int rank = x.Length / Width;
             int keep = Math.Min(trials, PrimeTopKeep);
-            var offsets = new int[rank + 1];
-            Span<int> inv = stackalloc int[Math.Max(16, p)];
-            for (int v = 1; v < p; v++)
-                inv[v] = Reciprocal(v, p);
+            var offsets = GC.AllocateUninitializedArray<int>(rank + 1);
+            offsets[0] = 0;
             int b = 16 * ((axis + 1) % 3), c = 16 * ((axis + 2) % 3);
-            int totalNz = 0;
+
+            if (PrimeFieldSimd.IsSmallPrime(p))
+            {
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                bool canonical = PrimeFieldSimd.AllInCanonicalRange(x, p);
+                ReadOnlySpan<int> src = canonical ? x : ReducedCoordinates(x, p);
+
+                InlineBuf64<ushort> masksBBuf = default, masksCBuf = default;
+                Span<ushort> masksB = rank <= 64 ? masksBBuf : new ushort[rank];
+                Span<ushort> masksC = rank <= 64 ? masksCBuf : new ushort[rank];
+                int totalNz = 0;
+                for (int t = 0; t < rank; t++)
+                {
+                    int row = t * Width;
+                    uint mb = PrimeFieldSimd.NonZeroMask16(src.Slice(row + b, 16));
+                    uint mc = PrimeFieldSimd.NonZeroMask16(src.Slice(row + c, 16));
+                    masksB[t] = (ushort)mb;
+                    masksC[t] = (ushort)mc;
+                    totalNz += BitOperations.PopCount(mb) * BitOperations.PopCount(mc);
+                }
+
+                var terms = totalNz == 0 ? [] : GC.AllocateUninitializedArray<int>(totalNz);
+                ushort[] mulInv = tbl.MulAndInvPacked;
+                int k = 0;
+                for (int t = 0; t < rank; t++)
+                {
+                    int bOff = t * Width + b, cOff = t * Width + c;
+                    uint mcBase = masksC[t];
+                    if (mcBase != 0)
+                    {
+                        for (uint mb = masksB[t]; mb != 0; mb &= mb - 1)
+                        {
+                            int u = BitOperations.TrailingZeroCount(mb);
+                            int xbRow = src[bOff + u] << 4;
+                            int uShift = u << 12;
+                            for (uint mc = mcBase; mc != 0; mc &= mc - 1)
+                            {
+                                int w = BitOperations.TrailingZeroCount(mc);
+                                int packedVI = mulInv[xbRow | src[cOff + w]];
+                                if (packedVI != 0)
+                                    terms[k++] = uShift | (w << 8) | packedVI;
+                            }
+                        }
+                    }
+                    offsets[t + 1] = k;
+                }
+                if (k < terms.Length)
+                    Array.Resize(ref terms, k);
+
+                var rhs = GC.AllocateUninitializedArray<byte>(4096);
+                var origFibreScore = GC.AllocateUninitializedArray<int>(16);
+                FieldResidualBytesForAxis(src, p, axis, rhs, origFibreScore);
+                return new(p, rank, axis, trials, keep, (uint)seed, x, offsets, terms, rhs, origFibreScore,
+                    inputKnownFeasible, cleanGuard, evalBasis);
+            }
+
+            return PrepareModeSystemGeneral(x, p, axis, seed, trials, rank, keep, b, c, offsets,
+                inputKnownFeasible, cleanGuard, evalBasis);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static ModePrepared PrepareModeSystemGeneral(int[] x, int p, int axis, int seed, int trials,
+            int rank, int keep, int b, int c, int[] offsets, bool inputKnownFeasible, bool cleanGuard, int[]? evalBasis)
+        {
+            int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
+            int[]? invArr = cachedInv is null ? new int[p] : null;
+            if (invArr is not null)
+                for (int v = 1; v < p; v++)
+                    invArr[v] = Reciprocal(v, p);
+            ReadOnlySpan<int> inv = cachedInv ?? invArr!;
+
+            int totalNzL = 0;
             for (int t = 0; t < rank; t++)
             {
                 int nzB = 0, nzC = 0;
@@ -69,10 +142,10 @@ internal static partial class RankGpu
                     if (x[t * Width + c + u] != 0)
                         nzC++;
                 }
-                totalNz += nzB * nzC;
+                totalNzL += nzB * nzC;
             }
-            var terms = new int[totalNz];
-            int k = 0;
+            var termsL = new int[totalNzL];
+            int kL = 0;
             for (int t = 0; t < rank; t++)
             {
                 int bOff = t * Width + b, cOff = t * Width + c;
@@ -89,51 +162,19 @@ internal static partial class RankGpu
                             continue;
                         int v = xb * xc % p;
                         if (v != 0)
-                            terms[k++] = ((hBase | w) << 8) | (v << 4) | inv[v];
+                            termsL[kL++] = ((hBase | w) << 8) | (v << 4) | inv[v];
                     }
                 }
-                offsets[t + 1] = k;
+                offsets[t + 1] = kL;
             }
-            if (k < terms.Length)
-                Array.Resize(ref terms, k);
-            var rhs = new byte[4096];
-            var origFibreScore = new int[16];
-            if (p > 15)
-            {
-                // Packed entries reserve four bits for each coefficient and inverse.
-                // Compute the RHS independently when a larger field is inspected.
-                Span<int> residual = stackalloc int[4096];
-                FieldResidual(x, p, residual);
-                for (int i = 0; i < 16; i++)
-                    for (int h = 0; h < 256; h++)
-                        rhs[256 * i + h] = (byte)residual[Index47(axis, i, h)];
-            }
-            else
-            {
-                // The trace target is invariant under cyclic shifts. Use the already packed
-                // pairs to accumulate each sparse product directly in the selected layout.
-                foreach (int index in TargetMonomialIds)
-                    rhs[index] = 1;
-                for (int t = 0; t < rank; t++)
-                {
-                    int start = t * Width + axis * 16;
-                    for (int i = 0; i < 16; i++)
-                    {
-                        int value = x[start + i];
-                        if (value == 0)
-                            continue;
-                        for (int j = offsets[t]; j < offsets[t + 1]; j++)
-                        {
-                            int pair = terms[j];
-                            int index = (i << 8) | (pair >> 8);
-                            rhs[index] = (byte)Mod(rhs[index] - value * ((pair >> 4) & 15), p);
-                        }
-                    }
-                }
-            }
-            for (int i = 0; i < 16; i++)
-                origFibreScore[i] = 256 - rhs.AsSpan(i << 8, 256).Count((byte)0);
-            return new(p, rank, axis, trials, keep, (uint)seed, x, offsets, terms, rhs, origFibreScore,
+            if (kL < termsL.Length)
+                Array.Resize(ref termsL, kL);
+            var rhsL = GC.AllocateUninitializedArray<byte>(4096);
+            var origFibreScoreL = GC.AllocateUninitializedArray<int>(16);
+            // Packed entries reserve four bits for each coefficient and inverse.
+            // Compute the RHS independently when a larger field is inspected.
+            FieldResidualBytesForAxis(x, p, axis, rhsL, origFibreScoreL);
+            return new(p, rank, axis, trials, keep, (uint)seed, x, offsets, termsL, rhsL, origFibreScoreL,
                 inputKnownFeasible, cleanGuard, evalBasis);
         }
 
@@ -186,9 +227,15 @@ internal static partial class RankGpu
             if (prep.CleanGuard && absorb && (prep.InputKnownFeasible || FullFeasible(x, p)))
             {
                 bool idBasis = prep.EvalBasis is not { Length: 48 } || IsIdentityFrame48(prep.EvalBasis);
-                Span<int> inv = stackalloc int[p];
-                for (int v = 1; v < p; v++)
-                    inv[v] = Reciprocal(v, p);
+                int[]? cachedInvC = PrimeFieldSimd.TryGetInverseTable(p);
+                Span<int> invBufC = cachedInvC is null ? (p <= 512 ? stackalloc int[p] : new int[p]) : default;
+                if (cachedInvC is null)
+                {
+                    invBufC[0] = 0;
+                    for (int v = 1; v < p; v++)
+                        invBufC[v] = Reciprocal(v, p);
+                }
+                ReadOnlySpan<int> inv = cachedInvC is not null ? cachedInvC : invBufC;
                 bool initClean4 = true;
                 for (int b = 0; b < 216; b++)
                     if (!IsBlockClean4Law(x, p, b, inv))
@@ -430,9 +477,25 @@ internal static partial class RankGpu
             {
                 anyNonZero = false;
                 int h = 0;
+                int axisFibre = 16 * ax + fibre;
+                if (mod >= 2 && mod <= PrimeFieldSimd.MaxSmallModulus)
+                {
+                    byte[] modP = PrimeFieldSimd.GetSmallTable(mod).ModP;
+                    for (int t = 0; t < r; t++)
+                    {
+                        int sum = src[Width * t + axisFibre] + dBuf[off + t];
+                        int v = (uint)sum < 256u ? modP[sum] : Mod(sum, mod);
+                        if (v != 0)
+                        {
+                            anyNonZero = true;
+                            h += Math.Min(v, mod - v);
+                        }
+                    }
+                    return h;
+                }
                 for (int t = 0; t < r; t++)
                 {
-                    int v = (src[Width * t + 16 * ax + fibre] + dBuf[off + t]) % mod;
+                    int v = Mod(src[Width * t + axisFibre] + dBuf[off + t], mod);
                     if (v != 0)
                     {
                         anyNonZero = true;

@@ -74,15 +74,51 @@ internal static partial class LiveSchedule
                 {
                     double length = Math.Sqrt(Dot(x, a, x, a));
                     scale[a / 16] = length / w;
-                    for (int i = a; i < a + 16; i++)
-                        unit[i] = x[i] / length;
+                    double invLen = 1 / length;
+                    var src = x.AsSpan(a, 16);
+                    var dst = unit.AsSpan(a, 16);
+                    if (Vector512.IsHardwareAccelerated)
+                    {
+                        var vs = MemoryMarshal.Cast<double, Vector512<double>>(src);
+                        var vd = MemoryMarshal.Cast<double, Vector512<double>>(dst);
+                        var vl = Vector512.Create(invLen);
+                        vd[0] = vs[0] * vl;
+                        vd[1] = vs[1] * vl;
+                    }
+                    else if (Vector256.IsHardwareAccelerated)
+                    {
+                        var vs = MemoryMarshal.Cast<double, Vector256<double>>(src);
+                        var vd = MemoryMarshal.Cast<double, Vector256<double>>(dst);
+                        var vl = Vector256.Create(invLen);
+                        vd[0] = vs[0] * vl;
+                        vd[1] = vs[1] * vl;
+                        vd[2] = vs[2] * vl;
+                        vd[3] = vs[3] * vl;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < 16; i++)
+                            dst[i] = src[i] * invLen;
+                    }
                 }
             }
+
+            // Gram matrix is symmetric: compute only upper triangle (i <= j) for 2x fewer dot products.
             var terms = MemoryMarshal.Cast<double, Term>(unit.AsSpan());
-            int q = 0;
-            foreach (ref readonly Term left in terms)
-                foreach (ref readonly Term right in terms)
-                    gram[q++] = new(left.A.Dot(right.A), left.B.Dot(right.B), left.C.Dot(right.C));
+            int n = terms.Length;
+            for (int i = 0; i < n; i++)
+            {
+                ref readonly Term left = ref terms[i];
+                int rowI = i * n;
+                gram[rowI + i] = new(left.A.Dot(left.A), left.B.Dot(left.B), left.C.Dot(left.C));
+                for (int j = i + 1; j < n; j++)
+                {
+                    ref readonly Term right = ref terms[j];
+                    var c = new Coefficients(left.A.Dot(right.A), left.B.Dot(right.B), left.C.Dot(right.C));
+                    gram[rowI + j] = c;
+                    gram[j * n + i] = c;
+                }
+            }
         }
 
         private void Adjoint(double[] tensor, double[] result)
@@ -102,8 +138,9 @@ internal static partial class LiveSchedule
                     for (int i = 0; i < 16; i++)
                     {
                         double y = 0;
+                        int rowOff = i << 4;
                         for (int j = 0; j < 16; j++)
-                            y += unit[b + j] * rows[16 * i + j].Dot(leg);
+                            y += unit[b + j] * rows[rowOff + j].Dot(leg);
                         result[k + 16 * m + i] = y;
                     }
                 }
@@ -111,12 +148,73 @@ internal static partial class LiveSchedule
 
         // J'J p by pairwise contractions. Same-mode blocks are scalar
         // identities and cross-mode blocks are outer products.
+        // On AVX-512, keeps both left term and running sum in 12 ZMM registers (zero stack spills).
         private void Normal(double[] p, double[] y)
         {
+            if (Vector512.IsHardwareAccelerated)
+            {
+                int n = search.Rank;
+                var uVec = MemoryMarshal.Cast<double, Vector512<double>>(unit.AsSpan())[..(n * 6)];
+                var dVec = MemoryMarshal.Cast<double, Vector512<double>>(p.AsSpan())[..(n * 6)];
+                var yVec = MemoryMarshal.Cast<double, Vector512<double>>(y.AsSpan())[..(n * 6)];
+                int q = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int i6 = i * 6;
+                    var lA0 = uVec[i6];
+                    var lA1 = uVec[i6 + 1];
+                    var lB0 = uVec[i6 + 2];
+                    var lB1 = uVec[i6 + 3];
+                    var lC0 = uVec[i6 + 4];
+                    var lC1 = uVec[i6 + 5];
+                    var sA0 = Vector512<double>.Zero;
+                    var sA1 = Vector512<double>.Zero;
+                    var sB0 = Vector512<double>.Zero;
+                    var sB1 = Vector512<double>.Zero;
+                    var sC0 = Vector512<double>.Zero;
+                    var sC1 = Vector512<double>.Zero;
+                    for (int j = 0, j6 = 0; j < n; j++, j6 += 6)
+                    {
+                        var (a, b, c) = gram[q++];
+                        var dA0 = dVec[j6];
+                        var dA1 = dVec[j6 + 1];
+                        var dB0 = dVec[j6 + 2];
+                        var dB1 = dVec[j6 + 3];
+                        var dC0 = dVec[j6 + 4];
+                        var dC1 = dVec[j6 + 5];
+                        double u = Vector512.Sum(Fma512(lA0, dA0, lA1 * dA1));
+                        double v = Vector512.Sum(Fma512(lB0, dB0, lB1 * dB1));
+                        double w = Vector512.Sum(Fma512(lC0, dC0, lC1 * dC1));
+
+                        var bc = Vector512.Create(b * c);
+                        var kA = Vector512.Create(v * c + w * b);
+                        sA0 = Fma512(uVec[j6], kA, Fma512(dA0, bc, sA0));
+                        sA1 = Fma512(uVec[j6 + 1], kA, Fma512(dA1, bc, sA1));
+
+                        var ca = Vector512.Create(c * a);
+                        var kB = Vector512.Create(u * c + w * a);
+                        sB0 = Fma512(uVec[j6 + 2], kB, Fma512(dB0, ca, sB0));
+                        sB1 = Fma512(uVec[j6 + 3], kB, Fma512(dB1, ca, sB1));
+
+                        var ab = Vector512.Create(a * b);
+                        var kC = Vector512.Create(u * b + v * a);
+                        sC0 = Fma512(uVec[j6 + 4], kC, Fma512(dC0, ab, sC0));
+                        sC1 = Fma512(uVec[j6 + 5], kC, Fma512(dC1, ab, sC1));
+                    }
+                    yVec[i6] = sA0;
+                    yVec[i6 + 1] = sA1;
+                    yVec[i6 + 2] = sB0;
+                    yVec[i6 + 3] = sB1;
+                    yVec[i6 + 4] = sC0;
+                    yVec[i6 + 5] = sC1;
+                }
+                return;
+            }
+
             var units = MemoryMarshal.Cast<double, Term>(unit.AsSpan());
             var directions = MemoryMarshal.Cast<double, Term>(p.AsSpan());
             var result = MemoryMarshal.Cast<double, Term>(y.AsSpan());
-            int q = 0;
+            int qi = 0;
             for (int i = 0; i < units.Length; i++)
             {
                 ref readonly Term left = ref units[i];
@@ -125,7 +223,7 @@ internal static partial class LiveSchedule
                 {
                     ref readonly Term d = ref directions[j];
                     ref readonly Term right = ref units[j];
-                    var (a, b, c) = gram[q++];
+                    var (a, b, c) = gram[qi++];
                     double u = left.A.Dot(d.A);
                     double v = left.B.Dot(d.B);
                     double w = left.C.Dot(d.C);
@@ -167,10 +265,11 @@ internal static partial class LiveSchedule
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal void Add(in Leg x, double factor)
             {
-                v0 += factor * x.v0;
-                v1 += factor * x.v1;
-                v2 += factor * x.v2;
-                v3 += factor * x.v3;
+                var vf = Vector256.Create(factor);
+                v0 = Fma256(x.v0, vf, v0);
+                v1 = Fma256(x.v1, vf, v1);
+                v2 = Fma256(x.v2, vf, v2);
+                v3 = Fma256(x.v3, vf, v3);
             }
         }
 
@@ -191,38 +290,117 @@ internal static partial class LiveSchedule
             double rr = Inner(r, r), stop = rr * 1e-14;
             if (!(rr > 0) || !double.IsFinite(rr))
                 return false;
-            // Each working vector has 48 doubles per term, so every slice is full.
-            var residuals = MemoryMarshal.Cast<double, Vector512<double>>(r.AsSpan());
-            var directions = MemoryMarshal.Cast<double, Vector512<double>>(direction.AsSpan());
-            var products = MemoryMarshal.Cast<double, Vector512<double>>(product.AsSpan());
-            var steps = MemoryMarshal.Cast<double, Vector512<double>>(step.AsSpan());
+            int len = r.Length;
             for (int it = 0; it < cg && rr > stop; it++)
             {
                 if (search.Expired)
                     return false;
                 Normal(direction, product);
                 double alpha = rr / (Inner(direction, product) + damping * Inner(direction, direction));
-                for (int i = 0; i < residuals.Length; i++)
-                {
-                    var d = directions[i];
-                    steps[i] += alpha * d;
-                    residuals[i] -= alpha * (products[i] + damping * d);
-                }
+                UpdateStepAndResidual(alpha, damping, len);
                 double next = Inner(r, r);
                 double beta = next / rr;
-                for (int i = 0; i < residuals.Length; i++)
-                    directions[i] = residuals[i] + beta * directions[i];
+                UpdateDirection(beta, len);
                 rr = next;
             }
             return true;
+        }
+
+        private void UpdateStepAndResidual(double alpha, double damp, int len)
+        {
+            if (Vector512.IsHardwareAccelerated)
+            {
+                int vLen = len >> 3;
+                var vr = MemoryMarshal.Cast<double, Vector512<double>>(r.AsSpan())[..vLen];
+                var vd = MemoryMarshal.Cast<double, Vector512<double>>(direction.AsSpan())[..vLen];
+                var vp = MemoryMarshal.Cast<double, Vector512<double>>(product.AsSpan())[..vLen];
+                var vs = MemoryMarshal.Cast<double, Vector512<double>>(step.AsSpan())[..vLen];
+                var va = Vector512.Create(alpha);
+                var vna = Vector512.Create(-alpha);
+                var vdm = Vector512.Create(damp);
+                for (int i = 0; i < vLen; i++)
+                {
+                    var d = vd[i];
+                    vs[i] = Fma512(va, d, vs[i]);
+                    vr[i] = Fma512(vna, Fma512(vdm, d, vp[i]), vr[i]);
+                }
+                return;
+            }
+            if (Vector256.IsHardwareAccelerated)
+            {
+                int vLen = len >> 2;
+                var vr = MemoryMarshal.Cast<double, Vector256<double>>(r.AsSpan())[..vLen];
+                var vd = MemoryMarshal.Cast<double, Vector256<double>>(direction.AsSpan())[..vLen];
+                var vp = MemoryMarshal.Cast<double, Vector256<double>>(product.AsSpan())[..vLen];
+                var vs = MemoryMarshal.Cast<double, Vector256<double>>(step.AsSpan())[..vLen];
+                var va = Vector256.Create(alpha);
+                var vna = Vector256.Create(-alpha);
+                var vdm = Vector256.Create(damp);
+                for (int i = 0; i < vLen; i++)
+                {
+                    var d = vd[i];
+                    vs[i] = Fma256(va, d, vs[i]);
+                    vr[i] = Fma256(vna, Fma256(vdm, d, vp[i]), vr[i]);
+                }
+                return;
+            }
+            for (int i = 0; i < len; i++)
+            {
+                double d = direction[i];
+                step[i] += alpha * d;
+                r[i] -= alpha * (product[i] + damp * d);
+            }
+        }
+
+        private void UpdateDirection(double beta, int len)
+        {
+            if (Vector512.IsHardwareAccelerated)
+            {
+                int vLen = len >> 3;
+                var vr = MemoryMarshal.Cast<double, Vector512<double>>(r.AsSpan())[..vLen];
+                var vd = MemoryMarshal.Cast<double, Vector512<double>>(direction.AsSpan())[..vLen];
+                var vb = Vector512.Create(beta);
+                for (int i = 0; i < vLen; i++)
+                    vd[i] = Fma512(vb, vd[i], vr[i]);
+                return;
+            }
+            if (Vector256.IsHardwareAccelerated)
+            {
+                int vLen = len >> 2;
+                var vr = MemoryMarshal.Cast<double, Vector256<double>>(r.AsSpan())[..vLen];
+                var vd = MemoryMarshal.Cast<double, Vector256<double>>(direction.AsSpan())[..vLen];
+                var vb = Vector256.Create(beta);
+                for (int i = 0; i < vLen; i++)
+                    vd[i] = Fma256(vb, vd[i], vr[i]);
+                return;
+            }
+            for (int i = 0; i < len; i++)
+                direction[i] = r[i] + beta * direction[i];
         }
 
         private bool Advance(double[] x, double[] goal, double[]? increment, int cg)
         {
             Prepare(x);
             Map(x, residual);
-            for (int i = 0; i < residual.Length; i++)
-                residual[i] = goal[i] - residual[i];
+            if (Vector512.IsHardwareAccelerated)
+            {
+                var vg = MemoryMarshal.Cast<double, Vector512<double>>(goal.AsSpan())[..512];
+                var vr = MemoryMarshal.Cast<double, Vector512<double>>(residual.AsSpan())[..512];
+                for (int i = 0; i < 512; i++)
+                    vr[i] = vg[i] - vr[i];
+            }
+            else if (Vector256.IsHardwareAccelerated)
+            {
+                var vg = MemoryMarshal.Cast<double, Vector256<double>>(goal.AsSpan())[..1024];
+                var vr = MemoryMarshal.Cast<double, Vector256<double>>(residual.AsSpan())[..1024];
+                for (int i = 0; i < 1024; i++)
+                    vr[i] = vg[i] - vr[i];
+            }
+            else
+            {
+                for (int i = 0; i < residual.Length; i++)
+                    residual[i] = goal[i] - residual[i];
+            }
             Adjoint(residual, gradient);
             if (increment == null)
                 gradient.CopyTo(r, 0);
@@ -238,8 +416,25 @@ internal static partial class LiveSchedule
                 double expected = f * (slope - f * curvature);
                 if (!(expected > 0))
                     continue;
-                for (int i = 0; i < x.Length; i++)
-                    trial[i] = x[i] + f * scale[i / 16] * step[i];
+                int legCount = scale.Length;
+                if (Vector512.IsHardwareAccelerated)
+                {
+                    var vx = MemoryMarshal.Cast<double, Vector512<double>>(x.AsSpan())[..(legCount * 2)];
+                    var vs = MemoryMarshal.Cast<double, Vector512<double>>(step.AsSpan())[..(legCount * 2)];
+                    var vt = MemoryMarshal.Cast<double, Vector512<double>>(trial.AsSpan())[..(legCount * 2)];
+                    for (int leg = 0; leg < legCount; leg++)
+                    {
+                        var fs = Vector512.Create(f * scale[leg]);
+                        int idx = leg << 1;
+                        vt[idx] = Fma512(fs, vs[idx], vx[idx]);
+                        vt[idx + 1] = Fma512(fs, vs[idx + 1], vx[idx + 1]);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < x.Length; i++)
+                        trial[i] = x[i] + f * scale[i >> 4] * step[i];
+                }
                 double gain = (loss - search.TrialLoss(trial, goal)) / expected;
                 if (gain > .01)
                 {

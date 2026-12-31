@@ -16,6 +16,10 @@ public sealed class PrimeArithmeticTests
     [InlineData(40, 11, false)]
     [InlineData(46, 13, false)]
     [InlineData(64, 13, false)]
+    [InlineData(30, 14, false)]
+    [InlineData(64, 14, false)]
+    [InlineData(30, 15, false)]
+    [InlineData(64, 15, false)]
     [InlineData(64, 17, false)]
     [InlineData(64, 256, false)]
     [InlineData(65, 11, false)]
@@ -38,6 +42,32 @@ public sealed class PrimeArithmeticTests
         Assert.Equal(expected, destination);
         Assert.Equal(expected, RankGpu.FieldResidual(factors, modulus));
         Assert.Equal(expected.Count(v => v != 0), RankGpu.CountFieldErrors(factors, modulus));
+    }
+
+    /// <summary>Worst-case all-(p-1) products at moduli 13..15 must not overflow the 16-bit residual accumulator.</summary>
+    [Theory]
+    [InlineData(38, 13)]
+    [InlineData(30, 14)]
+    [InlineData(24, 15)]
+    [InlineData(30, 15)]
+    [InlineData(64, 15)]
+    public void SmallModulusAllMaxCoefficientsDoNotOverflowResidualAccumulator(int rank, int modulus)
+    {
+        int[] factors = new int[48 * rank];
+        Array.Fill(factors, modulus - 1);
+        int[] expected = ScalarResidual(factors, modulus);
+        int expectedErrors = expected.Count(v => v != 0);
+        if (rank == 30 && modulus == 15)
+            Assert.Equal(64, expectedErrors);
+
+        int[] actual = RankGpu.FieldResidual(factors, modulus);
+        Assert.Equal(expected, actual);
+        Assert.Equal(expectedErrors, RankGpu.CountFieldErrors(factors, modulus));
+
+        byte[] bytes = new byte[4096];
+        RankGpu.FieldResidualBytes(factors, modulus, bytes);
+        for (int i = 0; i < 4096; i++)
+            Assert.Equal((byte)expected[i], bytes[i]);
     }
 
     /// <summary>Checks every fibre and each block gate on clean and damaged inputs.</summary>

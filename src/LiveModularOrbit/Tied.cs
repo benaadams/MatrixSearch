@@ -8,7 +8,9 @@ internal static partial class RankGpu
         {
             private readonly int p;
             private readonly int[] starts;
+            private readonly int[] blockStarts;
             private readonly int[][][] blocks;
+            private readonly Func<int[], bool> eligible;
 
             internal TiedPlan(string name, int prime, int rank = 0)
             {
@@ -26,45 +28,14 @@ internal static partial class RankGpu
                 starts = new int[ids.Length + 1];
                 for (int i = 0; i < ids.Length; i++)
                     starts[i + 1] = starts[i] + blocks[i][0].Length;
+                blockStarts = starts[..^1];
+                eligible = Eligible;
             }
 
-            private int MatrixRank(ReadOnlySpan<int> x)
-            {
-                Span<int> m = stackalloc int[16];
-                x.CopyTo(m);
-                int rank = 0;
-                for (int c = 0; c < 4; c++)
-                {
-                    int i = rank;
-                    while (i < 4 && m[4 * i + c] == 0)
-                        i++;
-                    if (i == 4)
-                        continue;
-                    for (int j = c; j < 4; j++)
-                        (m[4 * i + j], m[4 * rank + j]) = (m[4 * rank + j], m[4 * i + j]);
-                    for (i = rank + 1; i < 4; i++)
-                    {
-                        int v = m[4 * i + c];
-                        for (int j = c + 1; j < 4; j++)
-                            m[4 * i + j] = Mod(m[4 * i + j] * m[4 * rank + c] - v * m[4 * rank + j], p);
-                    }
-                    rank++;
-                }
-                return rank;
-            }
-
-            internal bool Eligible(int[] x)
-            {
-                for (int leg = 0; leg < 3; leg++)
-                {
-                    int sum = 0;
-                    for (int j = leg * 16; j < x.Length && sum < 64; j += 48)
-                        sum += MatrixRank(x.AsSpan(j, 16));
-                    if (sum < 64)
-                        return false;
-                }
-                return true;
-            }
+            internal bool Eligible(int[] x) =>
+                LiveState.AxisMatrixRankSum(x, 0, p) >= 64 &&
+                LiveState.AxisMatrixRankSum(x, 1, p) >= 64 &&
+                LiveState.AxisMatrixRankSum(x, 2, p) >= 64;
 
             internal int[] Draw(Random rng)
             {
@@ -97,15 +68,19 @@ internal static partial class RankGpu
             internal (int[] X, int Errors, float Ms) Solve(int[] x, int seed, int trials)
             {
                 var rng = new Random(seed);
-                int[] axes = blocks.Select(_ => rng.Next(3)).ToArray();
-                return JointStep(x, p, starts[..^1], axes, null, seed, trials, blocks, Eligible, maxDistinct: 256);
+                int[] axes = new int[blocks.Length];
+                for (int i = 0; i < axes.Length; i++)
+                    axes[i] = rng.Next(3);
+                return JointStep(x, p, blockStarts, axes, null, seed, trials, blocks, eligible, maxDistinct: 256);
             }
 
             internal JointPrepared Prepare(int[] x, int seed, int trials, TiedColumnWorkspace? workspace = null)
             {
                 var rng = new Random(seed);
-                int[] axes = blocks.Select(_ => rng.Next(3)).ToArray();
-                return PrepareJoint(x, p, starts[..^1], axes, null, seed, trials, blocks, Eligible, maxDistinct: 128, workspace: workspace);
+                int[] axes = workspace is not null ? workspace.EnsureAxes(blocks.Length) : new int[blocks.Length];
+                for (int i = 0; i < axes.Length; i++)
+                    axes[i] = rng.Next(3);
+                return PrepareJoint(x, p, blockStarts, axes, null, seed, trials, blocks, eligible, maxDistinct: 128, workspace: workspace);
             }
         }
     }

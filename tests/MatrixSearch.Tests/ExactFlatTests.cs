@@ -422,6 +422,46 @@ public sealed class ExactFlatTests
         }
     }
 
+    /// <summary>
+    /// Noncanonical signed or unreduced leg entries must be normalized before lookup so ExactFlat
+    /// never skips negative entries or emits a false zero-goal lower-rank repair.
+    /// </summary>
+    [Fact]
+    public void NoncanonicalNegatedLegsRebuildExactIdentityInsteadOfFalseLowerRank()
+    {
+        const int p = 7;
+        int[] formula = LoadExactRank48Mod(p);
+        Assert.Equal(0, CountFieldErrors(formula, p));
+
+        // Negate both U and V of product 0, preserving the exact bilinear identity mod 7.
+        int[] negated = (int[])formula.Clone();
+        for (int i = 0; i < 32; i++)
+            negated[i] = -negated[i];
+        Assert.Equal(0, CountFieldErrors(negated, p));
+
+        var verdict = RankGpu.LiveState.DecideExactFlat(negated, 1UL, p, out int[]? repair);
+        Assert.Equal(RankGpu.LiveState.FlatVerdict.Live, verdict);
+        Assert.NotNull(repair);
+        Assert.Equal(48, repair!.Length / 48);
+        Assert.Equal(0, CountFieldErrors(repair, p));
+
+        // Unreduced positive representatives (>= p) on product 0 must likewise rebuild cleanly.
+        int[] shifted = (int[])formula.Clone();
+        for (int i = 0; i < 48; i++)
+            shifted[i] += p;
+        var shiftedVerdict = RankGpu.LiveState.DecideExactFlat(shifted, 1UL, p, out int[]? shiftedRepair);
+        Assert.Equal(RankGpu.LiveState.FlatVerdict.Live, shiftedVerdict);
+        Assert.NotNull(shiftedRepair);
+        Assert.Equal(48, shiftedRepair!.Length / 48);
+        Assert.Equal(0, CountFieldErrors(shiftedRepair, p));
+
+        // Verify paired absorption also handles noncanonical negative entries without failing.
+        int[] damaged = (int[])negated.Clone();
+        damaged[48] = -((damaged[48] + 1) % p);
+        var (refilled, errors, _) = RankGpu.LiveState.AbsorbAndRefill(damaged, p);
+        Assert.Equal(CountFieldErrors(refilled, p), errors);
+    }
+
     /// <summary>The product alpha (x) e_r (x) e_r with mode-0 leg alpha in the plane of coordinates 0 and 1.</summary>
     private static int[] Diagonal(int[] alpha, int r, int p) => Term(alpha.Select(a => Mod(a, p)).ToArray(), Unit(r), Unit(r));
 

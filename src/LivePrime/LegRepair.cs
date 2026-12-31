@@ -1,20 +1,83 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
     {
         // Select the first independent legs in the requested order. The remaining
         // products can be edited without disturbing the current span.
+        [SkipLocalsInit]
         private static void SelectLegPivots(ReadOnlySpan<int> factors, int p, int axis,
             ReadOnlySpan<int> order, Span<bool> isPivot)
         {
+            isPivot.Clear();
+            if (PrimeFieldSimd.IsSmallPrime(p) && PrimeFieldSimd.AllInCanonicalRange(factors, p))
+            {
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                InlineBuf256<byte> basisBuf = default;
+                Span<byte> basisB = basisBuf;
+                ref byte basisRef = ref MemoryMarshal.GetReference(basisB);
+                int axisOff = axis << 4;
+                uint basisMask = 0;
+                int rankB = 0;
+                if (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported)
+                {
+                    var mod128 = tbl.Mod128;
+                    ref var mulLutRef = ref MemoryMarshal.GetArrayDataReference(tbl.MulLut128);
+                    ref var negMulLutRef = ref MemoryMarshal.GetArrayDataReference(tbl.NegMulLut128);
+                    ref byte invRef = ref MemoryMarshal.GetArrayDataReference(tbl.Inv);
+                    for (int i = 0; i < order.Length; i++)
+                    {
+                        int term = order[i];
+                        var col = PrimeFieldSimd.PackLeg16ToBytes(ref MemoryMarshal.GetReference(factors.Slice(Width * term + axisOff, 16)));
+                        if (!PrimeFieldSimd.TryInsertColumn16ModSmall(col, ref basisRef, ref basisMask,
+                                mod128, ref mulLutRef, ref negMulLutRef, ref invRef,
+                                skipStoreOnLast: true, rankB, 16))
+                            continue;
+                        isPivot[term] = true;
+                        if (++rankB == 16)
+                            return;
+                    }
+                    return;
+                }
+                InlineBuf16<byte> colBufInline = default;
+                Span<byte> colBuf = colBufInline;
+                ref byte colRef = ref MemoryMarshal.GetReference(colBuf);
+                for (int i = 0; i < order.Length; i++)
+                {
+                    int term = order[i];
+                    var src = factors.Slice(Width * term + axisOff, 16);
+                    uint nz = 0;
+                    for (int j = 0; j < 16; j++)
+                    {
+                        byte v = (byte)src[j];
+                        colBuf[j] = v;
+                        if (v != 0)
+                            nz |= 1u << j;
+                    }
+                    if (!PrimeFieldSimd.TryInsertColumn16ModSmallScalar(ref colRef, nz, ref basisRef, ref basisMask, tbl,
+                            skipStoreOnLast: true, rankB, 16))
+                        continue;
+                    isPivot[term] = true;
+                    if (++rankB == 16)
+                        return;
+                }
+                return;
+            }
+
             Span<int> basis = stackalloc int[16 * 16];
             Span<int> pivots = stackalloc int[16];
             Span<int> row = stackalloc int[16];
-            isPivot.Clear();
             int rank = 0;
             foreach (int term in order)
             {
-                factors.Slice(Width * term + 16 * axis, 16).CopyTo(row);
+                var src = factors.Slice(Width * term + 16 * axis, 16);
+                for (int j = 0; j < 16; j++)
+                    row[j] = Mod(src[j], p);
                 for (int j = 0; j < rank; j++)
                     EliminatePair(row, basis.Slice(j * 16, 16), pivots[j], p);
                 int pivot = row.IndexOfAnyExcept(0);
@@ -24,12 +87,13 @@ internal static partial class RankGpu
                 pivots[rank] = pivot;
                 int inv = Reciprocal(row[pivot], p);
                 for (int j = pivot; j < 16; j++)
-                    basis[16 * rank + j] = row[j] * inv % p;
+                    basis[16 * rank + j] = (int)((long)row[j] * inv % p);
                 if (++rank == 16)
                     return;
             }
         }
 
+        [SkipLocalsInit]
         private static bool RestoreLegSpan(int[] y, int p, int axis, Span<int> residual, ReadOnlySpan<int> inverse)
         {
             Span<bool> occupied = stackalloc bool[16];
@@ -39,12 +103,16 @@ internal static partial class RankGpu
 
             int n = y.Length / Width;
             int b = (axis + 1) % 3, c = (axis + 2) % 3;
-            Span<int> order = n <= 64 ? stackalloc int[n] : new int[n];
-            Span<bool> pivot = n <= 64 ? stackalloc bool[n] : new bool[n];
+            InlineBuf64<int> orderBuf = default;
+            InlineBuf64<bool> pivotBuf = default;
+            Span<int> order = n <= 64 ? ((Span<int>)orderBuf)[..n] : new int[n];
+            Span<bool> pivot = n <= 64 ? ((Span<bool>)pivotBuf)[..n] : new bool[n];
+            ReadOnlySpan<int> ySpan = y;
             for (int t = 0; t < n; t++)
             {
-                int left = 16 - y.AsSpan(Width * t + 16 * b, 16).Count(0);
-                int right = 16 - y.AsSpan(Width * t + 16 * c, 16).Count(0);
+                int row = Width * t;
+                int left = BitOperations.PopCount(PrimeFieldSimd.AnyNonZeroMask16(ySpan.Slice(row + (b << 4), 16)));
+                int right = BitOperations.PopCount(PrimeFieldSimd.AnyNonZeroMask16(ySpan.Slice(row + (c << 4), 16)));
                 // Include the term index to preserve the ordering of equal weights.
                 order[t] = (256 - left * right) * n + t;
             }
@@ -88,6 +156,7 @@ internal static partial class RankGpu
                 key %= n;
         }
 
+        [SkipLocalsInit]
         private static bool RestoreRankSum(int[] y, int p, int axis, Span<int> residual, ReadOnlySpan<int> inverse)
         {
             int need = 64 - AxisMatrixRankSum(y, axis, p);
@@ -146,7 +215,7 @@ internal static partial class RankGpu
                     {
                         if (column / 4 == first / 4 || column % 4 == first % 4)
                             continue;
-                        var (score, delta) = ScoreRankLift(residual, coefficients[..nz], votes, axis, column);
+                        var (score, delta) = ScoreRankLift(residual, coefficients[..nz], votes, axis, column, p);
                         if (score + bonus < bestScore)
                         {
                             bestScore = score + bonus;
@@ -181,16 +250,47 @@ internal static partial class RankGpu
             ReadOnlySpan<int> inverse, Span<(int Cell, int Inverse)> coefficients)
         {
             int count = 0;
+            int a = 3 - b - c;
+            int shiftB = 8 - 4 * ((a + 1) % 3);
+            int shiftC = 8 - 4 * ((a + 2) % 3);
+            if (PrimeFieldSimd.IsSmallPrime(p))
+            {
+                var left = term.Slice(b << 4, 16);
+                var right = term.Slice(c << 4, 16);
+                if (PrimeFieldSimd.AllInCanonicalRange(left, p) && PrimeFieldSimd.AllInCanonicalRange(right, p))
+                {
+                    var tbl = PrimeFieldSimd.GetSmallTable(p);
+                    byte[] mulMod = tbl.MulMod;
+                    byte[] inv = tbl.Inv;
+                    uint maskB = PrimeFieldSimd.NonZeroMask16(left);
+                    uint maskC = PrimeFieldSimd.NonZeroMask16(right);
+                    for (uint mb = maskB; mb != 0; mb &= mb - 1)
+                    {
+                        int j = BitOperations.TrailingZeroCount(mb);
+                        int bRow = left[j] << 4;
+                        int jOff = j << shiftB;
+                        for (uint mc = maskC; mc != 0; mc &= mc - 1)
+                        {
+                            int k = BitOperations.TrailingZeroCount(mc);
+                            int prod = mulMod[bRow | right[k]];
+                            if (prod != 0)
+                                coefficients[count++] = (jOff | (k << shiftC), inv[prod]);
+                        }
+                    }
+                    return count;
+                }
+            }
             for (int j = 0; j < 16; j++)
             {
                 int left = term[16 * b + j];
                 if (left == 0)
                     continue;
+                int jOff = j << shiftB;
                 for (int k = 0; k < 16; k++)
                 {
                     int product = left * term[16 * c + k] % p;
                     if (product != 0)
-                        coefficients[count++] = (Index47(3 - b - c, 0, 16 * j + k), inverse[product]);
+                        coefficients[count++] = (jOff | (k << shiftC), inverse[product]);
                 }
             }
             return count;
@@ -201,20 +301,39 @@ internal static partial class RankGpu
         // An ordinary error costs 4, breaking a target costs 4+12+6 and
         // recovering a target earns 4+12.
         private static (int Score, int Delta) ScoreRankLift(ReadOnlySpan<int> residual,
-            ReadOnlySpan<(int Cell, int Inverse)> coefficients, Span<int> votes, int axis, int column)
+            ReadOnlySpan<(int Cell, int Inverse)> coefficients, Span<int> votes, int axis, int column, int p)
         {
             int offset = column << (8 - 4 * axis);
             votes.Clear();
             int lost = 0;
-            foreach (var (cell, inverse) in coefficients)
+            if (p >= 2 && p <= PrimeFieldSimd.MaxSmallModulus)
             {
-                int id = offset + cell;
-                int error = residual[id];
-                bool target = TargetTensor4[id] != 0;
-                if (error == 0)
-                    lost += target ? 22 : 4;
-                else
-                    votes[error * inverse % votes.Length] += target ? 16 : 4;
+                byte[] mulMod = PrimeFieldSimd.GetSmallTable(p).MulMod;
+                int[] tgt = TargetTensor4;
+                for (int idx = 0; idx < coefficients.Length; idx++)
+                {
+                    var (cell, inv) = coefficients[idx];
+                    int id = offset + cell;
+                    int error = residual[id];
+                    bool target = tgt[id] != 0;
+                    if (error == 0)
+                        lost += target ? 22 : 4;
+                    else
+                        votes[mulMod[(error << 4) | inv]] += target ? 16 : 4;
+                }
+            }
+            else
+            {
+                foreach (var (cell, inverse) in coefficients)
+                {
+                    int id = offset + cell;
+                    int error = residual[id];
+                    bool target = TargetTensor4[id] != 0;
+                    if (error == 0)
+                        lost += target ? 22 : 4;
+                    else
+                        votes[error * inverse % p] += target ? 16 : 4;
+                }
             }
             int best = 1;
             for (int i = 2; i < votes.Length; i++)

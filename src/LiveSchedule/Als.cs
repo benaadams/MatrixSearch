@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
 internal static partial class LiveSchedule
@@ -35,11 +36,47 @@ internal static partial class LiveSchedule
         private readonly double[] lower = new double[search.Rank * search.Rank];
         private readonly double[] rhs = new double[16 * search.Rank];
 
-        // Preserve Learning's reduction order for the trained trajectories.
+        // Preserve Learning's reduction order for the trained trajectories across all ISAs:
+        // ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) where s_k = x[i+k]*y[j+k] + x[i+8+k]*y[j+8+k].
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static double Dot(double[] x, int i, double[] y, int j) =>
-            Vector512.Sum(Vector512.LoadUnsafe(ref x[i]) * Vector512.LoadUnsafe(ref y[j])
-                + Vector512.LoadUnsafe(ref x[i + 8]) * Vector512.LoadUnsafe(ref y[j + 8]));
+        private static double Dot(double[] x, int i, double[] y, int j)
+        {
+            var xs = x.AsSpan(i, 16);
+            var ys = y.AsSpan(j, 16);
+            if (Vector512.IsHardwareAccelerated)
+            {
+                var vx = MemoryMarshal.Cast<double, Vector512<double>>(xs);
+                var vy = MemoryMarshal.Cast<double, Vector512<double>>(ys);
+                return Vector512.Sum(vx[0] * vy[0] + vx[1] * vy[1]);
+            }
+            if (Vector256.IsHardwareAccelerated)
+            {
+                var vx = MemoryMarshal.Cast<double, Vector256<double>>(xs);
+                var vy = MemoryMarshal.Cast<double, Vector256<double>>(ys);
+                return Vector256.Sum(vx[0] * vy[0] + vx[2] * vy[2])
+                    + Vector256.Sum(vx[1] * vy[1] + vx[3] * vy[3]);
+            }
+            if (Vector128.IsHardwareAccelerated)
+            {
+                var vx = MemoryMarshal.Cast<double, Vector128<double>>(xs);
+                var vy = MemoryMarshal.Cast<double, Vector128<double>>(ys);
+                var s01 = vx[0] * vy[0] + vx[4] * vy[4];
+                var s23 = vx[1] * vy[1] + vx[5] * vy[5];
+                var s45 = vx[2] * vy[2] + vx[6] * vy[6];
+                var s67 = vx[3] * vy[3] + vx[7] * vy[7];
+                return (Vector128.Sum(s01) + Vector128.Sum(s23))
+                    + (Vector128.Sum(s45) + Vector128.Sum(s67));
+            }
+            double s0 = xs[0] * ys[0] + xs[8] * ys[8];
+            double s1 = xs[1] * ys[1] + xs[9] * ys[9];
+            double s2 = xs[2] * ys[2] + xs[10] * ys[10];
+            double s3 = xs[3] * ys[3] + xs[11] * ys[11];
+            double s4 = xs[4] * ys[4] + xs[12] * ys[12];
+            double s5 = xs[5] * ys[5] + xs[13] * ys[13];
+            double s6 = xs[6] * ys[6] + xs[14] * ys[14];
+            double s7 = xs[7] * ys[7] + xs[15] * ys[15];
+            return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        }
 
         internal void Explore(double[] start, int fold)
         {
@@ -123,9 +160,9 @@ internal static partial class LiveSchedule
                     {
                         if (!(g > 0) || !double.IsFinite(g))
                             return false;
-                        lower[row + i] = 1 / Math.Sqrt(g);
-                        for (int d = i * 16; d < i * 16 + 16; d++)
-                            rhs[d] *= lower[row + i];
+                        double invDiag = 1 / Math.Sqrt(g);
+                        lower[row + i] = invDiag;
+                        Scale16(rhs.AsSpan(i * 16, 16), invDiag);
                     }
                     else
                     {
@@ -138,25 +175,103 @@ internal static partial class LiveSchedule
             {
                 for (int j = i + 1; j < rank; j++)
                     Add(rhs, i * 16, -lower[j * rank + i], rhs, j * 16);
-                for (int d = 0; d < 16; d++)
+                double invDiag = lower[i * rank + i];
+                var rSpan = rhs.AsSpan(i * 16, 16);
+                var xSpan = x.AsSpan(i * 48 + a, 16);
+                if (Vector512.IsHardwareAccelerated)
                 {
-                    rhs[i * 16 + d] *= lower[i * rank + i];
-                    int k = i * 48 + a + d;
-                    x[k] += step.Omega * (rhs[i * 16 + d] - x[k]);
+                    var vr = MemoryMarshal.Cast<double, Vector512<double>>(rSpan);
+                    var vx = MemoryMarshal.Cast<double, Vector512<double>>(xSpan);
+                    var vi = Vector512.Create(invDiag);
+                    var vo = Vector512.Create(step.Omega);
+                    var r0 = vr[0] * vi;
+                    var r1 = vr[1] * vi;
+                    vr[0] = r0;
+                    vr[1] = r1;
+                    vx[0] += vo * (r0 - vx[0]);
+                    vx[1] += vo * (r1 - vx[1]);
+                }
+                else if (Vector256.IsHardwareAccelerated)
+                {
+                    var vr = MemoryMarshal.Cast<double, Vector256<double>>(rSpan);
+                    var vx = MemoryMarshal.Cast<double, Vector256<double>>(xSpan);
+                    var vi = Vector256.Create(invDiag);
+                    var vo = Vector256.Create(step.Omega);
+                    for (int v = 0; v < 4; v++)
+                    {
+                        var rv = vr[v] * vi;
+                        vr[v] = rv;
+                        vx[v] += vo * (rv - vx[v]);
+                    }
+                }
+                else if (Vector128.IsHardwareAccelerated)
+                {
+                    var vr = MemoryMarshal.Cast<double, Vector128<double>>(rSpan);
+                    var vx = MemoryMarshal.Cast<double, Vector128<double>>(xSpan);
+                    var vi = Vector128.Create(invDiag);
+                    var vo = Vector128.Create(step.Omega);
+                    for (int v = 0; v < 8; v++)
+                    {
+                        var rv = vr[v] * vi;
+                        vr[v] = rv;
+                        vx[v] += vo * (rv - vx[v]);
+                    }
+                }
+                else
+                {
+                    for (int d = 0; d < 16; d++)
+                    {
+                        rSpan[d] *= invDiag;
+                        xSpan[d] += step.Omega * (rSpan[d] - xSpan[d]);
+                    }
                 }
             }
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void Scale16(Span<double> s, double scale)
+        {
+            if (Vector512.IsHardwareAccelerated)
+            {
+                var v = MemoryMarshal.Cast<double, Vector512<double>>(s);
+                var vs = Vector512.Create(scale);
+                v[0] *= vs;
+                v[1] *= vs;
+                return;
+            }
+            if (Vector256.IsHardwareAccelerated)
+            {
+                var v = MemoryMarshal.Cast<double, Vector256<double>>(s);
+                var vs = Vector256.Create(scale);
+                v[0] *= vs;
+                v[1] *= vs;
+                v[2] *= vs;
+                v[3] *= vs;
+                return;
+            }
+            if (Vector128.IsHardwareAccelerated)
+            {
+                var v = MemoryMarshal.Cast<double, Vector128<double>>(s);
+                var vs = Vector128.Create(scale);
+                for (int k = 0; k < 8; k++)
+                    v[k] *= vs;
+                return;
+            }
+            for (int d = 0; d < 16; d++)
+                s[d] *= scale;
+        }
+
         private void Balance()
         {
-            Span<double> lengths = stackalloc double[3];
+            InlineBuf4<double> lengthsBuf = default;
+            Span<double> lengths = lengthsBuf;
             for (int p = 0; p < x.Length; p += 48)
             {
                 double product = 1;
                 for (int m = 0; m < 3; m++)
                 {
-                    int i = p + m * 16;
+                    int i = p + (m << 4);
                     lengths[m] = Math.Sqrt(Dot(x, i, x, i));
                     product *= lengths[m];
                 }
@@ -164,13 +279,29 @@ internal static partial class LiveSchedule
                     continue;
                 double common = Math.Cbrt(product);
                 for (int m = 0; m < 3; m++)
-                {
-                    double scale = common / lengths[m];
-                    int i = p + 16 * m;
-                    for (int j = i; j < i + 16; j++)
-                        x[j] *= scale;
-                }
+                    Scale16(x.AsSpan(p + (m << 4), 16), common / lengths[m]);
             }
         }
+
+        internal double[] Replay(double[] start, string policy, int phases, int sweepsPerPhase)
+        {
+            start.CopyTo(x, 0);
+            Balance();
+            for (int phase = 0; phase < phases; phase++)
+            {
+                Step step = Menu[policy[phase] - '0'];
+                for (int sweep = 0; sweep < sweepsPerPhase; sweep++)
+                {
+                    for (int m = 0; m < 3; m++)
+                        if (!Update(16 * m, 16 * ((m + 1) % 3), 16 * ((m + 2) % 3), step))
+                            return [.. x];
+                    Balance();
+                }
+            }
+            return [.. x];
+        }
     }
+
+    internal static double[] ReplayAls(double[] start, string policy, int phases, int sweepsPerPhase) =>
+        new Als(new Search(start)).Replay(start, policy, phases, sweepsPerPhase);
 }

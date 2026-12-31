@@ -25,13 +25,15 @@ internal static partial class RankGpu
             internal readonly int[] ProjectedResidual;
             internal readonly List<ProjectionOp> Ops;
             internal readonly ushort[] PivotMasks = new ushort[3];
-            private readonly byte[] inv = new byte[16];
-            private readonly byte[] modP = new byte[256];
+            private readonly PrimeFieldSimd.SmallModTable table;
 
             internal IncrementalProjectionState(ReadOnlySpan<int> baseX, int p, ReadOnlySpan<int> residual)
             {
+                if (!PrimeFieldSimd.IsSmallPrime(p))
+                    throw new ArgumentException("Expected a small prime modulus in [2, 13].", nameof(p));
                 P = p;
                 N = baseX.Length / Width;
+                table = PrimeFieldSimd.GetSmallTable(p);
                 ProjectedX = ArrayPool<int>.Shared.Rent(baseX.Length);
                 ProjectedResidual = ArrayPool<int>.Shared.Rent(4096);
                 Ops = new List<ProjectionOp>(16);
@@ -39,10 +41,6 @@ internal static partial class RankGpu
                     ProjectedX[i] = Mod(baseX[i], p);
                 for (int u = 0; u < 4096; u++)
                     ProjectedResidual[u] = Mod(residual[u], p);
-                for (int v = 1; v < p; v++)
-                    inv[v] = (byte)Reciprocal(v, p);
-                for (int u = 0; u < 256; u++)
-                    modP[u] = (byte)(u % p);
             }
 
             internal int DimensionsRemoved => Ops.Count;
@@ -80,10 +78,11 @@ internal static partial class RankGpu
                 if (pivot < 0)
                     return false;
 
-                int scale = inv[ProjectedX[off + pivot]];
+                byte[] modP = table.ModP;
+                int scale = table.Inv[ProjectedX[off + pivot]];
                 int[] normLeg = new int[16];
                 for (int c = 0; c < 16; c++)
-                    normLeg[c] = ProjectedX[off + c] * scale % P;
+                    normLeg[c] = modP[ProjectedX[off + c] * scale];
 
                 var op = new ProjectionOp(fixedAxis, pivot, normLeg);
                 Ops.Add(op);
@@ -97,11 +96,14 @@ internal static partial class RankGpu
                         continue;
                     int mul = P - pv;
                     for (int k = 0; k < 16; k++)
-                        if (normLeg[k] != 0)
-                            ProjectedX[j + k] = (ProjectedX[j + k] + mul * normLeg[k]) % P;
+                    {
+                        int nk = normLeg[k];
+                        if (nk != 0)
+                            ProjectedX[j + k] = modP[ProjectedX[j + k] + mul * nk];
+                    }
                 }
 
-                ApplyTensorOp(ProjectedResidual, P, op, transpose: false);
+                ApplyTensorOp(ProjectedResidual, P, table, op, transpose: false);
                 return true;
             }
 
@@ -110,7 +112,7 @@ internal static partial class RankGpu
                 int unreachable = CountProjectedUnreachable(out int firstUnreachableCell);
                 if (unreachable > 0)
                 {
-                    int rw = inv[ProjectedResidual[firstUnreachableCell]];
+                    int rw = table.Inv[ProjectedResidual[firstUnreachableCell]];
                     var sep = PullBackWitness([(firstUnreachableCell, rw)]);
                     return new(false, Ops.Count, unreachable, unreachable, sep);
                 }
@@ -127,8 +129,8 @@ internal static partial class RankGpu
 
             private int CountProjectedUnreachable(out int firstCell)
             {
-                Span<ulong> masks = stackalloc ulong[Width];
-                masks.Clear();
+                InlineBuf48<ulong> masksBuf = default;
+                Span<ulong> masks = masksBuf;
                 int xLen = N * Width;
                 for (int t = 0, baseT = 0; t < N && baseT < xLen; t++, baseT += Width)
                 {
@@ -157,8 +159,8 @@ internal static partial class RankGpu
                 return misses;
             }
 
-            // Eliminate Pi_S(R_0) against Pi_S(im J(x)), skipping pivot coordinates in PivotMasks[a]
-            // where all projected legs and projected residual slices vanish identically.
+            // Eliminate Pi_S(R_0) against Pi_S(im J(x)) using pooled hybrid sparse/dense SIMD arenas,
+            // skipping pivot coordinates in PivotMasks[a] where projected slices vanish identically.
             private int ReduceProjectedJacobian(out (int Cell, int Weight)[] sparsestProjectedWitness)
             {
                 sparsestProjectedWitness = [];
@@ -175,213 +177,134 @@ internal static partial class RankGpu
                 if (rMin > rMax)
                     return 0;
 
-                var rows = new ushort[]?[4096];
-                byte[] work = ArrayPool<byte>.Shared.Rent(4096);
-                byte[] rowTouched = ArrayPool<byte>.Shared.Rent(4096);
-                try
+                byte[] modP = table.ModP;
+                byte[] inv = table.Inv;
+                int xLen = N * Width;
+                byte[] xModArr = ArrayPool<byte>.Shared.Rent(xLen);
+                Span<byte> xMod = xModArr.AsSpan(0, xLen);
+                PrimeFieldSimd.NarrowCanonicalIntsToBytes(ProjectedX.AsSpan(0, xLen), xMod);
+
+                int[] pivOffArr = ArrayPool<int>.Shared.Rent(4096);
+                int[] pivLenArr = ArrayPool<int>.Shared.Rent(4096);
+                byte[] workArr = ArrayPool<byte>.Shared.Rent(4096);
+                byte[] rowTouchedArr = ArrayPool<byte>.Shared.Rent(4096);
+                ushort[] sparseArena = ArrayPool<ushort>.Shared.Rent(65536);
+                byte[] denseArena = ArrayPool<byte>.Shared.Rent(1 << 20);
+                int sPos = 0, dPos = 0;
+
+                Span<int> pivOff = pivOffArr.AsSpan(0, 4096);
+                Span<int> pivLen = pivLenArr.AsSpan(0, 4096);
+                Span<byte> work = workArr.AsSpan(0, 4096);
+                Span<byte> rowTouched = rowTouchedArr.AsSpan(0, 4096);
+
+                _ = BuildHybridJacobianBasis(
+                    xMod, N, P, table, PivotMasks, pivOff, pivLen, rowTouched, work,
+                    ref sparseArena, ref sPos, ref denseArena, ref dPos);
+
+                ArrayPool<byte>.Shared.Return(xModArr);
+
+                for (int u = rMin; u <= rMax; u++)
+                    work[u] = (byte)ProjectedResidual[u];
+
+                int normalWeight = 0;
+                int chosenCell = -1;
+                byte chosenVal = 0;
+                bool chosenZeroRow = false;
+                for (int cur = rMin; cur <= rMax; cur++)
                 {
-                    Array.Clear(rowTouched, 0, 4096);
-                    for (int t = 0; t < N; t++)
+                    byte f = work[cur];
+                    if (f == 0)
+                        continue;
+                    int plen = pivLen[cur];
+                    if (plen == 0)
                     {
-                        int baseT = Width * t;
-                        for (int a = 0; a < 3; a++)
+                        normalWeight++;
+                        bool isZero = rowTouched[cur] == 0;
+                        if (chosenCell < 0 || (isZero && !chosenZeroRow))
                         {
-                            int b = (a + 1) % 3, c = (a + 2) % 3;
-                            int offB = baseT + 16 * b, offC = baseT + 16 * c;
-                            int shA = 8 - 4 * a, shB = 8 - 4 * b, shC = 8 - 4 * c;
-                            ushort pMaskA = PivotMasks[a];
-
-                            bool hasB = false, hasC = false;
-                            for (int j = 0; j < 16; j++)
-                            {
-                                if (ProjectedX[offB + j] != 0)
-                                    hasB = true;
-                                if (ProjectedX[offC + j] != 0)
-                                    hasC = true;
-                            }
-                            if (!hasB || !hasC)
-                                continue;
-
-                            for (int i = 0; i < 16; i++)
-                            {
-                                if (((pMaskA >> i) & 1) != 0)
-                                    continue;
-                                Array.Clear(work, 0, 4096);
-                                int minCell = 4096, maxCell = -1;
-                                int cellA = i << shA;
-                                for (int j = 0; j < 16; j++)
-                                {
-                                    int bv = ProjectedX[offB + j];
-                                    if (bv == 0)
-                                        continue;
-                                    int cellAB = cellA | (j << shB);
-                                    for (int k = 0; k < 16; k++)
-                                    {
-                                        int cv = ProjectedX[offC + k];
-                                        if (cv == 0)
-                                            continue;
-                                        int cell = cellAB | (k << shC);
-                                        rowTouched[cell] = 1;
-                                        work[cell] = modP[work[cell] + bv * cv];
-                                        if (cell < minCell)
-                                            minCell = cell;
-                                        if (cell > maxCell)
-                                            maxCell = cell;
-                                    }
-                                }
-                                if (minCell > maxCell)
-                                    continue;
-
-                                for (int cur = minCell; cur <= maxCell; cur++)
-                                {
-                                    int next = work.AsSpan(cur, maxCell - cur + 1).IndexOfAnyExcept((byte)0);
-                                    if (next < 0)
-                                        break;
-                                    cur += next;
-                                    byte f = work[cur];
-                                    var pivRow = rows[cur];
-                                    if (pivRow == null)
-                                    {
-                                        rows[cur] = PackJacobianPivot(work.AsSpan(cur, maxCell - cur + 1), cur, inv[f], modP);
-                                        break;
-                                    }
-                                    int mult = P - f;
-                                    work[cur] = 0;
-                                    for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
-                                    {
-                                        ushort pk = pivRow[rIdx];
-                                        int colCell = pk >> 4;
-                                        work[colCell] = modP[work[colCell] + mult * (pk & 15)];
-                                        if (colCell > maxCell)
-                                            maxCell = colCell;
-                                    }
-                                }
-                            }
+                            chosenCell = cur;
+                            chosenVal = f;
+                            chosenZeroRow = isZero;
                         }
+                        continue;
                     }
-
-                    Array.Clear(work, 0, 4096);
-                    for (int u = rMin; u <= rMax; u++)
-                        work[u] = (byte)ProjectedResidual[u];
-
-                    int normalWeight = 0;
-                    int chosenCell = -1;
-                    byte chosenVal = 0;
-                    bool chosenZeroRow = false;
-                    for (int cur = rMin; cur <= rMax; cur++)
+                    int mult = P - f;
+                    int off = pivOff[cur];
+                    if (plen > 0)
                     {
-                        byte f = work[cur];
-                        if (f == 0)
-                            continue;
-                        var pivRow = rows[cur];
-                        if (pivRow == null)
-                        {
-                            normalWeight++;
-                            bool isZero = rowTouched[cur] == 0;
-                            if (chosenCell < 0 || (isZero && !chosenZeroRow))
-                            {
-                                chosenCell = cur;
-                                chosenVal = f;
-                                chosenZeroRow = isZero;
-                            }
-                            continue;
-                        }
-                        int mult = P - f;
+                        int vecStart = cur & ~63;
+                        PrimeFieldSimd.RowAddMulModSmall64(work.Slice(vecStart, plen), denseArena.AsSpan(off, plen), mult, table);
+                        int lastCol = vecStart + plen - 1;
+                        if (lastCol > rMax)
+                            rMax = lastCol;
+                    }
+                    else
+                    {
+                        int count = -plen;
                         work[cur] = 0;
-                        for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
+                        for (int rIdx = 1; rIdx < count; rIdx++)
                         {
-                            ushort pk = pivRow[rIdx];
+                            ushort pk = sparseArena[off + rIdx];
                             int colCell = pk >> 4;
                             work[colCell] = modP[work[colCell] + mult * (pk & 15)];
-                            if (colCell > rMax)
-                                rMax = colCell;
                         }
+                        int lastCol = sparseArena[off + count - 1] >> 4;
+                        if (lastCol > rMax)
+                            rMax = lastCol;
                     }
-
-                    if (normalWeight == 0 || chosenCell < 0)
-                        return 0;
-                    if (chosenZeroRow)
-                    {
-                        sparsestProjectedWitness = [(chosenCell, inv[chosenVal])];
-                        return normalWeight;
-                    }
-
-                    Array.Clear(work, 0, chosenCell + 1);
-                    work[chosenCell] = inv[chosenVal];
-                    int wCount = 1;
-                    for (int k = chosenCell - 1; k >= 0; k--)
-                    {
-                        var pivRow = rows[k];
-                        if (pivRow == null)
-                            continue;
-                        int dot = 0;
-                        for (int rIdx = 1; rIdx < pivRow.Length; rIdx++)
-                        {
-                            ushort pk = pivRow[rIdx];
-                            int colCell = pk >> 4;
-                            if (colCell <= chosenCell && work[colCell] != 0)
-                                dot += (pk & 15) * work[colCell];
-                        }
-                        int wk = Mod(-dot, P);
-                        if (wk != 0)
-                        {
-                            work[k] = (byte)wk;
-                            wCount++;
-                        }
-                    }
-
-                    var witness = new (int Cell, int Weight)[wCount];
-                    int pos = 0;
-                    for (int k = 0; k <= chosenCell; k++)
-                        if (work[k] != 0)
-                            witness[pos++] = (k, work[k]);
-                    sparsestProjectedWitness = witness;
-                    return normalWeight;
                 }
-                finally
+
+                if (normalWeight > 0 && chosenCell >= 0)
                 {
-                    ArrayPool<byte>.Shared.Return(work);
-                    ArrayPool<byte>.Shared.Return(rowTouched);
+                    if (chosenZeroRow)
+                        sparsestProjectedWitness = [(chosenCell, inv[chosenVal])];
+                    else
+                        sparsestProjectedWitness = BackSubstituteHybridWitness(
+                            chosenCell, inv[chosenVal], P, table, pivOff, pivLen,
+                            sparseArena.AsSpan(0, sPos), denseArena.AsSpan(0, dPos), work);
                 }
+
+                ArrayPool<byte>.Shared.Return(denseArena);
+                ArrayPool<ushort>.Shared.Return(sparseArena);
+                ArrayPool<byte>.Shared.Return(rowTouchedArr);
+                ArrayPool<byte>.Shared.Return(workArr);
+                ArrayPool<int>.Shared.Return(pivLenArr);
+                ArrayPool<int>.Shared.Return(pivOffArr);
+                return normalWeight;
             }
 
             private (int Cell, int Weight)[] PullBackWitness(ReadOnlySpan<(int Cell, int Weight)> projectedWitness)
             {
                 int[] pulled = ArrayPool<int>.Shared.Rent(4096);
-                try
+                Array.Clear(pulled, 0, 4096);
+                for (int i = 0; i < projectedWitness.Length; i++)
                 {
-                    Array.Clear(pulled, 0, 4096);
-                    for (int i = 0; i < projectedWitness.Length; i++)
-                    {
-                        var (cell, weight) = projectedWitness[i];
-                        pulled[cell] = Mod(weight, P);
-                    }
-                    for (int opIdx = Ops.Count - 1; opIdx >= 0; opIdx--)
-                        ApplyTensorOp(pulled, P, Ops[opIdx], transpose: true);
+                    var (cell, weight) = projectedWitness[i];
+                    pulled[cell] = Mod(weight, P);
+                }
+                for (int opIdx = Ops.Count - 1; opIdx >= 0; opIdx--)
+                    ApplyTensorOp(pulled, P, table, Ops[opIdx], transpose: true);
 
-                    int count = 0;
-                    for (int u = 0; u < 4096; u++)
-                        if (pulled[u] != 0)
-                            count++;
-                    var result = new (int Cell, int Weight)[count];
-                    int pos = 0;
-                    for (int u = 0; u < 4096; u++)
-                        if (pulled[u] != 0)
-                            result[pos++] = (u, pulled[u]);
-                    return result;
-                }
-                finally
-                {
-                    ArrayPool<int>.Shared.Return(pulled);
-                }
+                int count = 0;
+                for (int u = 0; u < 4096; u++)
+                    if (pulled[u] != 0)
+                        count++;
+                var result = new (int Cell, int Weight)[count];
+                int pos = 0;
+                for (int u = 0; u < 4096; u++)
+                    if (pulled[u] != 0)
+                        result[pos++] = (u, pulled[u]);
+                ArrayPool<int>.Shared.Return(pulled);
+                return result;
             }
         }
 
-        private static void ApplyTensorOp(int[] z, int p, ProjectionOp op, bool transpose)
+        private static void ApplyTensorOp(int[] z, int p, PrimeFieldSimd.SmallModTable table, ProjectionOp op, bool transpose)
         {
+            byte[] modP = table.ModP;
             int a = op.Axis, pivot = op.Pivot;
             int[] l = op.NormalizedLeg;
-            int shift = 8 - 4 * a, shB = 8 - 4 * ((a + 1) % 3), shC = 8 - 4 * ((a + 2) % 3);
+            int shift = 8 - (a << 2), shB = 8 - (((a + 1) % 3) << 2), shC = 8 - (((a + 2) % 3) << 2);
             for (int b = 0; b < 16; b++)
             {
                 int bPart = b << shB;
@@ -401,7 +324,7 @@ internal static partial class RankGpu
                             if (lk != 0)
                             {
                                 int j = at | (k << shift);
-                                z[j] = (z[j] + mul * lk) % p;
+                                z[j] = modP[z[j] + mul * lk];
                             }
                         }
                     }
@@ -414,7 +337,9 @@ internal static partial class RankGpu
                             if (lk != 0)
                                 dot += z[at | (k << shift)] * lk;
                         }
-                        z[pos] = Mod(z[pos] - dot, p);
+                        int rem = PrimeFieldSimd.ModSmallPositive(dot, table);
+                        int val = z[pos] - rem;
+                        z[pos] = val < 0 ? val + p : val;
                     }
                 }
             }
@@ -424,7 +349,7 @@ internal static partial class RankGpu
             ReadOnlySpan<int> baseX, int p, ReadOnlySpan<int> residual,
             ReadOnlySpan<(int Prod, int FixedAxis)> slots, bool reachOnly = false)
         {
-            if (p is < 2 or > 15 || baseX.Length == 0 || baseX.Length % Width != 0 || residual.Length < 4096)
+            if (!PrimeFieldSimd.IsSmallPrime(p) || baseX.Length == 0 || baseX.Length % Width != 0 || residual.Length < 4096)
                 return new(false, 0, 0, 0, []);
             using var state = new IncrementalProjectionState(baseX, p, residual);
             for (int i = 0; i < slots.Length; i++)
@@ -445,8 +370,8 @@ internal static partial class RankGpu
             int offF = Width * prod + 16 * fixedAxis;
             int a1 = (fixedAxis + 1) % 3, a2 = (fixedAxis + 2) % 3;
             int shF = 8 - 4 * fixedAxis, sh1 = 8 - 4 * a1, sh2 = 8 - 4 * a2;
-            Span<int> mat = stackalloc int[256];
-            mat.Clear();
+            InlineBuf256<int> matBuf = default;
+            Span<int> mat = matBuf;
             bool anyTouched = false;
             for (int wi = 0; wi < separator.Length; wi++)
             {
