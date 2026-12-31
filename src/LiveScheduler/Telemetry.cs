@@ -233,6 +233,7 @@ internal static partial class RankGpu
         {
             bool hasBest = lane.Best.Length > 0;
             bool hasFeasible = lane.FeasibleBest.Length > 0;
+            bool hasFloor = lane.FloorBest.Length > 0 && lane.FloorBestErrors <= 4096;
             bool hasBlock = lane.BlockBest.Length > 0;
             bool hasExactBlock = lane.ExactBlockBest.Length > 0;
             bool hasClean = lane.CleanBest.Length > 0;
@@ -257,6 +258,7 @@ internal static partial class RankGpu
                 lane.RecruitParentCursor,
                 lane.Gains,
                 lane.FeasibleGains,
+                lane.FloorEscapeGains,
                 lane.CrossRankGains,
                 lane.TargetRecoveryGains,
                 lane.BlockGains,
@@ -290,6 +292,9 @@ internal static partial class RankGpu
                 feasiblePairedDeficient = lane.FeasiblePairedDeficient > 216 ? (int?)null : lane.FeasiblePairedDeficient,
                 feasibleLocalRankSumDeficient = lane.FeasibleLocalRankSumDeficient > 216 ? (int?)null : lane.FeasibleLocalRankSumDeficient,
                 feasibleExactBlocks = hasFeasible ? (int?)lane.FeasibleExactBlocks : null,
+                floorBestErrors = hasFloor ? (int?)lane.FloorBestErrors : null,
+                floorBestCrossFloor = hasFloor ? (int?)lane.FloorBestCrossFloor : null,
+                floorBestMinCrossRank = hasFloor && lane.FloorBestMinCrossRank > 0 ? (int?)lane.FloorBestMinCrossRank : null,
                 minRepairBound = lane.MinRepairBound >= 48 ? (int?)null : lane.MinRepairBound,
                 repairErrors = lane.RepairErrors > 4096 ? (int?)null : lane.RepairErrors,
                 crossBestMinRank = lane.CrossBest.Length > 0 ? (int?)lane.CrossBestMinRank : null,

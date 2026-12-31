@@ -95,6 +95,11 @@ internal static partial class RankGpu
             public int FeasibleInvisibleErrors { get; set; } = 4097;
             public int FeasibleNonlinearCover { get; set; } = 99;
             public long FeasibleGains { get; set; }
+            public int[] FloorBest { get; set; } = [];
+            public int FloorBestErrors { get; set; } = 4097;
+            public int FloorBestCrossFloor { get; set; } = 64;
+            public int FloorBestMinCrossRank { get; set; }
+            public long FloorEscapeGains { get; set; }
             public int[] RepairBest { get; set; } = [];
             public int RepairErrors { get; set; } = 4097;
             public int MinRepairBound { get; set; } = 48;
@@ -178,7 +183,16 @@ internal static partial class RankGpu
             private readonly bool[] widthHasViable = new bool[4];
             private readonly ulong[] recentMasks = new ulong[16];
             private int recentCursor;
-            private readonly (int[]? Factors, LiveDefect.Entry? Entry)[] cachedEntries = new (int[]?, LiveDefect.Entry?)[16];
+            private readonly (int[]? Factors, LiveDefect.Entry? Entry)[] cachedEntries = new (int[]?, LiveDefect.Entry?)[18];
+
+            internal bool IsPinnedAtCrossFloor =>
+                FeasibleBest.Length == Rank * Width && FeasibleCrossFloor > 0 && FeasibleErrors <= FeasibleCrossFloor + 1;
+
+            internal bool HasActiveFloorEscape =>
+                FeasibleBest.Length == Rank * Width && FeasibleCrossFloor > 0 && FeasibleErrors <= FeasibleCrossFloor + 2 &&
+                FloorBest.Length == Rank * Width && FloorBestErrors > 0 &&
+                FloorBestCrossFloor < Math.Min(FeasibleCrossFloor, FeasibleErrors) &&
+                FloorBestErrors <= FeasibleErrors + 16;
 
             internal bool HasPermanentCleanFocus =>
                 CleanBestErrors <= BlockErrorCeiling(Rank) ||
@@ -265,8 +279,13 @@ internal static partial class RankGpu
                     if (BlockBest.Length == width && !BlockBest.AsSpan().SequenceEqual(FeasibleBest))
                         return (4, BlockBest, BlockBestErrors);
                 }
-                if (mod == 2 && CrossBest.Length == width)
-                    return (2, CrossBest, CrossBestErrors);
+                if (mod == 2)
+                {
+                    if (HasActiveFloorEscape && ((turn / 6) & 1) == 1)
+                        return (16, FloorBest, FloorBestErrors);
+                    if (CrossBest.Length == width)
+                        return (2, CrossBest, CrossBestErrors);
+                }
                 if (mod == 3 && RepairBest.Length == width)
                     return (3, RepairBest, RepairErrors);
                 if (mod == 4 && ParetoFrontier.Count > 0)
@@ -295,6 +314,8 @@ internal static partial class RankGpu
                     if (hasDistinctBlock)
                         return (4, BlockBest, BlockBestErrors);
                 }
+                if (mod == 0 && HasActiveFloorEscape && ((turn / 6) & 1) == 1)
+                    return (16, FloorBest, FloorBestErrors);
                 if (FeasibleBest.Length == width)
                     return (1, FeasibleBest, FeasibleErrors);
                 return (0, Best, Errors);
@@ -328,6 +349,8 @@ internal static partial class RankGpu
                         TryAddOption(15, CleanAlt, CleanAltErrors);
                 }
                 TryAddOption(5, ExactBlockBest, ExactBlockBestErrors);
+                if (HasActiveFloorEscape)
+                    TryAddOption(16, FloorBest, FloorBestErrors);
                 TryAddOption(2, CrossBest, CrossBestErrors);
                 TryAddOption(3, RepairBest, RepairErrors);
                 if (ParetoFrontier.Count > 0)

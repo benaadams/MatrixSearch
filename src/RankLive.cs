@@ -80,7 +80,7 @@ internal static partial class RankGpu
 
         internal bool HasPendingBackgroundCpuWork()
         {
-            if (tightLoopWork != null)
+            if (tightLoopWork != null || pendingSigned != null)
                 return true;
             lock (cleanPolishGate)
             {
@@ -103,12 +103,29 @@ internal static partial class RankGpu
             }
         }
 
+        private void FlushPendingSignedReward()
+        {
+            if (pendingSignedReward <= 0)
+                return;
+            Allocation.Signal[SignedEngine] += pendingSignedReward;
+            Allocation.LifetimeReward[SignedEngine] += pendingSignedReward;
+            pendingSignedReward = 0;
+        }
+
         internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null)
         {
             bool drainCpu = drainBackgroundCpu ?? finish;
             // A batch still on the thread pool is committed before anything freezes the state.
             if (finish)
+            {
                 FinishPendingPrime();
+                CollectPendingSigned(finish: true);
+                FlushPendingSignedReward();
+            }
+            else
+            {
+                CollectPendingSigned(finish: false);
+            }
             if (!drainCpu)
             {
                 CollectTightLoopStep(false);
@@ -139,6 +156,7 @@ internal static partial class RankGpu
             {
                 suppressNewBackgroundCpu = prevSuppress;
             }
+            FlushPendingSignedReward();
         }
         internal int[]? TakeWorkerProof(int ceiling = 48)
         {

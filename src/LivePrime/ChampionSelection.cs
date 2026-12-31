@@ -70,6 +70,11 @@ internal static partial class RankGpu
                 return true;
             if (errors <= CrossErrorCeiling(lane.Rank) || errors <= RepairErrorCeiling(lane.Rank))
                 return true;
+            if (lane.FeasibleCrossFloor > 0 && lane.FeasibleErrors <= lane.FeasibleCrossFloor + 2 &&
+                errors <= lane.FeasibleErrors + 16)
+            {
+                return true;
+            }
             return IsBetterBlockChampion(lane, in sub, errors) ||
                 IsBetterExactBlockChampion(lane, in sub, errors) ||
                 IsParetoEligible(lane, in sub, errors);
@@ -315,9 +320,45 @@ internal static partial class RankGpu
                 lane.FeasibleExactBlocks = exactBlocks;
                 lane.FeasibleInvisibleErrors = feasCover.InvisibleErrors;
                 lane.FeasibleNonlinearCover = candNlCover;
+                if (lane.FloorBest.Length == lane.Rank * Width &&
+                    (lane.FloorBestCrossFloor >= Math.Min(errors, cfFloor) || lane.FloorBestErrors > errors + 16))
+                {
+                    lane.FloorBest = [];
+                    lane.FloorBestErrors = 4097;
+                    lane.FloorBestCrossFloor = 64;
+                    lane.FloorBestMinCrossRank = 0;
+                }
                 if (!isRefresh)
                     lane.FeasibleGains++;
                 anyRecord = true;
+            }
+            else if (lane.FeasibleBest.Length == lane.Rank * Width &&
+                lane.FeasibleErrors <= lane.FeasibleCrossFloor + 2 &&
+                cfFloor < Math.Min(lane.FeasibleCrossFloor, lane.FeasibleErrors) &&
+                errors <= lane.FeasibleErrors + 16)
+            {
+                // (1b) Cross-flattening floor-escape stepping stone: preserves the lowest-error FullFeasible
+                // candidate whose cross-flattening floor strictly beats both FeasibleCrossFloor and FeasibleErrors.
+                int targetFloorCap = Math.Min(lane.FeasibleCrossFloor, lane.FeasibleErrors);
+                bool betterFloor = lane.FloorBest.Length != lane.Rank * Width ||
+                    lane.FloorBestCrossFloor >= targetFloorCap ||
+                    lane.FloorBestErrors > lane.FeasibleErrors + 16 ||
+                    errors < lane.FloorBestErrors ||
+                    (errors == lane.FloorBestErrors && cfFloor < lane.FloorBestCrossFloor);
+                if (betterFloor)
+                {
+                    if (lane.FloorBestErrors < 4097 && errors < lane.FloorBestErrors)
+                        reward = Math.Max(reward, 0.25 * Math.Log((lane.FloorBestErrors + 1.0) / (errors + 1)));
+                    else if (lane.FloorBest.Length != lane.Rank * Width)
+                        reward = Math.Max(reward, 0.3);
+                    lane.FloorBest = y;
+                    lane.FloorBestErrors = errors;
+                    lane.FloorBestCrossFloor = cfFloor;
+                    lane.FloorBestMinCrossRank = cfMin;
+                    if (!isRefresh)
+                        lane.FloorEscapeGains++;
+                    anyRecord = true;
+                }
             }
 
             // (2) Independent minimum replacement-bound champion (never gated by FeasibleBest).
@@ -327,7 +368,7 @@ internal static partial class RankGpu
                 int maxUseful = lane.ComputeMaxUsefulRepairBound(errors, cfMin, in sub216, targetHoles);
                 long tR = Phases.Mark();
                 int repBound = computedRep ?? (maxUseful > 0
-                    ? MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216)
+                    ? MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216, flatInlineBudgetMs: 0.75)
                     : lane.MinRepairBound + 1);
                 Phases.Named("champ.replacementBound", tR);
                 computedRep = repBound;
@@ -445,7 +486,9 @@ internal static partial class RankGpu
                 if (maxUseful > 0)
                 {
                     long tR2 = Phases.Mark();
-                    int repForPareto = computedRep ?? MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216);
+                    int paretoScreenCap = errors <= lane.RepairErrors || errors <= lane.FeasibleErrors + 2 ? 256 : 64;
+                    int repForPareto = computedRep ?? MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216,
+                        flatInlineBudgetMs: 0.75, screenMaxSets: paretoScreenCap);
                     Phases.Named("champ.replacementBound", tR2);
                     long tP = Phases.Mark();
                     bool inserted = TryInsertParetoPoint(lane, new(y, errors, cfMin, repForPareto, defBlocks, blockDeficit, targetHoles, spanDefBlocks, exactBlocks, pairedDefBlocks, rankSumDefBlocks));

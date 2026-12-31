@@ -98,7 +98,7 @@ internal static partial class RankGpu
             return (x, errors, basisInv);
         }
 
-        private void RefreshLaneDualFrameMetrics(PrimeLane lane)
+        internal void RefreshLaneDualFrameMetrics(PrimeLane lane)
         {
             int w = lane.Rank * Width, p = lane.P;
             if (lane.FeasibleBest.Length == w)
@@ -112,11 +112,16 @@ internal static partial class RankGpu
                 lane.FeasibleLocalRankSumDeficient = sub.LocalRankSumDeficientBlocks;
                 lane.FeasibleExactBlocks = sub.ExactBlocks;
             }
+            var prevFloorBest = lane.FloorBest;
             var prevBlockBest = lane.BlockBest;
             var prevExactBest = lane.ExactBlockBest;
             var prevCleanBest = lane.CleanBest;
             var prevCleanStruct = lane.CleanStructBest;
             var prevCleanAlt = lane.CleanAlt;
+            lane.FloorBest = [];
+            lane.FloorBestErrors = 4097;
+            lane.FloorBestCrossFloor = 64;
+            lane.FloorBestMinCrossRank = 0;
             lane.BlockBest = [];
             lane.BlockBestDeficient = 217;
             lane.BlockBestDeficit = 1512;
@@ -154,14 +159,14 @@ internal static partial class RankGpu
             lane.CleanAltNonlinearCover = 99;
             var prevPareto = lane.ParetoFrontier.ToArray();
             lane.ParetoFrontier.Clear();
-            long savedFeasGains = lane.FeasibleGains, savedCrossGains = lane.CrossRankGains;
+            long savedFeasGains = lane.FeasibleGains, savedFloorGains = lane.FloorEscapeGains, savedCrossGains = lane.CrossRankGains;
             long savedTargetGains = lane.TargetRecoveryGains, savedBlockGains = lane.BlockGains;
             long savedExactGains = lane.ExactBlockGains, savedCleanGains = lane.CleanGains;
             long savedCleanOffers = lane.CleanAboveCeilingOffers, savedCleanReturns = lane.CleanBelowCeilingReturns;
             long savedLastGain = lane.LastGain;
             int savedStagnantStreak = lane.StagnantJointStreak;
             int savedCleanBudget = lane.CleanExploreBudget;
-            foreach (var cand in new[] { lane.FeasibleBest, prevBlockBest, prevExactBest, lane.CrossBest, lane.RepairBest, prevCleanBest, prevCleanStruct, prevCleanAlt })
+            foreach (var cand in new[] { lane.FeasibleBest, prevFloorBest, prevBlockBest, prevExactBest, lane.CrossBest, lane.RepairBest, prevCleanBest, prevCleanStruct, prevCleanAlt })
             {
                 if (cand.Length != w)
                     continue;
@@ -178,6 +183,7 @@ internal static partial class RankGpu
                     residual: cRes, precomputedRepBound: prevRep, isRefresh: true);
             }
             lane.FeasibleGains = savedFeasGains;
+            lane.FloorEscapeGains = savedFloorGains;
             lane.CrossRankGains = savedCrossGains;
             lane.TargetRecoveryGains = savedTargetGains;
             lane.BlockGains = savedBlockGains;

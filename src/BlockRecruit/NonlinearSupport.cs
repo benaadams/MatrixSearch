@@ -8,7 +8,7 @@ internal static partial class RankGpu
         private sealed record NonlinearSupport(List<NonlinearSlot> Slots, int RequiredCount,
             int[] LegCounts, List<int>[] Assignments, bool ProjectedTested = false,
             bool InitialProjectedCompatible = false, bool FinalProjectedCompatible = false,
-            int ProjectedReselections = 0);
+            int ProjectedReselections = 0, bool StalledAtMaxWidth = false, int ReducedNormalWeight = 4097);
 
         // Reserve a distinct product for each required pair of editable legs. Additional
         // products cover witness rows with linearly independent fixed legs, then quotient
@@ -180,18 +180,27 @@ internal static partial class RankGpu
 
             // Test relaxed bilinear quotient feasibility and upgrade incompatible supports
             // using original-coordinate separator contractions (Theorem 1(3)).
-            bool fullProj = !allowPartialCover || initClean || errCount <= 160;
+            // Skip full-cokernel projection on high-error (>36) non-clean partial-cover escapes where widthCap=8
+            // cannot span a high-rank residual cokernel, avoiding futile 4096-column rebuild churn.
+            bool fullProj = !allowPartialCover || initClean || errCount <= 36;
             int widthCap = allowPartialCover && !initClean && errCount > 48 ? 8 : 16;
             var eval = projState.Evaluate(reachOnly: !fullProj);
             bool initCompat = eval.Compatible;
             int reselections = 0;
+            bool stalledAtMaxWidth = false;
+            int finalReducedNormW = eval.Compatible ? 0 : eval.ReducedNormalWeight;
             if (!eval.Compatible && eval.Separator.Length > 0)
             {
                 int maxCompatibleWidth = Math.Clamp(n - 10, chosen.Count, widthCap);
                 if (!allowPartialCover && maxCompatibleWidth == chosen.Count && chosen.Count == reqCoverSlots && chosen.Count < Math.Min(n - 8, 16))
                     maxCompatibleWidth = Math.Min(Math.Min(n - 8, 16), chosen.Count + 2);
                 int minReplaceSlot = allowPartialCover ? 0 : reqCoverSlots;
-                int maxSteps = fullProj ? Math.Max(16, maxCompatibleWidth - chosen.Count + 6) : 8;
+                int maxSteps = fullProj ? Math.Max(14, maxCompatibleWidth - chosen.Count + 6) : 6;
+                int bestSwapUnreach = eval.UnreachableCells;
+                int bestSwapNormW = eval.ReducedNormalWeight;
+                int nonImprovingSwaps = 0;
+                List<NonlinearSlot>? bestSwapSlots = null;
+                ulong bestSwapUsedProds = usedProds;
                 var activeProj = projState;
                 IncrementalProjectionState? rebuiltProj = null;
                 try
@@ -233,9 +242,18 @@ internal static partial class RankGpu
                             activeProj.AddSlot(bestT, bestFixed);
                             reselections++;
                             eval = activeProj.Evaluate(reachOnly: !fullProj);
+                            bestSwapUnreach = eval.UnreachableCells;
+                            bestSwapNormW = eval.ReducedNormalWeight;
+                            finalReducedNormW = eval.Compatible ? 0 : eval.ReducedNormalWeight;
                         }
                         else if (chosen.Count > minReplaceSlot)
                         {
+                            if (bestSwapSlots == null)
+                            {
+                                bestSwapSlots = [.. chosen];
+                                bestSwapUsedProds = usedProds;
+                            }
+
                             int weakIdx = minReplaceSlot, weakSc = int.MaxValue;
                             for (int sl = minReplaceSlot; sl < chosen.Count; sl++)
                             {
@@ -262,11 +280,36 @@ internal static partial class RankGpu
                             activeProj = rebuiltProj;
                             reselections++;
                             eval = activeProj.Evaluate(reachOnly: !fullProj);
+                            finalReducedNormW = eval.Compatible ? 0 : eval.ReducedNormalWeight;
+
+                            if (eval.Compatible ||
+                                eval.UnreachableCells < bestSwapUnreach ||
+                                (eval.UnreachableCells == bestSwapUnreach && eval.ReducedNormalWeight < bestSwapNormW))
+                            {
+                                bestSwapUnreach = eval.UnreachableCells;
+                                bestSwapNormW = eval.ReducedNormalWeight;
+                                bestSwapSlots = [.. chosen];
+                                bestSwapUsedProds = usedProds;
+                                nonImprovingSwaps = 0;
+                            }
+                            else if (++nonImprovingSwaps >= 5)
+                            {
+                                stalledAtMaxWidth = true;
+                                break;
+                            }
                         }
                         else
                         {
                             break;
                         }
+                    }
+
+                    if (!eval.Compatible && bestSwapSlots != null && nonImprovingSwaps > 0)
+                    {
+                        chosen.Clear();
+                        chosen.AddRange(bestSwapSlots);
+                        usedProds = bestSwapUsedProds;
+                        finalReducedNormW = bestSwapNormW;
                     }
                 }
                 finally
@@ -279,7 +322,8 @@ internal static partial class RankGpu
                 allowPartialCover, rng);
             return new(chosen, reqCoverSlots, legNnzAll, assigned, ProjectedTested: true,
                 InitialProjectedCompatible: initCompat, FinalProjectedCompatible: eval.Compatible,
-                ProjectedReselections: reselections);
+                ProjectedReselections: reselections, StalledAtMaxWidth: stalledAtMaxWidth,
+                ReducedNormalWeight: finalReducedNormW);
         }
 
         // Assign each invisible cell to one product. Reuse coordinates already open
@@ -367,6 +411,28 @@ internal static partial class RankGpu
                 }
             }
             return assignedInvCells;
+        }
+
+        internal static (bool Compatible, bool StalledAtMaxWidth, int ReturnedReducedNormalWeight, int VerifiedActualReducedNormalWeight)
+            ProbeNonlinearSupportRevertForTest(int[] baseX, int p, Random rng)
+        {
+            int[] res = FieldResidual(baseX, p);
+            var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res);
+            var sub = Evaluate216(baseX, p, null, res);
+            bool initClean = sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
+                sub.PairedDeficientBlocks == 0 && sub.LocalRankSumDeficientBlocks == 0;
+            var initCover = ComputeNonlinearSupportCover(baseX, p, res);
+            Span<bool> lockedCol48 = stackalloc bool[Width];
+            lockedCol48.Clear();
+            var support = SelectNonlinearSupport(baseX, p, null, lockedCol48, mw, initCover,
+                initCover.InvisibleCells ?? [], initClean, allowPartialCover: false, rng, res, out _)
+                ?? throw new InvalidOperationException("Expected non-null nonlinear support.");
+            using var verifyProj = new IncrementalProjectionState(baseX, p, res);
+            for (int i = 0; i < support.Slots.Count; i++)
+                verifyProj.AddSlot(support.Slots[i].Prod, support.Slots[i].FixedAxis);
+            var actualEval = verifyProj.Evaluate(reachOnly: false);
+            int actualWeight = actualEval.Compatible ? 0 : actualEval.ReducedNormalWeight;
+            return (support.FinalProjectedCompatible, support.StalledAtMaxWidth, support.ReducedNormalWeight, actualWeight);
         }
     }
 }

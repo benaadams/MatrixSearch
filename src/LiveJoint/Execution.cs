@@ -125,28 +125,26 @@ internal static partial class RankGpu
 
         private JointPrepared[] PrepareRotatedPass(PreparedJointBatch batch, int[] slots, int pass, int trials)
         {
-            foreach (int k in slots)
-            {
-                ref readonly var state = ref batch.Progress[k];
-                if (!state.ExactMode || !state.ExactViable)
-                    continue;
-                ref readonly var st = ref batch.ActiveStates[k];
-                if (LiveState.CanCloseAll216InOnePass(st.X, st.P, st.Starts, st.Axes, st.Blocks, out _))
-                    JointExactRotatedPassViable++;
-            }
-
             var preps = new JointPrepared[slots.Length];
+            int viableHits = 0;
             void Prepare(int i)
             {
                 int k = slots[i];
                 ref readonly var st = ref batch.ActiveStates[k];
+                ref readonly var state = ref batch.Progress[k];
+                if (state.ExactMode && state.ExactViable &&
+                    LiveState.CanCloseAll216InOnePass(st.X, st.P, st.Starts, st.Axes, st.Blocks, out _))
+                {
+                    Interlocked.Increment(ref viableHits);
+                }
                 preps[i] = PrepareJoint(st.X, st.P, st.Starts, st.Axes, null, st.Rng.Next(), trials, blocks: st.Blocks,
-                    accept: st.Accept, scoreCeiling: ComputeScoreCeiling(st, batch.Progress[k], pass));
+                    accept: st.Accept, scoreCeiling: ComputeScoreCeiling(st, state, pass));
             }
             if (slots.Length == 1)
                 Prepare(0);
             else
                 Parallel.For(0, slots.Length, Prepare);
+            JointExactRotatedPassViable += viableHits;
             return preps;
         }
 
