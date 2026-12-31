@@ -454,7 +454,12 @@ internal static partial class RankGpu
             JointPrepared[] Preps,
             TiedColumnWorkspace[]? Workspaces = null);
 
+        private const int SignedEngine = 8;
+        private sealed record SignedPendingBatch(SignedBatchPlan Plan, JointAsyncPending GpuWork);
         private Task<PreparedSignedBatch>? stagedSigned;
+        private SignedPendingBatch? pendingSigned;
+        private bool launchingSigned;
+        private double pendingSignedReward;
         private TiedColumnWorkspace[]? spareSignedWorkspaces;
 
         internal SignedBatchPlan PlanSignedJobsReadOnly(int seed, int pairs, int signedTrials, int tiedTrials)
@@ -552,85 +557,50 @@ internal static partial class RankGpu
             return new PreparedSignedBatch(plan, preps, workspaces);
         }
 
+        internal bool HasStagedSignedForTest => stagedSigned != null;
+
+        internal void StageSyntheticPendingSignedForTest(
+            SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] results, double processMs, Task? work = null)
+        {
+            var gpuPending = new JointAsyncPending(results.Length, batchMs: 1.5f)
+            {
+                ProcessMs = processMs,
+                Work = work ?? Task.CompletedTask,
+            };
+            results.CopyTo(gpuPending.Results, 0);
+            pendingSigned = new(plan, gpuPending);
+        }
+
         internal void StageSignedBatch(int seed, int pairs = 6, int signedTrials = 4096, int tiedTrials = 4096)
         {
-            if (stagedSigned != null || SignedLanes.Count == 0 || TiedLanes.Count == 0)
+            if (stagedSigned != null || pendingSigned != null || launchingSigned || SignedLanes.Count == 0 || TiedLanes.Count == 0)
                 return;
             var plan = PlanSignedJobsReadOnly(seed, pairs, signedTrials, tiedTrials);
             stagedSigned = Task.Run(() => BuildPreparedSignedBatch(plan));
         }
 
-        internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunSignedBatch(int seed, int pairs = 6,
-            int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null)
+        internal void CollectPendingSigned(bool finish)
         {
-            if (stagedSigned is { } task)
-            {
-                stagedSigned = null;
-                long waitStart = Phases.Mark();
-                var prepared = task.GetAwaiter().GetResult();
-                Phases.Add(Phases.Stage, waitStart);
-                if (prepared.Plan.Pairs == Math.Clamp(pairs, 1, 6) &&
-                    prepared.Plan.SignedTrials == signedTrials &&
-                    prepared.Plan.TiedTrials == tiedTrials)
-                    return CommitAndExecuteSignedBatch(prepared, beforeLaunch);
-            }
-            return SignedAndTiedBatchStep(seed, pairs, signedTrials, tiedTrials, beforeLaunch);
+            if (pendingSigned is not { } pending || (!finish && !pending.GpuWork.Work.IsCompleted))
+                return;
+            pendingSigned = null;
+            pending.GpuWork.Work.GetAwaiter().GetResult();
+            Phases.Add(SignedEngine, Phases.Process, pending.GpuWork.ProcessMs);
+            var (hit, reward) = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results);
+            pendingSignedReward += reward;
+            if (hit != null)
+                deferredProofs.Enqueue(hit);
         }
 
-        internal (int[]? Hit, double Ms, double Reward) SignedAndTiedBatchStep(int seed, int pairs = 4,
-            int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null)
+        private (int[]? Hit, double Reward) CommitSignedBatchResults(SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] solved)
         {
-            long syncStart = Phases.Mark();
-            var plan = PlanSignedJobsReadOnly(seed, pairs, signedTrials, tiedTrials);
-            var prepared = BuildPreparedSignedBatch(plan);
-            Phases.Add(Phases.Rebuild, syncStart);
-            return CommitAndExecuteSignedBatch(prepared, beforeLaunch);
-        }
-
-        internal void CommitSignedInputs(PreparedSignedBatch batch)
-        {
-            var plan = batch.Plan;
-            var preps = batch.Preps;
-            SignedDispatches += plan.Pairs;
-            TiedVisits += plan.Pairs;
-            TiedSkipped += plan.Skipped;
-            for (int k = 0; k < plan.Pairs; k++)
-            {
-                var item = plan.Items[k];
-                var sLane = item.SignedLane;
-                long sVis = sLane.Visits++;
-                if (item.SignedReseed)
-                {
-                    sLane.Reseeds++;
-                    sLane.LastReseed = sVis;
-                }
-                sLane.Current = preps[2 * k].X;
-
-                var tLane = item.TiedLane;
-                tLane.Visits++;
-                if (item.TiedReseed)
-                    tLane.Reseeds++;
-                tLane.Current = preps[2 * k + 1].X;
-            }
-        }
-
-        private (int[]? Hit, double Ms, double Reward) CommitAndExecuteSignedBatch(PreparedSignedBatch batch, Action? beforeLaunch)
-        {
-            long inputStart = Phases.Mark();
-            CommitSignedInputs(batch);
-            Phases.Add(Phases.Commit, inputStart);
-            var plan = batch.Plan;
-            var preps = batch.Preps;
-            int total = 2 * plan.Pairs;
-            var solved = JointBatchStep(preps, beforeLaunch);
-            Interlocked.Exchange(ref spareSignedWorkspaces, batch.Workspaces);
             long commitStart = Phases.Mark();
-            double totalMs = 0, totalReward = 0;
+            int total = 2 * plan.Pairs;
+            double totalReward = 0;
             int[]? hit = null;
             for (int idx = 0; idx < total; idx++)
             {
                 var (x, errors, ms) = solved[idx];
-                totalMs += ms;
                 if (Skip47)
                 {
                     var pair = plan.Items[idx / 2];
@@ -678,8 +648,107 @@ internal static partial class RankGpu
                     }
                 }
             }
-            Phases.Add(Phases.Commit, commitStart);
-            return (hit, totalMs, totalReward);
+            Phases.Add(SignedEngine, Phases.Commit, commitStart);
+            return (hit, totalReward);
+        }
+
+        internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunSignedBatch(int seed, int pairs = 6,
+            int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null)
+        {
+            CollectPendingSigned(finish: true);
+            if (TakeWorkerProof() is { } priorHit)
+            {
+                double rew = pendingSignedReward;
+                pendingSignedReward = 0;
+                return (priorHit, 0, rew);
+            }
+            if (stagedSigned is { } task)
+            {
+                stagedSigned = null;
+                long waitStart = Phases.Mark();
+                var prepared = task.GetAwaiter().GetResult();
+                Phases.Add(Phases.Stage, waitStart);
+                if (prepared.Plan.Pairs == Math.Clamp(pairs, 1, 6) &&
+                    prepared.Plan.SignedTrials == signedTrials &&
+                    prepared.Plan.TiedTrials == tiedTrials)
+                    return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess: directory.Length > 0);
+            }
+            return SignedAndTiedBatchStep(seed, pairs, signedTrials, tiedTrials, beforeLaunch, asyncPostProcess: directory.Length > 0);
+        }
+
+        internal (int[]? Hit, double Ms, double Reward) SignedAndTiedBatchStep(int seed, int pairs = 4,
+            int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null, bool asyncPostProcess = false)
+        {
+            CollectPendingSigned(finish: true);
+            long syncStart = Phases.Mark();
+            var plan = PlanSignedJobsReadOnly(seed, pairs, signedTrials, tiedTrials);
+            var prepared = BuildPreparedSignedBatch(plan);
+            Phases.Add(Phases.Rebuild, syncStart);
+            return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess);
+        }
+
+        internal void CommitSignedInputs(PreparedSignedBatch batch)
+        {
+            var plan = batch.Plan;
+            var preps = batch.Preps;
+            SignedDispatches += plan.Pairs;
+            TiedVisits += plan.Pairs;
+            TiedSkipped += plan.Skipped;
+            for (int k = 0; k < plan.Pairs; k++)
+            {
+                var item = plan.Items[k];
+                var sLane = item.SignedLane;
+                long sVis = sLane.Visits++;
+                if (item.SignedReseed)
+                {
+                    sLane.Reseeds++;
+                    sLane.LastReseed = sVis;
+                }
+                sLane.Current = preps[2 * k].X;
+
+                var tLane = item.TiedLane;
+                tLane.Visits++;
+                if (item.TiedReseed)
+                    tLane.Reseeds++;
+                tLane.Current = preps[2 * k + 1].X;
+            }
+        }
+
+        private (int[]? Hit, double Ms, double Reward) CommitAndExecuteSignedBatch(
+            PreparedSignedBatch batch, Action? beforeLaunch, bool asyncPostProcess = false)
+        {
+            long inputStart = Phases.Mark();
+            CommitSignedInputs(batch);
+            Phases.Add(Phases.Commit, inputStart);
+            var plan = batch.Plan;
+            var preps = batch.Preps;
+            double carriedReward = pendingSignedReward;
+            pendingSignedReward = 0;
+
+            if (asyncPostProcess)
+            {
+                JointAsyncPending gpuPending;
+                launchingSigned = true;
+                try
+                {
+                    gpuPending = LaunchJointBatchAsync(preps, SignedEngine, beforeLaunch);
+                }
+                finally
+                {
+                    launchingSigned = false;
+                }
+                Interlocked.Exchange(ref spareSignedWorkspaces, batch.Workspaces);
+                pendingSigned = new(plan, gpuPending);
+                return (TakeWorkerProof(), gpuPending.BatchMs, carriedReward);
+            }
+
+            var solved = JointBatchStep(preps, beforeLaunch);
+            Interlocked.Exchange(ref spareSignedWorkspaces, batch.Workspaces);
+            double totalMs = 0;
+            for (int idx = 0; idx < 2 * plan.Pairs; idx++)
+                totalMs += solved[idx].Ms;
+            var (hit, totalReward) = CommitSignedBatchResults(plan, solved);
+            return (hit, totalMs, carriedReward + totalReward);
         }
     }
 }

@@ -599,6 +599,59 @@ internal static partial class RankGpu
         private readonly object crossTransferGate = new();
         internal Task? crossTransferWorker;
 
+        private (int PAux, int[] AuxFactors, int[] AuxBasisInv)[] CollectSiblingCleanAux(
+            int rank, int pSrc, string origin, string groupTag, bool cloneArrays)
+        {
+            int w = rank * Width;
+            ReadOnlySpan<int> targetPrimes = [7, 11, 13];
+            var auxList = new List<(int PAux, int[] AuxFactors, int[] AuxBasisInv)>(4);
+            for (int pi = 0; pi < targetPrimes.Length; pi++)
+            {
+                int pAux = targetPrimes[pi];
+                if (pAux == pSrc)
+                    continue;
+                PrimeLane? bestOverall = null;
+                (int Err, int Shear, int Holes, int Tier) bestOverallKey = (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
+                PrimeLane? bestSameGroup = null;
+                (int Err, int Shear, int Holes, int Tier) bestGroupKey = (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
+
+                for (int i = 0; i < PrimeLanes.Count; i++)
+                {
+                    var l = PrimeLanes[i];
+                    if (l.P != pAux || l.Rank != rank || l.CleanBest.Length != w || l.CleanBestErrors <= 0)
+                        continue;
+                    int tier = l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2;
+                    var key = (l.CleanBestErrors, l.CleanBestShearFailures, l.CleanBestTargetHoles, tier);
+                    if (key.CompareTo(bestOverallKey) < 0)
+                    {
+                        bestOverall = l;
+                        bestOverallKey = key;
+                    }
+                    if (tier <= 1 && key.CompareTo(bestGroupKey) < 0)
+                    {
+                        bestSameGroup = l;
+                        bestGroupKey = key;
+                    }
+                }
+
+                if (bestOverall != null)
+                {
+                    auxList.Add((pAux,
+                        cloneArrays ? bestOverall.CleanBest.ToArray() : bestOverall.CleanBest,
+                        cloneArrays ? bestOverall.BasisInv.ToArray() : bestOverall.BasisInv));
+                }
+                if (bestSameGroup != null &&
+                    !ReferenceEquals(bestSameGroup, bestOverall) &&
+                    (bestOverall == null || !bestSameGroup.CleanBest.AsSpan().SequenceEqual(bestOverall.CleanBest)))
+                {
+                    auxList.Add((pAux,
+                        cloneArrays ? bestSameGroup.CleanBest.ToArray() : bestSameGroup.CleanBest,
+                        cloneArrays ? bestSameGroup.BasisInv.ToArray() : bestSameGroup.BasisInv));
+                }
+            }
+            return [.. auxList];
+        }
+
         // Offload multi-prime CRT synthesis and 56-step four-law CPU polish rescue onto a background worker
         // during live runs (directory.Length > 0) so UpdateProtectedCleanArchive never stalls CUDA dispatch,
         // while keeping unit-test and startup refresh transfers synchronous and deterministic.
@@ -618,36 +671,10 @@ internal static partial class RankGpu
                 ? origin[(origin.LastIndexOf('/') + 1)..]
                 : origin;
 
-            ReadOnlySpan<int> targetPrimes = [7, 11, 13];
-            var auxList = new List<(int PAux, int[] AuxFactors, int[] AuxBasisInv)>(2);
-            for (int pi = 0; pi < targetPrimes.Length; pi++)
-            {
-                int pAux = targetPrimes[pi];
-                if (pAux == pSrc)
-                    continue;
-                PrimeLane? bestAux = null;
-                int bestTier = int.MaxValue, bestErr = int.MaxValue;
-                for (int i = 0; i < PrimeLanes.Count; i++)
-                {
-                    var l = PrimeLanes[i];
-                    if (l.P != pAux || l.Rank != rank || l.CleanBest.Length != w || l.CleanBestErrors <= 0)
-                        continue;
-                    int tier = l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2;
-                    if (tier < bestTier || (tier == bestTier && l.CleanBestErrors < bestErr))
-                    {
-                        bestAux = l;
-                        bestTier = tier;
-                        bestErr = l.CleanBestErrors;
-                    }
-                }
-                if (bestAux != null)
-                    auxList.Add((pAux, bestAux.CleanBest.ToArray(), bestAux.BasisInv.ToArray()));
-            }
-
             var item = new CrossPrimeTransferWorkItem(
                 rank, pSrc, origin, groupTag,
                 sourceFactors.ToArray(), sourceLane.BasisInv.ToArray(),
-                [.. auxList]);
+                CollectSiblingCleanAux(rank, pSrc, origin, groupTag, cloneArrays: true));
 
             lock (crossTransferGate)
             {
@@ -695,52 +722,181 @@ internal static partial class RankGpu
         private static CrossPrimeTransferBatchResult ExecuteCrossPrimeTransferWorkItem(in CrossPrimeTransferWorkItem item)
         {
             int rank = item.Rank, pSrc = item.PSrc;
+            string itemOrigin = item.Origin, itemGroup = item.GroupTag;
             int[] stdFactors = item.SourceBasisInv.Length == 48 && !IsIdentityFrame48(item.SourceBasisInv)
                 ? UnapplyBasisFrame(item.SourceFactors, item.SourceBasisInv, pSrc)
                 : item.SourceFactors;
 
-            var preExistingAux = new Dictionary<int, int[]>(item.PreExistingAux.Length);
+            var preExistingAux = new Dictionary<int, List<int[]>>(2);
             for (int i = 0; i < item.PreExistingAux.Length; i++)
             {
                 var (pAux, auxFactors, auxBasis) = item.PreExistingAux[i];
-                preExistingAux[pAux] = auxBasis.Length == 48 && !IsIdentityFrame48(auxBasis)
+                int[] stdAux = auxBasis.Length == 48 && !IsIdentityFrame48(auxBasis)
                     ? UnapplyBasisFrame(auxFactors, auxBasis, pAux)
                     : auxFactors;
+                if (!preExistingAux.TryGetValue(pAux, out var list))
+                {
+                    list = new List<int[]>(2);
+                    preExistingAux[pAux] = list;
+                }
+                bool dupAux = false;
+                for (int j = 0; j < list.Count; j++)
+                    if (list[j].AsSpan().SequenceEqual(stdAux))
+                    {
+                        dupAux = true;
+                        break;
+                    }
+                if (!dupAux)
+                    list.Add(stdAux);
             }
 
             int tried = 0, crtTried = 0;
-            var prepared = new List<PreparedCrossPrimeCandidate>(4);
+            var prepared = new List<PreparedCrossPrimeCandidate>(8);
+            var singleCanons = new Dictionary<int, int[]>(2);
+            var freshSingleAux = new Dictionary<int, int[]>(2);
             ReadOnlySpan<int> targetPrimes = [7, 11, 13];
+
+            // Phase 1: Single-prime WeightedSamples transfers across both sibling primes.
+            // Any successful four-law candidate immediately becomes a fresh CRT partner for Phase 2
+            // so pSrc -> q1 cascades directly into (pSrc, q1) -> q2 within the same work item.
             for (int pi = 0; pi < targetPrimes.Length; pi++)
             {
                 int q = targetPrimes[pi];
                 if (q == pSrc)
                     continue;
                 tried++;
-                int[]? singleCanon = null;
                 if (TransferWeightedSamplesAcrossPrimes(stdFactors, pSrc, q, out int[] xfer))
                 {
-                    singleCanon = xfer.ToArray();
+                    int[] singleCanon = xfer.ToArray();
                     CanonicalizeProductGaugeHeight(singleCanon, q);
+                    singleCanons[q] = singleCanon;
                     if (TryPrepareTransferredCleanCandidate(rank, item.Origin, item.GroupTag, q, xfer, fromMultiPrimeCrt: false, out var cand))
+                    {
                         prepared.Add(cand);
+                        // An unedited single-prime transfer has the exact same balanced integer lift as pSrc,
+                        // so 2-prime CRT with pSrc adds new information only when q's four-law repair or polish moved it.
+                        if (cand.Errors > 0 && !cand.Factors.AsSpan().SequenceEqual(singleCanon))
+                            freshSingleAux[q] = cand.Factors;
+                    }
                 }
+            }
 
+            static (int Errors, int Shear, int Holes) CandidateQuality(in PreparedCrossPrimeCandidate c) =>
+                (c.Errors, c.CleanInfo?.ShearFailures ?? 8, c.CleanInfo?.TargetHoles ?? 64);
+
+            // Phase 2: Two-prime shared-pivot InChart CRT synthesis using retained sibling CleanBest records first
+            // (rank-wide leader + same-group leader), followed by any distinct fresh Phase-1 single-prime transfer.
+            var bestFreshCrt = new Dictionary<int, PreparedCrossPrimeCandidate>(2);
+            var seenCrtCanons = new Dictionary<int, List<int[]>>(2);
+            for (int pi = 0; pi < targetPrimes.Length; pi++)
+            {
+                int q = targetPrimes[pi];
+                if (q == pSrc)
+                    continue;
                 int pAux = 7 + 11 + 13 - pSrc - q;
-                if (preExistingAux.TryGetValue(pAux, out int[]? auxStd))
+                singleCanons.TryGetValue(q, out int[]? singleCanon);
+                var qSeen = new List<int[]>(4);
+                seenCrtCanons[q] = qSeen;
+
+                void TryCrtWithPartner(int[] auxStd)
                 {
                     tried++;
                     crtTried++;
-                    if (TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, auxStd, pAux, q, out int[] crtXfer, out _))
+                    if (!TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, auxStd, pAux, q, out int[] crtXfer, out _))
+                        return;
+                    int[] crtCanon = crtXfer.ToArray();
+                    CanonicalizeProductGaugeHeight(crtCanon, q);
+                    if (singleCanon != null && crtCanon.AsSpan().SequenceEqual(singleCanon))
+                        return;
+                    for (int si = 0; si < qSeen.Count; si++)
+                        if (crtCanon.AsSpan().SequenceEqual(qSeen[si]))
+                            return;
+                    qSeen.Add(crtCanon);
+                    if (TryPrepareTransferredCleanCandidate(rank, itemOrigin, itemGroup, q, crtXfer, fromMultiPrimeCrt: true, out var crtCand))
                     {
-                        int[] crtCanon = crtXfer.ToArray();
-                        CanonicalizeProductGaugeHeight(crtCanon, q);
-                        if (singleCanon == null || !crtCanon.AsSpan().SequenceEqual(singleCanon))
+                        prepared.Add(crtCand);
+                        if (crtCand.Errors > 0 &&
+                            (!bestFreshCrt.TryGetValue(q, out var prevBest) ||
+                             CandidateQuality(in crtCand).CompareTo(CandidateQuality(in prevBest)) < 0))
                         {
-                            if (TryPrepareTransferredCleanCandidate(rank, item.Origin, item.GroupTag, q, crtXfer, fromMultiPrimeCrt: true, out var crtCand))
-                                prepared.Add(crtCand);
+                            bestFreshCrt[q] = crtCand;
                         }
                     }
+                }
+
+                preExistingAux.TryGetValue(pAux, out var preList);
+                if (preList != null)
+                {
+                    for (int i = 0; i < preList.Count; i++)
+                        TryCrtWithPartner(preList[i]);
+                }
+                if (freshSingleAux.TryGetValue(pAux, out int[]? freshAux))
+                {
+                    bool dupWithPre = false;
+                    if (preList != null)
+                    {
+                        for (int i = 0; i < preList.Count; i++)
+                            if (preList[i].AsSpan().SequenceEqual(freshAux))
+                            {
+                                dupWithPre = true;
+                                break;
+                            }
+                    }
+                    if (!dupWithPre)
+                        TryCrtWithPartner(freshAux);
+                }
+            }
+
+            // Phase 3: One-hop CRT round-trip back-propagation — when (pSrc, pAux_old) -> q1 synthesizes a cleaner
+            // four-law record on q1 (e.g., 0/8 shear or fewer target holes), pair (pSrc, q1_new) -> pAux to upgrade
+            // pAux into the same shared-pivot rational gauge within the same bounded work item.
+            if (bestFreshCrt.Count > 0)
+            {
+                for (int pi = 0; pi < targetPrimes.Length; pi++)
+                {
+                    int q = targetPrimes[pi];
+                    if (q == pSrc)
+                        continue;
+                    int pAux = 7 + 11 + 13 - pSrc - q;
+                    if (!bestFreshCrt.TryGetValue(pAux, out var bestPartnerCand))
+                        continue;
+                    int[] crtPartner = bestPartnerCand.Factors;
+                    if (freshSingleAux.TryGetValue(pAux, out int[]? fSing) && crtPartner.AsSpan().SequenceEqual(fSing))
+                        continue;
+                    bool dupPre = false;
+                    if (preExistingAux.TryGetValue(pAux, out var preList))
+                    {
+                        for (int i = 0; i < preList.Count; i++)
+                            if (crtPartner.AsSpan().SequenceEqual(preList[i]))
+                            {
+                                dupPre = true;
+                                break;
+                            }
+                    }
+                    if (dupPre)
+                        continue;
+
+                    tried++;
+                    crtTried++;
+                    if (!TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, crtPartner, pAux, q, out int[] backXfer, out _))
+                        continue;
+                    int[] backCanon = backXfer.ToArray();
+                    CanonicalizeProductGaugeHeight(backCanon, q);
+                    if (singleCanons.TryGetValue(q, out int[]? sCan) && backCanon.AsSpan().SequenceEqual(sCan))
+                        continue;
+                    var qSeen = seenCrtCanons[q];
+                    bool dup = false;
+                    for (int si = 0; si < qSeen.Count; si++)
+                        if (backCanon.AsSpan().SequenceEqual(qSeen[si]))
+                        {
+                            dup = true;
+                            break;
+                        }
+                    if (dup)
+                        continue;
+                    qSeen.Add(backCanon);
+                    if (TryPrepareTransferredCleanCandidate(rank, itemOrigin, itemGroup, q, backXfer, fromMultiPrimeCrt: true, out var backCand))
+                        prepared.Add(backCand);
                 }
             }
             return new(tried, crtTried, prepared);
@@ -962,26 +1118,10 @@ internal static partial class RankGpu
                 ? origin[(origin.LastIndexOf('/') + 1)..]
                 : origin;
 
-            ReadOnlySpan<int> targetPrimes = [7, 11, 13];
-            var auxList = new List<(int PAux, int[] AuxFactors, int[] AuxBasisInv)>(2);
-            for (int pi = 0; pi < targetPrimes.Length; pi++)
-            {
-                int pAux = targetPrimes[pi];
-                if (pAux == pSrc)
-                    continue;
-                var auxLane = PrimeLanes
-                    .Where(l => l.P == pAux && l.Rank == rank && l.CleanBest.Length == w && l.CleanBestErrors > 0)
-                    .OrderBy(l => l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2)
-                    .ThenBy(l => l.CleanBestErrors)
-                    .FirstOrDefault();
-                if (auxLane != null)
-                    auxList.Add((pAux, auxLane.CleanBest, auxLane.BasisInv));
-            }
-
             var result = ExecuteCrossPrimeTransferWorkItem(new(
                 rank, pSrc, origin, groupTag,
                 sourceFactors, sourceLane.BasisInv,
-                [.. auxList]));
+                CollectSiblingCleanAux(rank, pSrc, origin, groupTag, cloneArrays: false)));
             CrossPrimeTransfersTried += result.TransfersTried;
             CrossPrimeCrtTried += result.CrtTried;
             for (int i = 0; i < result.Candidates.Count; i++)
@@ -994,7 +1134,11 @@ internal static partial class RankGpu
                 .Where(l => (!Skip47 || l.Rank <= 46) && l.Rank >= 40 &&
                     l.CleanBest.Length == l.Rank * Width && l.CleanBestErrors > 0)
                 .GroupBy(l => (l.Rank, l.P))
-                .Select(g => g.OrderBy(l => l.CleanBestErrors).First())
+                .Select(g => g
+                    .OrderBy(l => l.CleanBestErrors)
+                    .ThenBy(l => l.CleanBestShearFailures)
+                    .ThenBy(l => l.CleanBestTargetHoles)
+                    .First())
                 .ToArray();
             for (int i = 0; i < leaders.Length; i++)
                 TryTransferCleanRecordAcrossPrimes(leaders[i], leaders[i].CleanBest, isRefresh: true);

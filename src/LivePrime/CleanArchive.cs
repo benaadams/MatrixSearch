@@ -327,7 +327,9 @@ internal static partial class RankGpu
                 if (!isRefresh)
                 {
                     lane.OwnerState?.EnqueueCleanCpuPolish(lane, y, errors);
-                    if (allowCrossPrimeTransfer && (prevErr == 4097 || errors < prevErr))
+                    bool improvedTransferableStructure = errors == prevErr &&
+                        (shearFail < prevShear || targetHoles < prevHoles || nlCover < prevNlCov || maxResRank < prevMaxResRk);
+                    if (allowCrossPrimeTransfer && (prevErr == 4097 || errors < prevErr || improvedTransferableStructure))
                         lane.OwnerState?.ScheduleOrRunCrossPrimeCleanTransfer(lane, y);
                 }
 

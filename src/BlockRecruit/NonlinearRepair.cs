@@ -138,6 +138,7 @@ internal static partial class RankGpu
             }
 
             int[] res = FieldResidual(baseX, p);
+            int initErr = res.Length - res.AsSpan().Count(0);
             var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res);
             int m = mw.Witnesses.Length;
             baseWitnesses = mw.Witnesses;
@@ -167,18 +168,24 @@ internal static partial class RankGpu
                 coverageMetrics = new(initCover.InvisibleErrors, initCover.ColdErrors, selectedSupportCovered, 0, 0);
                 return false;
             }
-            if (!support.FinalProjectedCompatible)
+            int retryNormCap = (!allowPartialCover || initClean) ? 12 : 4;
+            bool shouldRetryProjection = !support.FinalProjectedCompatible &&
+                (!allowPartialCover || initClean || initErr <= 36) &&
+                (!support.StalledAtMaxWidth || support.ReducedNormalWeight <= retryNormCap || selectedSupportCovered < initCover.InvisibleErrors);
+            if (shouldRetryProjection)
             {
                 bool origInitCompat = support.InitialProjectedCompatible;
                 int totalResel = support.ProjectedReselections;
-                for (int retry = 0; retry < 2 && !support.FinalProjectedCompatible; retry++)
+                int maxRetries = support.StalledAtMaxWidth && support.ReducedNormalWeight > 6 ? 1 : 2;
+                for (int retry = 0; retry < maxRetries && !support.FinalProjectedCompatible; retry++)
                 {
                     var altSupport = SelectNonlinearSupport(baseX, p, evalBasis, lockedCol48, mw, initCover, invCells,
                         initClean, allowPartialCover, rng, res, out int altCovered);
                     if (altSupport == null)
                         continue;
                     totalResel += altSupport.ProjectedReselections + 1;
-                    if (altSupport.FinalProjectedCompatible || altCovered > selectedSupportCovered)
+                    if (altSupport.FinalProjectedCompatible || altCovered > selectedSupportCovered ||
+                        (altCovered == selectedSupportCovered && altSupport.ReducedNormalWeight < support.ReducedNormalWeight))
                     {
                         support = altSupport with
                         {
@@ -200,7 +207,6 @@ internal static partial class RankGpu
 
             int[] cand = new int[baseX.Length];
             int[] cRes = new int[4096];
-            int initErr = res.Length - res.AsSpan().Count(0);
             int pivotBudget = Math.Max(k + 2, (16 * k - reqCoverSlots) / 4);
             int primaryMSolve = initClean
                 ? Math.Min(m, Math.Max(4, Math.Min(mw.NormalWeight, pivotBudget)))
@@ -379,8 +385,9 @@ internal static partial class RankGpu
             nonlinearMask = bestUsedMask;
             beforeHelperWitnessesCleared = Math.Max(0, best.Cleared);
 
+            bool enforceSingleLegHelpers = strictSingleLegHelpers || best.Check.LinearCompatible || best.Check.Violations <= 8;
             int[] lockedHelperAxis = ProjectLinearHelpers(bestCand, bestRes, p, evalBasis, best.Errors, nonlinearMask,
-                lockedCol48, initSub, initClean, checkFullSub, strictSingleLegHelpers, rng, out helperWindowIds);
+                lockedCol48, initSub, initClean, checkFullSub, enforceSingleLegHelpers, rng, out helperWindowIds);
 
             // Independently replay the returned residual after the incremental edits.
             if (!FieldResidual(bestCand, p).AsSpan().SequenceEqual(bestRes))

@@ -164,6 +164,36 @@ internal static partial class RankGpu
                 : Array.ConvertAll(ids, _ => rng.Next(3));
             bool perturbed = false;
             LiveState.FlatVerdict? knownFlatVerdict = null;
+            int minCrossRankGuard = 0;
+
+            if (primeLane != null && !state.BlockRecruitMode && primeLane.FeasibleErrors > 1)
+            {
+                bool fromFloorBest = primeLane.HasActiveFloorEscape && SameParentFactors(primeLane.FloorBest, parent.Factors);
+                bool pinnedEscapeTurn = !fromFloorBest &&
+                    primeLane.IsPinnedAtCrossFloor &&
+                    SameParentFactors(primeLane.FeasibleBest, parent.Factors) &&
+                    ((job.CutTurn / 3 + k) & 3) == 1;
+                if (fromFloorBest || pinnedEscapeTurn)
+                {
+                    int targetMinCf = Math.Min(64, Math.Max(64 - primeLane.FeasibleCrossFloor + 1, 64 - primeLane.FeasibleErrors + 1));
+                    int curMinCf = LiveState.MinCrossFlatteningRank(x, p);
+                    if (curMinCf < targetMinCf &&
+                        LiveState.TryLiftCrossFlatteningFloor(x, p, targetMinCf, rng, out int[] liftedFloorX, out _, out curMinCf))
+                    {
+                        x = liftedFloorX;
+                        perturbed = true;
+                        int targetW = Math.Max(ids.Length, 16);
+                        ids = LiveState.SelectQuotientWindow(x, FieldResidual(x, p), p, Math.Min(job.ParentRank, targetW), rng, out _);
+                        starts = Array.ConvertAll(ids, static t => t * Width);
+                        axes = LiveState.SelectBlockAwareJointAxes(x, p, ids, null, rng);
+                    }
+                    if (curMinCf >= targetMinCf)
+                    {
+                        minCrossRankGuard = targetMinCf;
+                        state.WitnessEscaped = perturbed;
+                    }
+                }
+            }
 
             // If Kruskal-pencil / shrunk-subspace / Tucker-core compound exterior screening already proves
             // this ExactMode window cannot close even with all three legs free, redraw or escalate width (12 -> 16 -> 20 -> 24).
@@ -281,7 +311,7 @@ internal static partial class RankGpu
                 }
             }
 
-            bool holdClean = state.ParentFourLawClean && state.ExactMode && ((job.CutTurn + k) & 1) == 0;
+            bool holdClean = (state.ParentFourLawClean && state.ExactMode && ((job.CutTurn + k) & 1) == 0) || minCrossRankGuard > 0;
             if (job.Perturb && !holdClean)
             {
                 for (int i = 0; i < Math.Min(2, starts.Length); i++)
@@ -336,7 +366,7 @@ internal static partial class RankGpu
                         knownFlatVerdict = null;
                     }
                 }
-                else if (state.ExactMode && ((job.CutTurn + k) & 1) == 1)
+                else if (state.ExactMode && minCrossRankGuard == 0 && ((job.CutTurn + k) & 1) == 1)
                 {
                     if (TryEscapeWindow(primeLane, p, ids, rng, false, false, ref state, ref x, ref starts, ref axes))
                     {
@@ -406,7 +436,7 @@ internal static partial class RankGpu
             // Can the window's products be replaced, all legs free? A live verdict is an exact endpoint.
             var finalFlatVerdict = knownFlatVerdict ?? LiveState.CheckJointWindow(x, p, starts);
             state.FlatDead = finalFlatVerdict == LiveState.FlatVerdict.Dead;
-            var accept = primeLane != null ? BuildWindowGuard(x, p, primeLane) : null;
+            var accept = primeLane != null ? BuildWindowGuard(x, p, primeLane, minCrossRankGuard) : null;
             window = new(job, x, starts, axes, null, accept, rng, perturbed);
             return true;
         }
@@ -496,9 +526,15 @@ internal static partial class RankGpu
             return true;
         }
 
-        private static Func<int[], bool> BuildWindowGuard(int[] x, int p, LiveState.PrimeLane lane)
+        internal static Func<int[], bool> BuildWindowGuardForTest(int[] x, int p, LiveState.PrimeLane lane, int minCrossRankGuard = 0) =>
+            BuildWindowGuard(x, p, lane, minCrossRankGuard);
+
+        private static Func<int[], bool> BuildWindowGuard(int[] x, int p, LiveState.PrimeLane lane, int minCrossRankGuard = 0)
         {
             var basis = lane.BasisInv;
+            int enforcedMinCf = minCrossRankGuard > 0 && LiveState.MinCrossFlatteningRank(x, p) >= minCrossRankGuard
+                ? minCrossRankGuard
+                : 0;
             LiveState.Evaluate216FastGate(x, p, basis, out int parentDef, out int parentSpanDef);
             if (parentDef == 0 && parentSpanDef == 0)
             {
@@ -507,6 +543,8 @@ internal static partial class RankGpu
                 return y =>
                 {
                     if (!LiveState.FullFeasible(y, p))
+                        return false;
+                    if (enforcedMinCf > 0 && LiveState.MinCrossFlatteningRank(y, p) < enforcedMinCf)
                         return false;
                     LiveState.Evaluate216FastGate(y, p, basis, out int deficient, out int span);
                     if (deficient != 0 || span != 0)
@@ -518,10 +556,16 @@ internal static partial class RankGpu
                 };
             }
             if (parentDef >= lane.FeasibleDeficientBlocks)
-                return y => LiveState.FullFeasible(y, p);
+            {
+                return enforcedMinCf > 0
+                    ? y => LiveState.FullFeasible(y, p) && LiveState.MinCrossFlatteningRank(y, p) >= enforcedMinCf
+                    : y => LiveState.FullFeasible(y, p);
+            }
             return y =>
             {
                 if (!LiveState.FullFeasible(y, p))
+                    return false;
+                if (enforcedMinCf > 0 && LiveState.MinCrossFlatteningRank(y, p) < enforcedMinCf)
                     return false;
                 LiveState.Evaluate216FastGate(y, p, basis, out int deficient, out _);
                 return deficient <= parentDef;

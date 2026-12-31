@@ -237,6 +237,10 @@ internal static partial class RankGpu
                         lane.FeasibleErrors <= lane.FeasibleCrossFloor + 2;
                     switch (cycle % 8)
                     {
+                        case 1 when feasibleAtCrossFloor && lane.HasActiveFloorEscape:
+                            anchor = lane.FloorBest;
+                            anchorKnownFeasible = true;
+                            break;
                         case 1 when feasibleAtCrossFloor && lane.CrossBest.Length == r * Width && 64 - lane.CrossBestMinRank < lane.FeasibleCrossFloor:
                         case 2 or 3 when lane.CrossBest.Length == r * Width:
                             anchor = lane.CrossBest;
@@ -419,74 +423,87 @@ internal static partial class RankGpu
                             long cycle = sl.Visit / 6;
                             x = sl.AnchorFactors.ToArray();
                             int[]? resA = null;
+                            bool floorLiftedOk = false;
                             if (sl.AtCrossFloor)
                             {
-                                // When FeasibleBest sits within two errors of 64 - min_a rk(Psi_a(P)), no error
-                                // drop is possible without raising cross-flattening rank. Lift 1-2 rank-one 4x4
-                                // factors on (bLeg, cLeg) to rank two along unsolved target multiplication monomials.
-                                resA = FieldResidual(x, p);
-                                Span<int> missingTargets = stackalloc int[64];
-                                int missingCount = 0;
-                                for (int i = 0; i < 4; i++)
-                                    for (int j = 0; j < 4; j++)
-                                        for (int l = 0; l < 4; l++)
+                                int targetMinCf = Math.Min(64, Math.Max(64 - sl.Lane.FeasibleCrossFloor + 1, 64 - sl.Lane.FeasibleErrors + 1));
+                                if (!sl.Lane.HasActiveFloorEscape && (cycle & 1) == 1 && sl.Lane.FeasibleErrors > 1 &&
+                                    TryLiftCrossFlatteningFloor(sl.AnchorFactors, p, targetMinCf, rng, out int[] floorLifted, out _, out _))
+                                {
+                                    x = floorLifted;
+                                    knownFeasible = true;
+                                    floorLiftedOk = true;
+                                }
+                                else
+                                {
+                                    // Fallback: lift 1-2 rank-one 4x4 factors on (bLeg, cLeg) along unsolved target monomials.
+                                    resA = FieldResidual(x, p);
+                                    Span<int> missingTargets = stackalloc int[64];
+                                    int missingCount = 0;
+                                    for (int i = 0; i < 4; i++)
+                                        for (int j = 0; j < 4; j++)
+                                            for (int l = 0; l < 4; l++)
+                                            {
+                                                int tc = ((4 * i + j) << 8) | ((4 * j + l) << 4) | (4 * l + i);
+                                                if (resA[tc] != 0)
+                                                    missingTargets[missingCount++] = tc;
+                                            }
+                                    if (missingCount > 0)
+                                    {
+                                        int bLeg = (sl.Axis + 1) % 3, cLeg = (sl.Axis + 2) % 3;
+                                        int shB = 8 - 4 * bLeg, shC = 8 - 4 * cLeg;
+                                        int lifts = 1 + (int)(cycle & 1);
+                                        for (int q = 0; q < lifts; q++)
                                         {
-                                            int tc = ((4 * i + j) << 8) | ((4 * j + l) << 4) | (4 * l + i);
-                                            if (resA[tc] != 0)
-                                                missingTargets[missingCount++] = tc;
+                                            int tc = missingTargets[rng.Next(missingCount)];
+                                            int ib = (tc >> shB) & 15, ic = (tc >> shC) & 15;
+                                            int t = FindCrossLiftProduct(x, r, bLeg, cLeg, ib, ic, rng);
+                                            int offB = Width * t + 16 * bLeg, offC = Width * t + 16 * cLeg;
+                                            if (x[offB + ib] == 0)
+                                                x[offB + ib] = rng.Next(1, p);
+                                            if (x[offC + ic] == 0)
+                                                x[offC + ic] = rng.Next(1, p);
+                                            int jb = (((ib >> 2) + 1 + rng.Next(3)) & 3) * 4 + (((ib & 3) + 1 + rng.Next(3)) & 3);
+                                            int jc = (((ic >> 2) + 1 + rng.Next(3)) & 3) * 4 + (((ic & 3) + 1 + rng.Next(3)) & 3);
+                                            if (x[offB + jb] == 0)
+                                                x[offB + jb] = rng.Next(1, p);
+                                            if (x[offC + jc] == 0)
+                                                x[offC + jc] = rng.Next(1, p);
                                         }
-                                if (missingCount > 0)
-                                {
-                                    int bLeg = (sl.Axis + 1) % 3, cLeg = (sl.Axis + 2) % 3;
-                                    int shB = 8 - 4 * bLeg, shC = 8 - 4 * cLeg;
-                                    int lifts = 1 + (int)(cycle & 1);
-                                    for (int q = 0; q < lifts; q++)
-                                    {
-                                        int tc = missingTargets[rng.Next(missingCount)];
-                                        int ib = (tc >> shB) & 15, ic = (tc >> shC) & 15;
-                                        int t = FindCrossLiftProduct(x, r, bLeg, cLeg, ib, ic, rng);
-                                        int offB = Width * t + 16 * bLeg, offC = Width * t + 16 * cLeg;
-                                        if (x[offB + ib] == 0)
-                                            x[offB + ib] = rng.Next(1, p);
-                                        if (x[offC + ic] == 0)
-                                            x[offC + ic] = rng.Next(1, p);
-                                        int jb = (((ib >> 2) + 1 + rng.Next(3)) & 3) * 4 + (((ib & 3) + 1 + rng.Next(3)) & 3);
-                                        int jc = (((ic >> 2) + 1 + rng.Next(3)) & 3) * 4 + (((ic & 3) + 1 + rng.Next(3)) & 3);
-                                        if (x[offB + jb] == 0)
-                                            x[offB + jb] = rng.Next(1, p);
-                                        if (x[offC + jc] == 0)
-                                            x[offC + jc] = rng.Next(1, p);
                                     }
                                 }
                             }
-                            if ((cycle & 1) == 0 && sl.BaselineSupport.Length > 0)
+                            if (!floorLiftedOk)
                             {
-                                resA ??= FieldResidual(x, p);
-                                var activeInh = sl.BaselineSupport.Where(u => resA[u] != 0).ToArray();
-                                if (activeInh.Length > 0)
+                                if ((cycle & 1) == 0 && sl.BaselineSupport.Length > 0)
                                 {
-                                    int cell = activeInh[rng.Next(activeInh.Length)];
-                                    int bLeg = (sl.Axis + 1) % 3, cLeg = (sl.Axis + 2) % 3;
-                                    int ib = (cell >> (8 - 4 * bLeg)) & 15, ic = (cell >> (8 - 4 * cLeg)) & 15;
-                                    int injectCount = 1 + (int)(cycle / 2 % 2);
-                                    for (int q = 0; q < injectCount; q++)
+                                    resA ??= FieldResidual(x, p);
+                                    var activeInh = sl.BaselineSupport.Where(u => resA[u] != 0).ToArray();
+                                    if (activeInh.Length > 0)
                                     {
-                                        int t = rng.Next(r);
-                                        int pb = Width * t + 16 * bLeg + ib, pc = Width * t + 16 * cLeg + ic;
-                                        if (x[pb] == 0)
-                                            x[pb] = rng.Next(1, p);
-                                        if (x[pc] == 0)
-                                            x[pc] = rng.Next(1, p);
+                                        int cell = activeInh[rng.Next(activeInh.Length)];
+                                        int bLeg = (sl.Axis + 1) % 3, cLeg = (sl.Axis + 2) % 3;
+                                        int ib = (cell >> (8 - 4 * bLeg)) & 15, ic = (cell >> (8 - 4 * cLeg)) & 15;
+                                        int injectCount = 1 + (int)(cycle / 2 % 2);
+                                        for (int q = 0; q < injectCount; q++)
+                                        {
+                                            int t = rng.Next(r);
+                                            int pb = Width * t + 16 * bLeg + ib, pc = Width * t + 16 * cLeg + ic;
+                                            if (x[pb] == 0)
+                                                x[pb] = rng.Next(1, p);
+                                            if (x[pc] == 0)
+                                                x[pc] = rng.Next(1, p);
+                                        }
                                     }
                                 }
+                                for (int j = 0; j < 1 + cycle % 3; j++)
+                                {
+                                    int i = rng.Next(x.Length);
+                                    x[i] = (x[i] + rng.Next(1, p)) % p;
+                                }
+                                if (!HasProducts(x))
+                                    x = sl.AnchorFactors;
                             }
-                            for (int j = 0; j < 1 + cycle % 3; j++)
-                            {
-                                int i = rng.Next(x.Length);
-                                x[i] = (x[i] + rng.Next(1, p)) % p;
-                            }
-                            if (!HasProducts(x))
-                                x = sl.AnchorFactors;
                         }
                     }
                 }
@@ -538,7 +555,7 @@ internal static partial class RankGpu
             double reward = 0;
             if ((uint)slot < 2)
             {
-                int maxPending = Skip47 ? 2 : 1;
+                int maxPending = Skip47 ? 3 : 1;
                 var q = pendingPrime[slot];
                 while (q.Count > 0 && (q.Peek().Work.IsCompleted || q.Count >= maxPending))
                 {

@@ -188,8 +188,9 @@ internal static partial class RankGpu
                     outputs[s] = (y, null, 0, abs, false, null, 0, null, null);
                     return;
                 }
-                bool changedCleanAnchor = sl.PerturbAnchor && sl.CleanGuard && !y.AsSpan().SequenceEqual(sl.AnchorFactors);
-                if (abs == 0 && !changedCleanAnchor && (ReferenceEquals(y, inputs[s]) || y.AsSpan().SequenceEqual(inputs[s])))
+                bool changedPerturbedAnchor = sl.PerturbAnchor && (sl.CleanGuard || sl.AtCrossFloor) &&
+                    !y.AsSpan().SequenceEqual(sl.AnchorFactors);
+                if (abs == 0 && !changedPerturbedAnchor && (ReferenceEquals(y, inputs[s]) || y.AsSpan().SequenceEqual(inputs[s])))
                 {
                     outputs[s] = (y, null, err, abs, false, null, null, null, null);
                     return;
@@ -246,9 +247,11 @@ internal static partial class RankGpu
                 int maxUseful = lane.ComputeMaxUsefulRepairBound(err, cfMin, in sub216, targetHoles);
                 int fastLb = Math.Max(1, Math.Max((64 - cfMin + 3) / 4,
                     Math.Max(sub216.DeficientBlocks > 0 ? 7 - sub216.MinActive : 0, sub216.MaxCoLoopNeed)));
+                int screenCap = err <= lane.RepairErrors || err <= lane.FeasibleErrors + 2 ? 256 : 64;
                 int? rep = maxUseful <= 0 ? null
                     : maxUseful < 48 && fastLb > maxUseful ? fastLb
-                    : MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216);
+                    : MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216,
+                        flatInlineBudgetMs: 0.75, screenMaxSets: screenCap);
                 outputs[s] = (y, res, err, abs, true, cfRanks, rep, sub216, cleanInfo);
             }
             if (count == 1)

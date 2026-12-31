@@ -46,7 +46,7 @@ internal static partial class RankGpu
 
         // Verdicts kept before the cache starts over.
         internal static int FlatVerdictCapacity { get; set; } = 1 << 18;
-        private const int FlatQueueCapacity = 256;
+        private const int FlatQueueCapacity = 1024;
         private const double FlatInlineBudgetMs = 2;
         // Multi-order Koszul / compound exterior flattenings on the Tucker core certify rank > k
         // up to ceil(35 * 16 / 20) - 1 = 27 products, while Kruskal pencils run up to k* <= 16.
@@ -337,9 +337,12 @@ internal static partial class RankGpu
         // the replacement bound stays deterministic. Unknown subsets are settled inline while that
         // stays within a small time budget; the rest are queued for the worker, so the bound of a
         // candidate with many subsets tightens on a later call.
-        private static void ResolveExactFlats(int[] x, int p, List<ulong> viable)
+        private static void ResolveExactFlats(int[] x, int p, List<ulong> viable,
+            long? budgetStartTimestamp = null, double? budgetMs = null)
         {
-            long start = Stopwatch.GetTimestamp();
+            long phaseStart = Stopwatch.GetTimestamp();
+            long checkStart = budgetStartTimestamp ?? phaseStart;
+            double maxInlineMs = budgetMs ?? FlatInlineBudgetMs;
             ulong candidate = HashFactors64(x);
             for (int i = viable.Count - 1; i >= 0; i--)
             {
@@ -351,7 +354,7 @@ internal static partial class RankGpu
                 {
                     if (!flatVerdicts.TryAdd(key, FlatVerdict.Queued))
                         continue;
-                    if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > FlatInlineBudgetMs)
+                    if (Stopwatch.GetElapsedTime(checkStart).TotalMilliseconds > maxInlineMs)
                     {
                         QueueExactFlat(x, p, set, key);
                         continue;
@@ -363,7 +366,7 @@ internal static partial class RankGpu
                 viable.RemoveAt(i);
                 Interlocked.Increment(ref FlatExactPruned);
             }
-            Phases.Named("flat.resolve", start);
+            Phases.Named("flat.resolve", phaseStart);
         }
 
         private static ulong FlatKey(ulong candidate, ulong set, int p)

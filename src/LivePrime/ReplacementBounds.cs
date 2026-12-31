@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -345,7 +346,8 @@ internal static partial class RankGpu
             QuotientMode[]? quotient, int[]? residualRowTouch,
             out List<ulong>? survivingFlats, out List<ulong>? guideFlats, out SubproblemSummary sub216Out,
             int screenMaxSets, LiveDefect.Entry? cachedEntry, int maxUsefulBound = 64,
-            int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null)
+            int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null,
+            long? flatBudgetStartTimestamp = null, double? flatInlineBudgetMs = null)
         {
             survivingFlats = null;
             guideFlats = null;
@@ -392,6 +394,7 @@ internal static partial class RankGpu
                 bool canScreen = screenMaxSets > 0 && HasProducts(x);
                 var defMasks = sub216.DeficientActiveMasks;
                 var coLoopCovers = sub216.CoLoopCovers;
+                long? sharedFlatStart = flatBudgetStartTimestamp ?? (flatInlineBudgetMs.HasValue ? Stopwatch.GetTimestamp() : null);
                 while (bound < n)
                 {
                     if (bound > maxUsefulBound)
@@ -411,7 +414,7 @@ internal static partial class RankGpu
                     if (flats.Count > 0)
                     {
                         guideFlats = flats;
-                        int effectiveMaxSets = bound <= 16 ? Math.Max(screenMaxSets, 512) : screenMaxSets;
+                        int effectiveMaxSets = bound <= 16 && screenMaxSets >= 256 ? Math.Max(screenMaxSets, 512) : screenMaxSets;
                         if (canScreen && bound <= FlatMaxProducts && TryEnumerateFlatSubsets(flats, bound, effectiveMaxSets, out var subsets))
                         {
                             errCount ??= res.Count(v => v != 0);
@@ -429,7 +432,7 @@ internal static partial class RankGpu
                                     viable.Add(sub);
                             }
                             // Drop sets the exact solver has settled leave here; the rest are queued for it.
-                            ResolveExactFlats(x, p, viable);
+                            ResolveExactFlats(x, p, viable, sharedFlatStart, flatInlineBudgetMs);
                             if (viable.Count == 0)
                             {
                                 bound++;
@@ -1093,9 +1096,11 @@ internal static partial class RankGpu
                 out _, out _, out _, screenMaxSets: 256, cachedEntry: null, basisInv48: basisInv48);
 
         internal static int MinReplacementBoundBounded(int[] x, int p, int[] residual, int precomputedCfMin, int maxUsefulBound,
-            int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null) =>
+            int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null,
+            long? flatBudgetStartTimestamp = null, double? flatInlineBudgetMs = null, int screenMaxSets = 256) =>
             AnalyzeThreeModeReplacementCore(x, p, residual, precomputedCfMin, null, null,
-                out _, out _, out _, screenMaxSets: 256, cachedEntry: null, maxUsefulBound: maxUsefulBound,
-                basisInv48: basisInv48, precomputedSub216: precomputedSub216);
+                out _, out _, out _, screenMaxSets: screenMaxSets, cachedEntry: null, maxUsefulBound: maxUsefulBound,
+                basisInv48: basisInv48, precomputedSub216: precomputedSub216,
+                flatBudgetStartTimestamp: flatBudgetStartTimestamp, flatInlineBudgetMs: flatInlineBudgetMs);
     }
 }
