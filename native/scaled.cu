@@ -8,135 +8,195 @@
 namespace {
 // A warp affects at most 256 equations. Base 512 makes the three
 // failure counts lexicographic even when their differences have opposite signs.
-__device__ int cost(int x,int mask,bool precision) {
+template<bool Precision>
+__device__ __forceinline__ int costT(int x,int mask,int twoQ) {
     int v=x&mask;
-    if(precision)return ((v&3)!=0)*262144+((v&7)!=0)*512+(v!=0);
-    return v ? 16+min(v,mask+1-v) : 0;
+    if constexpr(Precision) return ((v&3)!=0)*262144+((v&7)!=0)*512+(v!=0);
+    else return v ? 16+min(v,twoQ-v) : 0;
 }
 
 // In a deleted row the other legs can have an even common factor.
 // A unit change is then legal. Equal pairs of binary outer products
 // also admit simultaneous unit changes on both active legs.
-__device__ unsigned parity(const signed char* x,int j,int l) {
-    return __ballot_sync(0xffffffff,x[j+(l&15)]&1);
+__device__ __forceinline__ unsigned parity(const signed char* x,int j,int l) {
+    return __ballot_sync(0xffffffffu,x[j+(l&15)]&1);
 }
 
 template<bool population>
-__global__ void repair(signed char* batch,int* scores,int rank,int q,int sweeps,int offset,
-                       const signed char* seeds,const int* plan,int cuts,unsigned seed,unsigned long long* merit) {
+__global__ void repair(signed char* __restrict__ batch,int* __restrict__ scores,int rank,int q,int sweeps,int offset,
+                       const signed char* __restrict__ seeds,const int* __restrict__ plan,int cuts,unsigned seed,unsigned long long* __restrict__ merit) {
     __shared__ signed char f[64*48];
     __shared__ unsigned char e[4096];
-    __shared__ int total,fail4,fail8;
-    int n=rank*48,t=threadIdx.x,i=t/32,l=t%32,mask=2*q-1;
+    __shared__ int total;
+    [[maybe_unused]] __shared__ int fail4,fail8;
+    int n=rank*48,t=threadIdx.x,i=t>>5,l=t&31,twoQ=2*q,mask=twoQ-1;
     auto x=batch+blockIdx.x*n;
     // This inverse of the gather boundaries also handles partial groups.
     bool precision=population && blockIdx.x<cuts && (((6*blockIdx.x+5)/cuts)&1);
-    if(!t){total=0;if(population)fail4=fail8=0;}
+    if(!t){total=0;if constexpr(population){fail4=fail8=0;}}
     auto input=population?seeds+plan[blockIdx.x]*n:x;
     for(int j=t;j<n;j+=512) f[j]=input[j];
-    if(population && blockIdx.x<cuts){
-        __syncthreads();
-        // Keep some children unchanged. Others perturb a small set of
-        // even digits before recomputing the entire residual.
-        if(!t){
-            unsigned state=(seed^((blockIdx.x+1)*2654435769u))|1u;
-            for(int k=blockIdx.x%8;k>0;k--){
-                state^=state<<13; state^=state>>17; state^=state<<5;
-                int j=state%n;
-                f[j]=((f[j]+((state>>16)&1?q:2)+q)&mask)-q;
+    if constexpr(population){
+        if(blockIdx.x<cuts){
+            __syncthreads();
+            // Keep some children unchanged. Others perturb a small set of
+            // even digits before recomputing the entire residual.
+            if(!t){
+                unsigned state=(seed^((blockIdx.x+1)*2654435769u))|1u;
+                for(int k=blockIdx.x%8;k>0;k--){
+                    state^=state<<13; state^=state>>17; state^=state<<5;
+                    int j=state%n;
+                    f[j]=((f[j]+((state>>16)&1?q:2)+q)&mask)-q;
+                }
             }
         }
     }
     __syncthreads();
-    for(int h=t;h<4096;h+=512){
-        int a=h>>8,b=h/16%16,c=h%16;
-        int r=(a%4==b/4 && b%4==c/4 && c%4==a/4)?q:0;
-        for(int j=0;j<n;j+=48)r-=f[j+a]*f[j+16+b]*f[j+32+c];
-        e[h]=r&mask;
+    // Vectorize initial residual across 8 a-entries per thread, hoisting bc = f[j+16+b]*f[j+32+c].
+    {
+        int half=t>>8,bc=t&255,b=bc>>4,c=bc&15,aBase=half<<3;
+        int acc[8];
+        #pragma unroll
+        for(int k=0;k<8;k++){
+            int a=aBase+k;
+            acc[k]=((a&3)==(b>>2) && (b&3)==(c>>2) && (c&3)==(a>>2))?q:0;
+        }
+        for(int j=0;j<n;j+=48){
+            int fbc=int(f[j+16+b])*int(f[j+32+c]);
+            if(fbc){
+                #pragma unroll
+                for(int k=0;k<8;k++) acc[k]-=int(f[j+aBase+k])*fbc;
+            }
+        }
+        #pragma unroll
+        for(int k=0;k<8;k++) e[((aBase+k)<<8)|bc]=static_cast<unsigned char>(acc[k]&mask);
     }
     __syncthreads();
+    const int lLo=l&15,lHi=l>>4;
     // Each coordinate has disjoint residual support. Compare the two
     // signed steps and the top bit of the current residue ring.
     for(int pass=0;pass<sweeps;pass++)
     for(int p=0;p<rank;p++)
     for(int ax=0;ax<3;ax++){
-        int term=48*((p+offset+blockIdx.x+pass)%rank),axis=(ax+pass+blockIdx.x)%3;
+        int termIdx=(p+offset+blockIdx.x+pass)%rank;
+        int term=48*termIdx,axis=(ax+pass+blockIdx.x)%3;
         int u=term+16*axis+i,v=term+16*((axis+1)%3),w=term+16*((axis+2)%3);
         // A paired step tests the combined residual change, so it can
         // cross a barrier where neither single step decreases the cost.
         bool pair=population && blockIdx.x<cuts && ax==(p+pass)%3;
         int gap=pair?1+int((seed+blockIdx.x*17u+p*13u+pass*7u)%(rank-1)):0;
-        int shift=48*((term/48+gap)%rank)-term;
+        int shift=48*((termIdx+gap)%rank)-term;
         int step=2,high=q,sign=((blockIdx.x+p+pass)&1)?1:-1;
-        if(population && blockIdx.x<cuts){
-            unsigned v1=parity(f,v,l),w1=parity(f,w,l);
-            if(pair){
-                unsigned v2=parity(f,v+shift,l),w2=parity(f,w+shift,l);
-                if((v1==v2 && w1==w2) || ((!v1 || !w1) && (!v2 || !w2))){
+        if constexpr(population){
+            if(blockIdx.x<cuts){
+                unsigned v1=parity(f,v,l),w1=parity(f,w,l);
+                if(pair){
+                    unsigned v2=parity(f,v+shift,l),w2=parity(f,w+shift,l);
+                    if((v1==v2 && w1==w2) || ((!v1 || !w1) && (!v2 || !w2))){
+                        step=1;
+                        high=q>>1;
+                    }
+                }else if(!v1 || !w1){
                     step=1;
-                    high=q/2;
+                    // When the derivative is even, q*d vanishes. Shift
+                    // the trial increment down to its highest useful digit.
+                    int depth=(!v1)+(!w1);
+                    if(!v1 && !__ballot_sync(0xffffffffu,f[v+lLo]&2))depth++;
+                    if(!w1 && !__ballot_sync(0xffffffffu,f[w+lLo]&2))depth++;
+                    high=max(1,q>>depth);
                 }
-            }else if(!v1 || !w1){
-                step=1;
-                // When the derivative is even, q*d vanishes. Shift
-                // the trial increment down to its highest useful digit.
-                int depth=(!v1)+(!w1);
-                if(!v1 && !__ballot_sync(0xffffffff,f[v+(l&15)]&2))depth++;
-                if(!w1 && !__ballot_sync(0xffffffff,f[w+(l&15)]&2))depth++;
-                high=max(1,q>>depth);
             }
         }
+        // j = l + 32*k has invariant j%16 == lLo and j/16 == lHi + 2*k, so fw is hoisted out of the loop,
+        // h advances by a constant stride, and dj/rj are cached across vote -> update (zero reloads!).
+        int hBase=axis==0?((i<<8)+l):(axis==1?((lLo<<8)+(i<<4)+lHi):((l<<4)+i));
+        int hStep=axis==0?32:(axis==1?2:512);
+        int fw1=int(f[w+lLo]);
+        int fw2=pair?(sign*int(f[w+shift+lLo])):0;
         int a=0,b=0,c=0;
-        #pragma unroll
-        for(int j=l;j<256;j+=32){
-            int h=axis==0?256*i+j:axis==1?256*(j%16)+16*i+j/16:16*j+i;
-            int d=f[v+j/16]*f[w+j%16],r=e[h],z=cost(r,mask,precision);
-            if(pair)d+=sign*f[v+shift+j/16]*f[w+shift+j%16];
-            a+=z-cost(r-step*d,mask,precision);
-            b+=z-cost(r+step*d,mask,precision);
-            c+=z-cost(r-high*d,mask,precision);
+        int dj[8],rj[8];
+        if(fw1 || fw2){
+            if(precision){
+                #pragma unroll
+                for(int k=0;k<8;k++){
+                    int idxV=lHi+2*k;
+                    int d=fw1*int(f[v+idxV]);
+                    if(pair)d+=fw2*int(f[v+shift+idxV]);
+                    dj[k]=d;
+                    if(d){
+                        int r=int(e[hBase+k*hStep]);
+                        rj[k]=r;
+                        int z=costT<true>(r,mask,twoQ);
+                        a+=z-costT<true>(r-step*d,mask,twoQ);
+                        b+=z-costT<true>(r+step*d,mask,twoQ);
+                        c+=z-costT<true>(r-high*d,mask,twoQ);
+                    }
+                }
+            }else{
+                #pragma unroll
+                for(int k=0;k<8;k++){
+                    int idxV=lHi+2*k;
+                    int d=fw1*int(f[v+idxV]);
+                    if(pair)d+=fw2*int(f[v+shift+idxV]);
+                    dj[k]=d;
+                    if(d){
+                        int r=int(e[hBase+k*hStep]);
+                        rj[k]=r;
+                        int z=costT<false>(r,mask,twoQ);
+                        a+=z-costT<false>(r-step*d,mask,twoQ);
+                        b+=z-costT<false>(r+step*d,mask,twoQ);
+                        c+=z-costT<false>(r-high*d,mask,twoQ);
+                    }
+                }
+            }
         }
-        for(int s=16;s;s/=2){
-            a+=__shfl_xor_sync(0xffffffff,a,s);
-            b+=__shfl_xor_sync(0xffffffff,b,s);
-            c+=__shfl_xor_sync(0xffffffff,c,s);
-        }
+        a=__reduce_add_sync(0xffffffffu,a);
+        b=__reduce_add_sync(0xffffffffu,b);
+        c=__reduce_add_sync(0xffffffffu,c);
         int delta=max(max(a,b),c)<=0?0:(c>max(a,b)?high:(a>b?step:-step));
         if(delta){
             if(!l)f[u]=((f[u]+delta+q)&mask)-q;
             if(pair && !l)f[u+shift]=((f[u+shift]+sign*delta+q)&mask)-q;
-            for(int j=l;j<256;j+=32){
-                int h=axis==0?256*i+j:axis==1?256*(j%16)+16*i+j/16:16*j+i;
-                int d=f[v+j/16]*f[w+j%16];
-                if(pair)d+=sign*f[v+shift+j/16]*f[w+shift+j%16];
-                e[h]=(e[h]-delta*d)&mask;
+            if(fw1 || fw2){
+                #pragma unroll
+                for(int k=0;k<8;k++){
+                    int d=dj[k];
+                    if(d)e[hBase+k*hStep]=static_cast<unsigned char>((rj[k]-delta*d)&mask);
+                }
             }
         }
         __syncthreads();
     }
-    int bad=0,lo=0,mid=0;
+    int bad=0;
+    [[maybe_unused]] int lo=0,mid=0;
     for(int h=t;h<4096;h+=512){
         int v=e[h];
         bad+=v!=0;
-        if(population){lo+=(v&3)!=0;mid+=(v&7)!=0;}
+        if constexpr(population){lo+=(v&3)!=0;mid+=(v&7)!=0;}
     }
-    if(population){
-        if(lo)atomicAdd(&fail4,lo);
-        if(mid)atomicAdd(&fail8,mid);
+    if constexpr(population){
+        lo=__reduce_add_sync(0xffffffffu,lo);
+        mid=__reduce_add_sync(0xffffffffu,mid);
+        if(!l){
+            if(lo)atomicAdd(&fail4,lo);
+            if(mid)atomicAdd(&fail8,mid);
+        }
+        if(t<3*rank){
+            int any=0;
+            #pragma unroll
+            for(int j=0;j<16;j++)any|=f[t*16+j];
+            if(!any)bad+=8192;
+        }
     }
-    if(population && t<3*rank){
-        int any=0;
-        for(int j=0;j<16;j++)any|=f[t*16+j];
-        if(!any)bad+=8192;
-    }
-    atomicAdd(&total,bad);
+    bad=__reduce_add_sync(0xffffffffu,bad);
+    if(!l && bad)atomicAdd(&total,bad);
     for(int j=t;j<n;j+=512)x[j]=f[j];
     __syncthreads();
     if(!t){
         int errors=total&8191;
         scores[blockIdx.x]=errors && total!=errors?4097:errors;
         // Thirteen bits per count accommodate all 4096 equations.
-        if(population)merit[blockIdx.x]=(static_cast<unsigned long long>(fail4)<<26)
+        if constexpr(population)merit[blockIdx.x]=(static_cast<unsigned long long>(fail4)<<26)
             |(static_cast<unsigned long long>(fail8)<<13)|errors;
     }
 }
@@ -149,22 +209,26 @@ extern "C" EXPORT int scaled_repair(signed char* data,int* result,int r,int coun
     static std::mutex gate;
     std::lock_guard<std::mutex> lock(gate);
     static signed char* buffer=nullptr;
-    static int* scores=nullptr;
+    static int *scores=nullptr,*hScores=nullptr;
+    static cudaStream_t stream=nullptr;
     static cudaEvent_t start=nullptr,end=nullptr;
+    if(!stream)CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
     if(!buffer)CHECK(cudaMalloc(&buffer,4096*64*48));
     if(!scores)CHECK(cudaMalloc(&scores,4096*sizeof(int)));
+    if(!hScores)CHECK(cudaMallocHost(&hScores,4096*sizeof(int)));
     if(!start)CHECK(cudaEventCreate(&start));
     if(!end)CHECK(cudaEventCreate(&end));
     size_t bytes=size_t(count)*r*48;
-    CHECK(cudaMemcpy(buffer,data,bytes,cudaMemcpyHostToDevice));
-    CHECK(cudaEventRecord(start));
-    repair<false><<<count,512>>>(buffer,scores,r,q,sweeps,seed%r,nullptr,nullptr,0,0,nullptr);
+    CHECK(cudaMemcpyAsync(buffer,data,bytes,cudaMemcpyHostToDevice,stream));
+    CHECK(cudaEventRecord(start,stream));
+    repair<false><<<count,512,0,stream>>>(buffer,scores,r,q,sweeps,seed%r,nullptr,nullptr,0,0,nullptr);
     CHECK(cudaGetLastError());
-    CHECK(cudaEventRecord(end));
-    CHECK(cudaEventSynchronize(end));
+    CHECK(cudaEventRecord(end,stream));
+    CHECK(cudaMemcpyAsync(data,buffer,bytes,cudaMemcpyDeviceToHost,stream));
+    CHECK(cudaMemcpyAsync(hScores,scores,count*sizeof(int),cudaMemcpyDeviceToHost,stream));
+    CHECK(cudaStreamSynchronize(stream));
     CHECK(cudaEventElapsedTime(ms,start,end));
-    CHECK(cudaMemcpy(data,buffer,bytes,cudaMemcpyDeviceToHost));
-    CHECK(cudaMemcpy(result,scores,count*sizeof(int),cudaMemcpyDeviceToHost));
+    std::memcpy(result,hScores,count*sizeof(int));
     return 0;
 }
 
@@ -177,36 +241,38 @@ namespace {
 constexpr int winnerCount=12;
 struct Winner { int index,score; signed char x[64*48]; };
 
-__global__ void gather(const signed char* batch,const int* scores,const unsigned long long* merit,Winner* out,const int* plan,int coupled,int n,int cuts,int count){
+__global__ void gather(const signed char* __restrict__ batch,const int* __restrict__ scores,
+                       const unsigned long long* __restrict__ merit,Winner* __restrict__ out,
+                       const int* __restrict__ plan,int coupled,int n,int cuts,int count){
     int i=blockIdx.x,t=threadIdx.x;
     int from=i<6?i*cuts/6:cuts+(i-6)*(count-cuts)/2;
     int to=i<6?(i+1)*cuts/6:cuts+(i-5)*(count-cuts)/2;
     if(i>=8){from=0;to=cuts;}
-    __shared__ unsigned long long choice[128];
+    __shared__ unsigned long long warpMin[4];
     unsigned long long key=~0ull;
     for(int j=from+t;j<to;j+=128){
-        if(scores[j]==4097)continue;
+        int sc=scores[j];
+        if(sc==4097)continue;
         unsigned long long quality=merit[j];
         if(i==11){
             if(plan[j]!=coupled)continue;
-            quality=scores[j];
+            quality=sc;
         }else if(i>=8){
             int depth=(quality>>26)?2:(quality>>13)?4:quality?8:16;
             if(depth!=(2<<(i-8)))continue;
-        }else if(i>=6 || !(i&1))quality=scores[j];
+        }else if(i>=6 || !(i&1))quality=sc;
         key=min(key,(quality<<12)|static_cast<unsigned>(j));
     }
-    choice[t]=key;
+    #pragma unroll
+    for(int s=16;s;s/=2) key=min(key,__shfl_xor_sync(0xffffffffu,key,s));
+    if(!(t&31)) warpMin[t>>5]=key;
     __syncthreads();
-    for(int s=64;s;s/=2){
-        if(t<s)choice[t]=min(choice[t],choice[t+s]);
-        __syncthreads();
-    }
-    if(choice[0]==~0ull){
+    unsigned long long best=min(min(warpMin[0],warpMin[1]),min(warpMin[2],warpMin[3]));
+    if(best==~0ull){
         if(!t)out[i].score=4097;
         return;
     }
-    int index=int(choice[0]&4095);
+    int index=int(best&4095);
     if(!t){out[i].index=index;out[i].score=scores[index];}
     for(int j=t;j<n;j+=128)out[i].x[j]=batch[index*n+j];
 }

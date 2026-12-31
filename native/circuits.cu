@@ -8,7 +8,8 @@
 namespace {
 using Mask = std::uint64_t;
 using Word = std::uint32_t;
-constexpr int Tile = 1 << 19;
+constexpr int Tile = 1 << 17;
+constexpr int Slots = 2;
 constexpr int Threads = 256;
 constexpr int Groups = 6;
 static_assert(Tile % 32 == 0 && Threads % 32 == 0);
@@ -50,33 +51,37 @@ __device__ __forceinline__ Word nonzero(Word x) {
     return ((x & 0x7fff7fffu) + 0x7fff7fffu) | x;
 }
 
-__device__ __forceinline__ bool rankOne(const Matrix* table, Mask mask) {
-    Word x[8] = {};
+__device__ __forceinline__ bool rankOne(const Matrix* __restrict__ table, Mask mask) {
+    Word x0 = 0, x1 = 0, x2 = 0, x3 = 0, x4 = 0, x5 = 0, x6 = 0, x7 = 0;
     #pragma unroll
     for (int g = 0; g < Groups; ++g) {
-        Matrix v = table[g * 256 + ((mask >> (8 * g)) & 255)];
-        x[0] ^= v.lo.x; x[1] ^= v.lo.y; x[2] ^= v.lo.z; x[3] ^= v.lo.w;
-        x[4] ^= v.hi.x; x[5] ^= v.hi.y; x[6] ^= v.hi.z; x[7] ^= v.hi.w;
+        const Matrix* e = table + g * 256 + ((mask >> (8 * g)) & 255);
+        uint4 lo = __ldg(&e->lo), hi = __ldg(&e->hi);
+        x0 ^= lo.x; x1 ^= lo.y; x2 ^= lo.z; x3 ^= lo.w;
+        x4 ^= hi.x; x5 ^= hi.y; x6 ^= hi.z; x7 ^= hi.w;
     }
     // Over F2 all nonzero rows must equal their bitwise union. Exclude
     // the zero matrix even when the support itself is nonempty.
-    Word pattern = 0, bad = 0;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) pattern |= x[j];
+    Word pattern = x0 | x1 | x2 | x3 | x4 | x5 | x6 | x7;
     pattern |= (pattern >> 16) | (pattern << 16);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j)
-        bad |= nonzero(x[j]) & nonzero(x[j] ^ pattern);
+    Word bad = (nonzero(x0) & nonzero(x0 ^ pattern))
+             | (nonzero(x1) & nonzero(x1 ^ pattern))
+             | (nonzero(x2) & nonzero(x2 ^ pattern))
+             | (nonzero(x3) & nonzero(x3 ^ pattern))
+             | (nonzero(x4) & nonzero(x4 ^ pattern))
+             | (nonzero(x5) & nonzero(x5 ^ pattern))
+             | (nonzero(x6) & nonzero(x6 ^ pattern))
+             | (nonzero(x7) & nonzero(x7 ^ pattern));
     return pattern != 0 && !(bad & 0x80008000u);
 }
 
 __global__ void search(const Matrix* __restrict__ table, const Mask* __restrict__ masks,
-                       int count, Word* flags, Word* invalid) {
+                       int count, Word* __restrict__ flags, Word* __restrict__ invalid) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    Mask mask = i < count ? masks[i] : 0;
+    Mask mask = i < count ? __ldg(masks + i) : 0;
     if (__any_sync(0xffffffffu, (mask >> 48) != 0) && !(i & 31)) atomicExch(invalid, 1u);
     Word hits = __ballot_sync(0xffffffffu, rankOne(table, mask));
-    if (!(i & 31) && i < count) flags[i / 32] = hits;
+    if (!(i & 31) && i < count) flags[i >> 5] = hits;
 }
 
 constexpr int RootBatch = 64;
@@ -120,21 +125,20 @@ __device__ __forceinline__ Mask broadcast(Mask x, int source) {
 }
 
 // One warp handles one possible left-factor pattern on the mixed rows.
-// A zero bit forces that row to zero. A one forces equality to the first
-// marked row, which must itself be nonzero when accepting a solution.
+// AxisRows is 512 B per axis (100% L1-resident), so read-only __ldg avoids a block barrier.
 template<int Bits>
-__global__ void enumerate(Enumeration* batch, unsigned capacity) {
+__global__ void __launch_bounds__(128) enumerate(Enumeration* __restrict__ batch, unsigned capacity) {
     constexpr int Rows = Bits / 2;
-    int id = blockIdx.y, lane = threadIdx.x % 32;
-    int pattern = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int id = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
     const AxisRows& a = batch->axes[id];
-    Mask ref = pattern ? a.mixed[__ffs(pattern) - 1] : 0;
-    Mask right = a.right[lane % 16];
+    int pattern = (blockIdx.x * blockDim.x + tid) >> 5;
+    Mask ref = pattern ? __ldg(a.mixed + __ffs(pattern) - 1) : 0;
+    Mask right = __ldg(a.right + (lane & 15));
     Mask row[Rows], pivot[Rows] = {};
     #pragma unroll
     for (int j = 0; j < Rows; ++j) {
-        int i = 2 * j + lane / 16;
-        row[j] = (a.mixed[i] ^ ((pattern >> i) & 1 ? ref : 0)) & right;
+        int i = 2 * j + (lane >> 4);
+        row[j] = (__ldg(a.mixed + i) ^ (((pattern >> i) & 1) ? ref : 0)) & right;
     }
     // Gauss-Jordan reduction. Each equation stays in its original lane.
     // Once pivoted it still participates in clearing later pivot columns.
@@ -165,7 +169,7 @@ __global__ void enumerate(Enumeration* batch, unsigned capacity) {
         if (!lane) atomicMax(batch->counts + id, capacity + 1);
         return;
     }
-    Mask selected = lane < 16 ? a.left[lane] : ref;
+    Mask selected = lane < 16 ? __ldg(a.left + lane) : ref;
     for (Mask x = free; x; x = (x - 1) & free) {
         Mask parts = 0;
         #pragma unroll
@@ -177,7 +181,7 @@ __global__ void enumerate(Enumeration* batch, unsigned capacity) {
         // Verify every original row. The zero pattern also covers rank-one
         // images whose left factor lies in the projection kernel.
         Word value = 0;
-        for (Mask m = mask & selected; m; m &= m - 1) value ^= a.value[__ffsll(m) - 1];
+        for (Mask m = mask & selected; m; m &= m - 1) value ^= __ldg(a.value + __ffsll(m) - 1);
         Word common = __reduce_or_sync(W, lane < 16 ? value : 0u);
         bool ok = lane < 16 ? (!value || value == common) : (!pattern || value != 0);
         if (__all_sync(W, ok) && common && !lane) {
@@ -188,13 +192,17 @@ __global__ void enumerate(Enumeration* batch, unsigned capacity) {
 }
 
 // Keep the device workspace bounded regardless of input size. CUDA releases
-// these resources at context teardown. Calls on one device share a stream.
+// these resources at context teardown. Double-buffered streams overlap CPU
+// staging memcpy with PCIe DMA and search kernel execution.
 struct Workspace {
-    cudaStream_t stream = nullptr;
-    cudaEvent_t begin = nullptr, end = nullptr;
+    cudaStream_t stream = nullptr, stream2 = nullptr;
+    cudaEvent_t begin[Slots]{}, end[Slots]{}, ready = nullptr;
     Matrix* buffer = nullptr;
     Mask* staging = nullptr;
     Enumeration* batch = nullptr;
+    Mask* hRoots = nullptr;
+    Word* hCounts = nullptr;
+    Mask* hMasks = nullptr;
     std::mutex gate;
 };
 Workspace& workspace(int device) {
@@ -216,18 +224,23 @@ extern "C" EXPORT int circuit_enumerate(const Mask* roots, int count, int bits,
     Workspace& ws = workspace(device);
     std::lock_guard<std::mutex> lock(ws.gate);
     if (!ws.stream) CHECK(cudaStreamCreateWithFlags(&ws.stream, cudaStreamNonBlocking));
-    if (!ws.begin) CHECK(cudaEventCreate(&ws.begin));
-    if (!ws.end) CHECK(cudaEventCreate(&ws.end));
+    if (!ws.begin[0]) CHECK(cudaEventCreate(&ws.begin[0]));
+    if (!ws.end[0]) CHECK(cudaEventCreate(&ws.end[0]));
     if (!ws.batch) CHECK(cudaMalloc(&ws.batch, sizeof(Enumeration)));
+    if (!ws.hRoots) CHECK(cudaMallocHost(&ws.hRoots, RootBatch * 48 * sizeof(Mask)));
+    if (!ws.hCounts) CHECK(cudaMallocHost(&ws.hCounts, RootBatch * 3 * sizeof(Word)));
+    if (!ws.hMasks) CHECK(cudaMallocHost(&ws.hMasks, RootBatch * 3 * 256 * sizeof(Mask)));
     cudaStream_t stream = ws.stream;
     struct Drain {
         cudaStream_t stream;
         ~Drain() { if (stream) cudaStreamSynchronize(stream); }
     } pending{stream};
     Enumeration* batch = ws.batch;
+    size_t rootBytes = 48 * count * sizeof(Mask);
     size_t countBytes = 3 * count * sizeof(Word), maskBytes = 3 * count * capacity * sizeof(Mask);
-    CHECK(cudaMemcpyAsync(batch->roots, roots, 48 * count * sizeof(Mask), cudaMemcpyHostToDevice, stream));
-    CHECK(cudaEventRecord(ws.begin, stream));
+    std::memcpy(ws.hRoots, roots, rootBytes);
+    CHECK(cudaMemcpyAsync(batch->roots, ws.hRoots, rootBytes, cudaMemcpyHostToDevice, stream));
+    CHECK(cudaEventRecord(ws.begin[0], stream));
     CHECK(cudaMemsetAsync(batch->counts, 0, countBytes, stream));
     CHECK(cudaMemsetAsync(batch->hits, 0, maskBytes, stream));
     encode<<<3 * count, 64, 0, stream>>>(batch);
@@ -236,17 +249,20 @@ extern "C" EXPORT int circuit_enumerate(const Mask* roots, int count, int bits,
     if (bits == 6) enumerate<6><<<grid, 128, 0, stream>>>(batch, capacity);
     else enumerate<8><<<grid, 128, 0, stream>>>(batch, capacity);
     CHECK(cudaGetLastError());
-    CHECK(cudaEventRecord(ws.end, stream));
-    CHECK(cudaMemcpyAsync(counts, batch->counts, countBytes, cudaMemcpyDeviceToHost, stream));
-    CHECK(cudaMemcpyAsync(masks, batch->hits, maskBytes, cudaMemcpyDeviceToHost, stream));
+    CHECK(cudaEventRecord(ws.end[0], stream));
+    CHECK(cudaMemcpyAsync(ws.hCounts, batch->counts, countBytes, cudaMemcpyDeviceToHost, stream));
+    CHECK(cudaMemcpyAsync(ws.hMasks, batch->hits, maskBytes, cudaMemcpyDeviceToHost, stream));
     CHECK(cudaStreamSynchronize(stream));
     pending.stream = nullptr;
-    CHECK(cudaEventElapsedTime(ms, ws.begin, ws.end));
+    std::memcpy(counts, ws.hCounts, countBytes);
+    std::memcpy(masks, ws.hMasks, maskBytes);
+    CHECK(cudaEventElapsedTime(ms, ws.begin[0], ws.end[0]));
     return 0;
 }
 
 // flags has ceil(count/32) output words. The trailing validity word stays
 // in the native workspace. Event time covers table construction and search.
+// Builds the lookup table once, then pipelines Tile chunks across 2 streams/slots.
 extern "C" EXPORT int circuit_search(const Mask* terms, int axis, const Mask* masks,
                                                     int count, Word* flags, float* ms) {
     if (!terms || unsigned(axis) >= 3 || !masks || count <= 0 || !flags || !ms)
@@ -261,46 +277,111 @@ extern "C" EXPORT int circuit_search(const Mask* terms, int axis, const Mask* ma
     Workspace& ws = workspace(device);
     std::lock_guard<std::mutex> lock(ws.gate);
     if (!ws.stream) CHECK(cudaStreamCreateWithFlags(&ws.stream, cudaStreamNonBlocking));
-    if (!ws.begin) CHECK(cudaEventCreate(&ws.begin));
-    if (!ws.end) CHECK(cudaEventCreate(&ws.end));
-    constexpr int Entries = Groups * 256;
-    constexpr size_t TransferBytes = Tile * sizeof(Mask) + (Tile / 32 + 1) * sizeof(Word);
-    if (!ws.buffer) CHECK(cudaMalloc(&ws.buffer, Entries * sizeof(Matrix) + TransferBytes));
-    if (!ws.staging) CHECK(cudaMallocHost(&ws.staging, TransferBytes));
-    Matrix* table = ws.buffer;
-    Mask* input = reinterpret_cast<Mask*>(table + Entries);
-    Word* output = reinterpret_cast<Word*>(input + Tile);
-    Word* hostOutput = reinterpret_cast<Word*>(ws.staging + Tile);
-    cudaStream_t stream = ws.stream;
-    // Do not reuse the staging buffers with transfers outstanding, including
-    // on a kernel launch or event error.
-    struct Pending {
-        cudaStream_t stream;
-        ~Pending() { if (stream) cudaStreamSynchronize(stream); }
-    } pending{stream};
-    *ms = 0;
-    while (count > 0) {
-        int n = count < Tile ? count : Tile;
-        int words = (n + 31) / 32;
-        std::memcpy(ws.staging, masks, n * sizeof(Mask));
-        CHECK(cudaMemcpyAsync(input, ws.staging, n * sizeof(Mask), cudaMemcpyHostToDevice, stream));
-        CHECK(cudaEventRecord(ws.begin, stream));
-        prepare<<<2 * Groups, 256, 0, stream>>>(pairs, table, output + words);
-        CHECK(cudaGetLastError());
-        search<<<(n + Threads - 1) / Threads, Threads, 0, stream>>>(table, input, n, output, output + words);
-        CHECK(cudaGetLastError());
-        CHECK(cudaEventRecord(ws.end, stream));
-        CHECK(cudaMemcpyAsync(hostOutput, output, (words + 1) * sizeof(Word), cudaMemcpyDeviceToHost, stream));
-        CHECK(cudaStreamSynchronize(stream));
-        if (hostOutput[words]) return -1;
-        std::memcpy(flags, hostOutput, words * sizeof(Word));
-        float elapsed;
-        CHECK(cudaEventElapsedTime(&elapsed, ws.begin, ws.end));
-        *ms += elapsed;
-        count -= n;
-        masks += n;
-        flags += words;
+    if (!ws.stream2) CHECK(cudaStreamCreateWithFlags(&ws.stream2, cudaStreamNonBlocking));
+    for (int s = 0; s < Slots; ++s) {
+        if (!ws.begin[s]) CHECK(cudaEventCreate(&ws.begin[s]));
+        if (!ws.end[s]) CHECK(cudaEventCreate(&ws.end[s]));
     }
-    pending.stream = nullptr;
+    if (!ws.ready) CHECK(cudaEventCreateWithFlags(&ws.ready, cudaEventDisableTiming));
+    constexpr int Entries = Groups * 256;
+    constexpr size_t SlotMaskWords = Tile;
+    constexpr size_t SlotOutWords = Tile / 32 + 1;
+    constexpr size_t SlotBytes = SlotMaskWords * sizeof(Mask) + SlotOutWords * sizeof(Word);
+    // Align each slot to 16 bytes.
+    constexpr size_t SlotBytesAligned = (SlotBytes + 15) & ~size_t(15);
+    if (!ws.buffer) CHECK(cudaMalloc(&ws.buffer, Entries * sizeof(Matrix) + Slots * SlotBytesAligned + sizeof(Word)));
+    if (!ws.staging) CHECK(cudaMallocHost(&ws.staging, Slots * SlotBytesAligned));
+    Matrix* table = ws.buffer;
+    char* devBase = reinterpret_cast<char*>(table + Entries);
+    Word* devInvalid = reinterpret_cast<Word*>(devBase + Slots * SlotBytesAligned);
+    char* hostBase = reinterpret_cast<char*>(ws.staging);
+
+    cudaStream_t streams[Slots] = { ws.stream, ws.stream2 };
+    struct Pending {
+        cudaStream_t s0, s1;
+        ~Pending() {
+            if (s0) cudaStreamSynchronize(s0);
+            if (s1) cudaStreamSynchronize(s1);
+        }
+    } pending{ws.stream, ws.stream2};
+
+    // Build table and clear shared invalid flag once on stream 0.
+    CHECK(cudaEventRecord(ws.begin[0], streams[0]));
+    prepare<<<2 * Groups, 256, 0, streams[0]>>>(pairs, table, devInvalid);
+    CHECK(cudaGetLastError());
+    CHECK(cudaEventRecord(ws.end[0], streams[0]));
+    CHECK(cudaEventRecord(ws.ready, streams[0]));
+    CHECK(cudaStreamWaitEvent(streams[1], ws.ready, 0));
+
+    struct SlotState {
+        bool active = false;
+        int words = 0;
+        Word* dstFlags = nullptr;
+        Word* hostOut = nullptr;
+    } state[Slots];
+
+    *ms = 0;
+    bool prepTimed = false;
+    int chunkIdx = 0;
+    const Mask* curMasks = masks;
+    Word* curFlags = flags;
+    int remaining = count;
+    int failed = 0;
+
+    while (remaining > 0) {
+        int s = chunkIdx & 1;
+        if (state[s].active) {
+            CHECK(cudaStreamSynchronize(streams[s]));
+            float elapsed = 0;
+            CHECK(cudaEventElapsedTime(&elapsed, ws.begin[s], ws.end[s]));
+            *ms += elapsed;
+            if (state[s].hostOut[state[s].words]) failed = 1;
+            std::memcpy(state[s].dstFlags, state[s].hostOut, state[s].words * sizeof(Word));
+            state[s].active = false;
+            if (failed) return -1;
+        }
+        int n = remaining < Tile ? remaining : Tile;
+        int words = (n + 31) / 32;
+        Mask* dIn = reinterpret_cast<Mask*>(devBase + s * SlotBytesAligned);
+        Word* dOut = reinterpret_cast<Word*>(dIn + SlotMaskWords);
+        Mask* hIn = reinterpret_cast<Mask*>(hostBase + s * SlotBytesAligned);
+        Word* hOut = reinterpret_cast<Word*>(hIn + SlotMaskWords);
+
+        std::memcpy(hIn, curMasks, n * sizeof(Mask));
+        CHECK(cudaMemcpyAsync(dIn, hIn, n * sizeof(Mask), cudaMemcpyHostToDevice, streams[s]));
+        if (!prepTimed && s == 0) {
+            CHECK(cudaEventSynchronize(ws.end[0]));
+            float prepMs = 0;
+            CHECK(cudaEventElapsedTime(&prepMs, ws.begin[0], ws.end[0]));
+            *ms += prepMs;
+            prepTimed = true;
+        }
+        CHECK(cudaEventRecord(ws.begin[s], streams[s]));
+        search<<<(n + Threads - 1) / Threads, Threads, 0, streams[s]>>>(table, dIn, n, dOut, devInvalid);
+        CHECK(cudaGetLastError());
+        CHECK(cudaEventRecord(ws.end[s], streams[s]));
+        CHECK(cudaMemcpyAsync(hOut, dOut, words * sizeof(Word), cudaMemcpyDeviceToHost, streams[s]));
+        CHECK(cudaMemcpyAsync(hOut + words, devInvalid, sizeof(Word), cudaMemcpyDeviceToHost, streams[s]));
+
+        state[s] = { true, words, curFlags, hOut };
+        remaining -= n;
+        curMasks += n;
+        curFlags += words;
+        chunkIdx++;
+    }
+    for (int k = 0; k < Slots; ++k) {
+        int s = (chunkIdx + k) & 1;
+        if (!state[s].active) continue;
+        CHECK(cudaStreamSynchronize(streams[s]));
+        float elapsed = 0;
+        CHECK(cudaEventElapsedTime(&elapsed, ws.begin[s], ws.end[s]));
+        *ms += elapsed;
+        if (state[s].hostOut[state[s].words]) failed = 1;
+        std::memcpy(state[s].dstFlags, state[s].hostOut, state[s].words * sizeof(Word));
+        state[s].active = false;
+    }
+    pending.s0 = nullptr;
+    pending.s1 = nullptr;
+    if (failed) return -1;
     return 0;
 }
