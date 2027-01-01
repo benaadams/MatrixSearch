@@ -14,6 +14,10 @@ internal static partial class RankGpu
         public Dictionary<string, int> Certificates { get; set; } = [];
         public ulong[][] Recovered { get; set; } = [[], []];
 
+        public sealed record PendingCertificate(string Json, string? BorderLabel = null);
+        public List<PendingCertificate> PendingCertificates { get; set; } = [];
+        private bool deferCertificateFlush;
+
         public long[] DegreeVisits { get; set; } = new long[2];
         public Dictionary<string, string> BorderProofs { get; set; } = [];
         internal object ResearchSummary() => new
@@ -163,7 +167,46 @@ internal static partial class RankGpu
             }
         }
 
-        private void Publish(string json)
+        internal void QueuePendingCertificate(string json, string? borderLabel = null)
+        {
+            for (int i = 0; i < PendingCertificates.Count; i++)
+            {
+                if (PendingCertificates[i].BorderLabel == borderLabel && PendingCertificates[i].Json == json)
+                    return;
+            }
+            PendingCertificates.Add(new(json, borderLabel));
+        }
+
+        internal void FlushPendingCertificates()
+        {
+            while (PendingCertificates.Count > 0)
+            {
+                var entry = PendingCertificates[0];
+                if (entry.BorderLabel is { } label)
+                {
+                    string folder = Path.Combine(directory, "certificates", "formal");
+                    Directory.CreateDirectory(folder);
+                    string path = Path.Combine(folder, label + ".json");
+                    File.WriteAllText(path + ".tmp", entry.Json);
+                    File.Move(path + ".tmp", path, true);
+                    BorderProofs[label] = path;
+                    using var doc = JsonDocument.Parse(entry.Json);
+                    var exact = doc.RootElement.GetProperty("Extraction");
+                    if (exact.ValueKind == JsonValueKind.Object)
+                    {
+                        PendingCertificates[0] = new(exact.GetRawText(), null);
+                        continue;
+                    }
+                    PendingCertificates.RemoveAt(0);
+                    continue;
+                }
+
+                PublishSingleCertificate(entry.Json);
+                PendingCertificates.RemoveAt(0);
+            }
+        }
+
+        private void PublishSingleCertificate(string json)
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
@@ -183,6 +226,13 @@ internal static partial class RankGpu
             Console.WriteLine($"Verified {tag} formula of rank {rank} saved in {path}");
         }
 
+        private void Publish(string json)
+        {
+            QueuePendingCertificate(json);
+            if (!deferCertificateFlush)
+                FlushPendingCertificates();
+        }
+
         public void PromoteResearch(int round, Candidate[][] population, Progress[] history,
             ref int? verifiedRank, ref double[]? source)
         {
@@ -198,16 +248,9 @@ internal static partial class RankGpu
 
         private void PublishBorder(string certificate, string label)
         {
-            string folder = Path.Combine(directory, "certificates", "formal");
-            Directory.CreateDirectory(folder);
-            string path = Path.Combine(folder, label + ".json");
-            File.WriteAllText(path + ".tmp", certificate);
-            File.Move(path + ".tmp", path, true);
-            BorderProofs[label] = path;
-            using var doc = JsonDocument.Parse(certificate);
-            var exact = doc.RootElement.GetProperty("Extraction");
-            if (exact.ValueKind == JsonValueKind.Object)
-                Publish(exact.GetRawText());
+            QueuePendingCertificate(certificate, label);
+            if (!deferCertificateFlush)
+                FlushPendingCertificates();
         }
 
         internal int[]? CollectResearch(int slot, bool finish, bool queueHitsOnly = false)

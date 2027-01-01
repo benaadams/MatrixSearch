@@ -24,6 +24,7 @@ internal static partial class RankGpu
         public Queue<ulong> Recent { get; set; } = [];
         public HashSet<string> Hits { get; set; } = [];
         public Queue<Hit> Pending { get; set; } = [];
+        internal int maxPendingWalkRank = 47;
         public long Walks { get; set; }
         public long Flips { get; set; }
         public long Splits { get; set; }
@@ -427,12 +428,13 @@ internal static partial class RankGpu
             p = hit.P;
             if (p == 0 && hit.Denominator == Scale)
             {
-                if (hit.Factors.Length % Width != 0 || hit.Factors.Length / Width is < 2 or > 47 ||
+                if (hit.Factors.Length % Width != 0 || hit.Factors.Length / Width is < 2 ||
+                    hit.Factors.Length / Width > maxPendingWalkRank ||
                     !HasProducts(hit.Factors) || !Exact(hit.Factors))
                     throw new InvalidDataException("Invalid rational walk hit");
                 return hit.Factors;
             }
-            if (hit.Factors.Length > 47 * Width || hit.Denominator is not (1 or 16) ||
+            if (hit.Factors.Length > maxPendingWalkRank * Width || hit.Denominator is not (1 or 16) ||
                 p is not (0 or 2 or 3 or 5 or 7) || (p != 0 && hit.Denominator != 1))
                 throw new InvalidDataException("Invalid queued walk hit");
             Verify(hit.Factors, p, hit.Denominator);

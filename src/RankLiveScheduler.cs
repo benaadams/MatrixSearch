@@ -296,13 +296,21 @@ internal static partial class RankGpu
                         long stepStart = Phases.Mark();
                         var x = Walk.Step(seed, 16384, out int p, affine: Walk.Batches % 4 != 0);
                         double stepMs = Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds;
+                        if (x != null && x.Length < 48 * Width)
+                        {
+                            if (p == 0)
+                                QueueVerifiedProof(x);
+                            else if (!FieldResidual(x, p).Any(v => v != 0))
+                                QueueWorkerHit(x, p);
+                        }
                         while (Walk.ShadowProofs.TryDequeue(out var proof))
-                            Publish(proof);
+                            QueuePendingCertificate(proof);
+                        FlushPendingCertificates();
                         ms = Walk.KernelMs - before;
                         Phases.Add(Phases.Gpu, ms);
                         Phases.Add(Phases.Process, stepMs - ms);
                         WalkMs += watch.Elapsed.TotalMilliseconds;
-                        hit = Lift(x, p, 48);
+                        hit = TakeWorkerProof(48);
                         reward = 2 * (graph.NewEndpoints - classes);
                         if (x != null && p != 2 && x.Length <= 47 * Width)
                             reward += 3;

@@ -99,7 +99,10 @@ internal static partial class RankGpu
             }
         }
 
-        internal void Execute(Checkpoint checkpoint, string checkpointPath)
+        internal void Execute(Checkpoint checkpoint, string checkpointPath) =>
+            ExecuteCore(checkpoint, checkpointPath, skipNativePrecheck: false);
+
+        internal void ExecuteCore(Checkpoint checkpoint, string checkpointPath, bool skipNativePrecheck)
         {
             using StartIndex? archive = settings.Explore ? new(directory, checkpoint.Archive, settings.Ranks, history) : null;
             RestoreRecords(checkpoint, checkpointPath, archive);
@@ -121,13 +124,15 @@ internal static partial class RankGpu
             try
             {
                 var audits = new ReleaseWorker();
-                // Resume queued endpoints even if the restored rank or a stop file prevents another live round.
+                // Resume queued endpoints and pending certificates even if the restored rank or a stop file prevents another live round.
                 if (live != null)
                 {
-                    while (live.TakeWorkerProof() is { } pendingProof)
+                    live.FlushPendingCertificates();
+                    while (live.TakeWorkerProof(verifiedRank ?? 48) is { } pendingProof)
                         PromoteLiveOrRequeue(live, pendingProof);
+                    live.PromoteResearch(completed, population, history, ref verifiedRank, ref source);
                 }
-                if (!Finished && completed - initialRounds < request.Rounds && timer.Elapsed.TotalMinutes < minutes &&
+                if (!skipNativePrecheck && !Finished && completed - initialRounds < request.Rounds && timer.Elapsed.TotalMinutes < minutes &&
                     (request.DeadlineUtc == null || DateTime.UtcNow < request.DeadlineUtc) && !stop.IsRequested)
                 {
                     NativeArtifacts.EnsureForSearch(requireLiveSat: live != null);
@@ -146,7 +151,8 @@ internal static partial class RankGpu
                     {
                         try
                         {
-                            PromoteLive(drained[i]);
+                            if (!PromoteLive(drained[i]))
+                                live.QueueVerifiedProof(drained[i]);
                         }
                         catch
                         {
@@ -168,21 +174,15 @@ internal static partial class RankGpu
             {
                 if (live != null)
                 {
-                    try
-                    {
-                        live.CollectPrimeWorkers(finish: true);
-                    }
-                    catch
-                    {
-                        // Preserve the primary round exception below after persisting any verified proofs.
-                    }
+                    int? beforeVerified = verifiedRank;
+                    live.DrainIntoQueue(population, history, completed, out _);
                     bool promotedOnFault = false;
                     while (true)
                     {
                         int[]? emergencyProof;
                         try
                         {
-                            emergencyProof = live.TakeWorkerProof();
+                            emergencyProof = live.TakeWorkerProof(verifiedRank ?? 48);
                         }
                         catch
                         {
@@ -192,8 +192,10 @@ internal static partial class RankGpu
                             break;
                         try
                         {
-                            PromoteLive(emergencyProof);
-                            promotedOnFault = true;
+                            if (PromoteLive(emergencyProof))
+                                promotedOnFault = true;
+                            else
+                                live.QueueVerifiedProof(emergencyProof);
                         }
                         catch
                         {
@@ -201,7 +203,15 @@ internal static partial class RankGpu
                             break;
                         }
                     }
-                    if (promotedOnFault || live.PendingWorkerHits.Count > 0)
+                    try
+                    {
+                        live.PromoteResearch(completed, population, history, ref verifiedRank, ref source);
+                    }
+                    catch
+                    {
+                        // Preserve the primary round exception below after persisting any verified proofs.
+                    }
+                    if (promotedOnFault || verifiedRank != beforeVerified || live.PendingWorkerHits.Count > 0 || live.PendingCertificates.Count > 0)
                     {
                         try
                         {
@@ -337,7 +347,8 @@ internal static partial class RankGpu
         {
             try
             {
-                PromoteLive(proof);
+                if (!PromoteLive(proof))
+                    scheduler.QueueVerifiedProof(proof);
             }
             catch
             {
@@ -346,15 +357,16 @@ internal static partial class RankGpu
             }
         }
 
-        private void PromoteLive(int[] proof)
+        private bool PromoteLive(int[] proof)
         {
             int rank = proof.Length / Width;
             if (rank >= (verifiedRank ?? 48))
-                return;
+                return false;
             SaveLiveSolution(directory, completed, proof);
             verifiedRank = rank;
             source = Promote(proof, completed, population, history, true);
             Console.WriteLine($"Verified rank {rank} at round {completed}");
+            return true;
         }
 
         private (CoreArm Arm, double? Loss) RunCoreSearch(int coreIndex)
@@ -387,5 +399,11 @@ internal static partial class RankGpu
             }
             return (arm, coreLoss);
         }
+    }
+
+    internal static void ExecuteSearchRunForTest(RunArguments request, Checkpoint checkpoint, string checkpointPath)
+    {
+        var run = new SearchRun(request, checkpoint, sourceCopy: "", fallback: false);
+        run.ExecuteCore(checkpoint, checkpointPath, skipNativePrecheck: true);
     }
 }

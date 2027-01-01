@@ -649,8 +649,8 @@ internal static partial class RankGpu
             CollectPrimeWorkers(finish: false);
             // Under --skip-47 all field dispatches use slot 1; keep a 3-deep lane-disjoint post-processing
             // pipeline so consecutive Prime rounds overlap CPU ProcessPrimeSlots with the next CUDA kernel.
-            double reward = pendingPrimeReward;
-            pendingPrimeReward = 0;
+            // Keep earned batch rewards parked in pendingPrimeReward until a normal return so a Lift I/O fault
+            // never drops committed rewards before the caller can charge Allocation.
             if ((uint)slot < 2)
             {
                 int maxPending = Skip47 ? 3 : 1;
@@ -658,14 +658,13 @@ internal static partial class RankGpu
                 while (q.Count > 0 && (q.Peek().Work.IsCompleted || q.Count >= maxPending))
                 {
                     var prior = q.Dequeue();
-                    var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
-                    reward += priorReward;
+                    var (priorHit, _, _) = FinishPrimeBatch(prior);
                     if (priorHit is not null)
-                        return (priorHit, 0, reward);
+                        return (priorHit, 0, ClaimPendingPrimeReward());
                 }
             }
             if (TakeWorkerProof() is { } workerHit)
-                return (workerHit, 0, reward);
+                return (workerHit, 0, ClaimPendingPrimeReward());
             if ((uint)slot < 2 && stagedPrime[slot].TryDequeue(out var staged))
             {
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -674,8 +673,8 @@ internal static partial class RankGpu
                 Phases.Add(PrimeEngine, Phases.Stage, waitStart);
                 if (prepared.Plan.Rank == rank && prepared.Plan.Trials == trials)
                 {
-                    if (DrainUncommittedBurstPredecessors(slot, prepared.Plan.Slots, ref reward) is { } predHit)
-                        return (predHit, 0, reward);
+                    if (DrainUncommittedBurstPredecessors(slot, prepared.Plan.Slots) is { } predHit)
+                        return (predHit, 0, ClaimPendingPrimeReward());
                     long refreshStart = System.Diagnostics.Stopwatch.GetTimestamp();
                     prepared = ValidateOrRefreshPrefetchedContinuations(prepared);
                     PrimePrepWaitMs += System.Diagnostics.Stopwatch.GetElapsedTime(refreshStart).TotalMilliseconds;
@@ -686,15 +685,14 @@ internal static partial class RankGpu
             if ((uint)slot < 2 && pendingPrime[slot].Count > 0 && AllEligibleLanesAreUncommittedBursts(slot, rank))
             {
                 var prior = pendingPrime[slot].Dequeue();
-                var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
-                reward += priorReward;
+                var (priorHit, _, _) = FinishPrimeBatch(prior);
                 if (priorHit is not null)
-                    return (priorHit, 0, reward);
+                    return (priorHit, 0, ClaimPendingPrimeReward());
             }
             long syncStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var syncPlan = PlanPrimeJobsReadOnly(rank, seed, batchCount, trials, slot);
-            if ((uint)slot < 2 && DrainUncommittedBurstPredecessors(slot, syncPlan.Slots, ref reward) is { } syncPredHit)
-                return (syncPredHit, 0, reward);
+            if ((uint)slot < 2 && DrainUncommittedBurstPredecessors(slot, syncPlan.Slots) is { } syncPredHit)
+                return (syncPredHit, 0, ClaimPendingPrimeReward());
             var syncPrepared = BuildPreparedPrimeBatch(syncPlan);
             syncPrepared = ValidateOrRefreshPrefetchedContinuations(syncPrepared);
             PrimePrepWaitMs += System.Diagnostics.Stopwatch.GetElapsedTime(syncStart).TotalMilliseconds;
@@ -722,11 +720,11 @@ internal static partial class RankGpu
                 {
                     // Without a slot to remember it, the batch finishes now.
                     launched.Work.GetAwaiter().GetResult();
-                    var (own, ms, ownReward) = FinishPrimeBatch(launched);
-                    return (own, ms, reward + ownReward);
+                    var (own, ms, _) = FinishPrimeBatch(launched);
+                    return (own, ms, ClaimPendingPrimeReward());
                 }
                 pendingPrime[slot].Enqueue(launched);
-                return (null, launched.BatchMs, reward);
+                return (null, launched.BatchMs, ClaimPendingPrimeReward());
             }
         }
 
@@ -734,7 +732,7 @@ internal static partial class RankGpu
         // PendingWorkerHits with P = 0, and earned rewards accumulate into pendingPrimeReward.
         private double pendingPrimeReward;
 
-        private int[]? DrainUncommittedBurstPredecessors(int slot, ReadOnlySpan<PrimeSlotPlan> nextSlots, ref double reward)
+        private int[]? DrainUncommittedBurstPredecessors(int slot, ReadOnlySpan<PrimeSlotPlan> nextSlots)
         {
             if ((uint)slot >= 2 || pendingPrime[slot].Count == 0)
                 return null;
@@ -742,8 +740,7 @@ internal static partial class RankGpu
             while (q.Count > 0 && BatchTouchesPendingBurstLane(q.Peek().Batch.Plan.Slots, nextSlots))
             {
                 var prior = q.Dequeue();
-                var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
-                reward += priorReward;
+                var (priorHit, _, _) = FinishPrimeBatch(prior);
                 if (priorHit is not null)
                     return priorHit;
             }
@@ -762,8 +759,7 @@ internal static partial class RankGpu
                 if (!anyRemainingMatch)
                     break;
                 var prior = q.Dequeue();
-                var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
-                reward += priorReward;
+                var (priorHit, _, _) = FinishPrimeBatch(prior);
                 if (priorHit is not null)
                     return priorHit;
             }
@@ -896,10 +892,7 @@ internal static partial class RankGpu
             var staged = stagedPrime[slot].Dequeue();
             var prepared = staged.Work.GetAwaiter().GetResult();
             if (drainUncommittedBurstPredecessors)
-            {
-                double rew = 0;
-                _ = DrainUncommittedBurstPredecessors(slot, prepared.Plan.Slots, ref rew);
-            }
+                _ = DrainUncommittedBurstPredecessors(slot, prepared.Plan.Slots);
             prepared = ValidateOrRefreshPrefetchedContinuations(prepared);
             var slots = prepared.Plan.Slots;
             var res = new (PrimeLane Lane, bool Burst, bool FinishBurst, long Visit, int[] Input)[slots.Length];

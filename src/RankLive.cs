@@ -145,6 +145,13 @@ internal static partial class RankGpu
             }
         }
 
+        private double ClaimPendingPrimeReward()
+        {
+            double r = pendingPrimeReward;
+            pendingPrimeReward = 0;
+            return r;
+        }
+
         private void FlushPendingPrimeReward()
         {
             if (pendingPrimeReward <= 0)
@@ -152,6 +159,13 @@ internal static partial class RankGpu
             Allocation.Signal[PrimeEngine] += pendingPrimeReward;
             Allocation.LifetimeReward[PrimeEngine] += pendingPrimeReward;
             pendingPrimeReward = 0;
+        }
+
+        private double ClaimPendingSignedReward()
+        {
+            double r = pendingSignedReward;
+            pendingSignedReward = 0;
+            return r;
         }
 
         private void FlushPendingSignedReward()
@@ -295,13 +309,14 @@ internal static partial class RankGpu
                         if (!Exact(hit.Factors))
                             throw new InvalidDataException("Invalid exact live identity");
                         if (hit.Factors.Length < effCeiling * Width)
-                            verified.Add(hit.Factors);
+                            AddUniqueVerified(verified, hit.Factors);
                         else
-                            deferred.Add(hit);
+                            AddUniqueDeferred(deferred, hit);
                     }
                     else if (Lift(hit.Factors, hit.P, effCeiling) is { } proof)
                     {
-                        verified.Add(proof);
+                        AddUniqueVerified(verified, proof);
+                        deferred.RemoveAll(d => d.P == 0 && d.Factors.AsSpan().SequenceEqual(proof));
                     }
                 }
 
@@ -321,6 +336,26 @@ internal static partial class RankGpu
                     PendingWorkerHits.Enqueue(ordered[i]);
                 for (int i = 0; i < deferred.Count; i++)
                     PendingWorkerHits.Enqueue(deferred[i]);
+            }
+
+            static void AddUniqueVerified(List<int[]> list, int[] candidate)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].AsSpan().SequenceEqual(candidate))
+                        return;
+                }
+                list.Add(candidate);
+            }
+
+            static void AddUniqueDeferred(List<WorkerHit> list, WorkerHit candidate)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].P == candidate.P && list[i].Factors.AsSpan().SequenceEqual(candidate.Factors))
+                        return;
+                }
+                list.Add(candidate);
             }
         }
 
@@ -713,7 +748,7 @@ internal static partial class RankGpu
                     {
                         if (result.Errors <= 20)
                         {
-                            if (OfferOrbit(result.P, result.PrimeOrigin, result.Values, result.Errors) is { } orbitProof)
+                            if (OfferOrbit(result.P, result.PrimeOrigin, result.Values, result.Errors, queueHitsOnly) is { } orbitProof)
                                 QueueVerifiedProof(orbitProof);
                         }
                         else
@@ -1069,9 +1104,9 @@ internal static partial class RankGpu
             }
         }
 
-        public List<int[]> Drain(Candidate[][] population, Progress[] history, int round)
+        internal void DrainIntoQueue(Candidate[][] population, Progress[] history, int round, out List<Exception>? drainErrors)
         {
-            List<Exception>? drainErrors = null;
+            drainErrors = null;
 
             static void RunDrainStep(Action step, ref List<Exception>? errors)
             {
@@ -1086,71 +1121,90 @@ internal static partial class RankGpu
                 }
             }
 
-            RunDrainStep(() => Defect.DrainStagedJoint(), ref drainErrors);
-            if (!Skip47)
+            bool prevDeferCerts = deferCertificateFlush;
+            deferCertificateFlush = true;
+            try
             {
-                RunDrainStep(() =>
+                RunDrainStep(() => Defect.DrainStagedJoint(), ref drainErrors);
+                if (!Skip47)
                 {
-                    while (Walk.ShadowProofs.TryDequeue(out var shadow))
-                        Publish(shadow);
-                    Walk.Graph.Survey(round, true, Walk.Pending);
-                    Walk.Graph.WideTick(round, true, Walk.Pending);
-                    Walk.Graph.BeamTick(round, true, Walk.Pending);
-                    while (Walk.Pending.Count > 0)
+                    RunDrainStep(() =>
                     {
-                        var factors = Walk.Step(0, 1, out int field);
-                        if (factors != null && !FieldResidual(factors, field).Any(v => v != 0))
-                            QueueWorkerHit(factors, field);
-                    }
-                }, ref drainErrors);
-            }
-            RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
-            RunDrainStep(() => _ = CollectLoops(finish: true, queueHitsOnly: true), ref drainErrors);
-
-            for (int slot = Skip47 ? 1 : 0; slot < 2; slot++)
-            {
-                int curSlot = slot;
-                List<Candidate> last = [];
-                CollectGpuForDrain(curSlot, round, last, ref drainErrors);
-                RunDrainStep(() => CollectAnalysis(curSlot, round, last, finish: true), ref drainErrors);
-                CollectResearchForDrain(curSlot, ref drainErrors);
-                RunDrainStep(() =>
-                {
-                    if (CollectExploration(curSlot, round, last, finish: true) is { } exact)
-                        QueueVerifiedProof(exact);
-                }, ref drainErrors);
-                RunDrainStep(() =>
-                {
-                    if (CollectRefineSlot(curSlot, round, last, finish: true) is { } refined)
-                        QueueVerifiedProof(refined);
-                }, ref drainErrors);
-                RunDrainStep(() =>
-                {
-                    if (CollectRecoverySlot(curSlot, round, last, finish: true) is { } recovered)
-                        QueueVerifiedProof(recovered);
-                }, ref drainErrors);
-                for (int j = 0; j < sat.Length; j++)
-                {
-                    int satIdx = j;
-                    RunDrainStep(() => _ = CollectSatSlot(satIdx, finish: true, queueHitsOnly: true), ref drainErrors);
+                        while (Walk.ShadowProofs.TryDequeue(out var shadow))
+                            QueuePendingCertificate(shadow);
+                        Walk.Graph.Survey(round, true, Walk.Pending);
+                        Walk.Graph.WideTick(round, true, Walk.Pending);
+                        Walk.Graph.BeamTick(round, true, Walk.Pending);
+                        while (Walk.Pending.Count > 0)
+                        {
+                            var factors = Walk.Step(0, 1, out int field);
+                            if (factors == null)
+                                continue;
+                            if (field == 0)
+                                QueueVerifiedProof(factors);
+                            else if (!FieldResidual(factors, field).Any(v => v != 0))
+                                QueueWorkerHit(factors, field);
+                        }
+                    }, ref drainErrors);
                 }
-                RunDrainStep(() =>
+                RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
+                RunDrainStep(() => _ = CollectLoops(finish: true, queueHitsOnly: true), ref drainErrors);
+
+                for (int slot = Skip47 ? 1 : 0; slot < 2; slot++)
                 {
-                    foreach (var c in last)
+                    int curSlot = slot;
+                    List<Candidate> last = [];
+                    CollectGpuForDrain(curSlot, round, last, ref drainErrors);
+                    RunDrainStep(() => CollectAnalysis(curSlot, round, last, finish: true), ref drainErrors);
+                    CollectResearchForDrain(curSlot, ref drainErrors);
+                    RunDrainStep(() =>
                     {
-                        if (Reconstruct(c.Factors) is { } exact && Exact(exact))
+                        if (CollectExploration(curSlot, round, last, finish: true) is { } exact)
                             QueueVerifiedProof(exact);
+                    }, ref drainErrors);
+                    RunDrainStep(() =>
+                    {
+                        if (CollectRefineSlot(curSlot, round, last, finish: true) is { } refined)
+                            QueueVerifiedProof(refined);
+                    }, ref drainErrors);
+                    RunDrainStep(() =>
+                    {
+                        if (CollectRecoverySlot(curSlot, round, last, finish: true) is { } recovered)
+                            QueueVerifiedProof(recovered);
+                    }, ref drainErrors);
+                    for (int j = 0; j < sat.Length; j++)
+                    {
+                        int satIdx = j;
+                        RunDrainStep(() => _ = CollectSatSlot(satIdx, finish: true, queueHitsOnly: true), ref drainErrors);
                     }
-                    Remember(curSlot, last);
-                    if (last.Count > 0)
-                        population[curSlot] = SelectPopulation(population[curSlot].Concat(last), history[curSlot]);
-                }, ref drainErrors);
+                    RunDrainStep(() =>
+                    {
+                        foreach (var c in last)
+                        {
+                            if (Reconstruct(c.Factors) is { } exact && Exact(exact))
+                                QueueVerifiedProof(exact);
+                        }
+                        Remember(curSlot, last);
+                        if (last.Count > 0 && (uint)curSlot < (uint)population.Length && (uint)curSlot < (uint)history.Length)
+                            population[curSlot] = SelectPopulation(population[curSlot].Concat(last), history[curSlot]);
+                    }, ref drainErrors);
+                }
+                // A late SAT or orbit result can enqueue fresh polish during the slot collectors.
+                RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
             }
-            // A late SAT or orbit result can enqueue fresh polish during the slot collectors.
-            RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
+            finally
+            {
+                deferCertificateFlush = prevDeferCerts;
+            }
+            RunDrainStep(() => FlushPendingCertificates(), ref drainErrors);
             // Lift all remaining raw endpoints inside RunDrainStep so an I/O failure on a late endpoint
             // never discards already-verified proofs from PendingWorkerHits.
             RunDrainStep(() => LiftPendingRawWorkerHits(), ref drainErrors);
+        }
+
+        public List<int[]> Drain(Candidate[][] population, Progress[] history, int round)
+        {
+            DrainIntoQueue(population, history, round, out var drainErrors);
             if (drainErrors is { Count: > 0 })
             {
                 if (drainErrors.Count == 1)

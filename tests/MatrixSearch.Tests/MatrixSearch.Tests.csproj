@@ -19,5 +19,7 @@
           CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/checks/nonlinear-controls.json" Link="nonlinear-controls.json"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../tools/Rank47/Corrections/orbit-starts.json" Link="tools/Rank47/Corrections/orbit-starts.json"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

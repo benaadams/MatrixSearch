@@ -11,7 +11,7 @@ Search combinations of exact building blocks, check their complete rational tens
 | Finite construction grammar | Validated | Heterogeneous compositions and embedded subproducts match every tensor coefficient |
 | Symmetry reduction | Validated | Sign, ordering and six leg symmetries preserve identities and canonical keys |
 | GPU candidate batches | Validated; run status in `results/structural/main/status.json` | Seed coverage, walk counters, exact audits and atomic checkpoints recorded |
-| Independent verification | Validated through `structural_verify.py` | All seed, retained and winning coefficients checked with Python `Fraction` |
+| Independent verification | Validated through [`IndependentVerifier.cs`](../src/IndependentVerifier.cs) | All seed, retained and winning coefficients checked over exact `BigInteger` rationals (with `structural_verify.py` as an optional cross-check) |
 | Fractional CPU rules and reachability | Validated; [rules and certificate](dyadic-search.md) | Reversible fractional moves and exact bounded rank-49 to rank-48 path |
 | Fractional GPU backend | Validated; `dyadic-gpu` | Exact scaled arithmetic, up to 8,192 slots, CPU differential tests and complete rank-48 certificate replay |
 | Symmetry-constrained coefficient search | [`orbit-search`](orbit-search.md) | Random starts, two orbits totaling 48 products, exact rational verification and fused CUDA benchmark |
@@ -65,7 +65,7 @@ dotnet bin/MatrixSearch.dll replay-flip results/structural/main/improvement-0000
 Get-Content results/structural/main/status.json
 ```
 
-Each run owns its seed bank, settings and source hashes, checkpoint, status, exact winners, improvement witnesses and independent verification report. Existing family and multiplication results are preserved. A per-directory lock prevents concurrent writers. Status distinguishes running, verifying, completed, stopped and failed independent verification. Independent Python verification runs automatically when the bounded search stops.
+Each run owns its seed bank, settings and source hashes, checkpoint, status, exact winners, improvement witnesses and independent verification report. Existing family and multiplication results are preserved. A per-directory lock prevents concurrent writers. Status distinguishes running, verifying, completed, stopped and failed independent verification. Independent `BigInteger` rational verification runs automatically in C# when the bounded search stops.
 
 Invocation manifests record batch size, worker count, pipeline setting and source hashes, including when resuming an older checkpoint with new settings. Status records the current configuration, invocation batch latency, GPU time and host-analysis wall time. `verificationSeconds` sums worker durations, which can overlap; it is not a wall-time fraction. Final status includes independent verification time, whereas the verified checkpoint stops timing before that replay.
 

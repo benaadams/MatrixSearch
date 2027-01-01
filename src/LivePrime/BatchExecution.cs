@@ -374,8 +374,7 @@ internal static partial class RankGpu
             PrimeCommitMs += commitMs;
             Phases.Add(PrimeEngine, Phases.Commit, commitMs);
             primeBuffers.Enqueue(pending.Buffers);
-            if (retainAllInQueue)
-                pendingPrimeReward += totalReward;
+            pendingPrimeReward += totalReward;
             if ((PrimeDispatches & 63) < 16)
                 TryScheduleNeglectedCleanPolish();
             CollectTightLoopStep(finish: false);
@@ -446,7 +445,8 @@ internal static partial class RankGpu
                 pendingPrime[slot].Enqueue(pending);
                 return (null, 1.0, 0);
             }
-            return FinishPrimeBatch(pending);
+            var (directHit, directMs, _) = FinishPrimeBatch(pending);
+            return (directHit, directMs, ClaimPendingPrimeReward());
         }
 
         internal (int[]? DirectHit, double DirectMs, double DirectReward) EnqueueOrFinishSyntheticMultiPrimeForTest(
@@ -489,7 +489,8 @@ internal static partial class RankGpu
                 pendingPrime[slot].Enqueue(pending);
                 return (null, 1.0, 0);
             }
-            return FinishPrimeBatch(pending);
+            var (directHit, directMs, _) = FinishPrimeBatch(pending);
+            return (directHit, directMs, ClaimPendingPrimeReward());
         }
 
         internal bool ProbeBackgroundPrimeSlotThenCommitForTest(

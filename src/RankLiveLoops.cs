@@ -8,6 +8,8 @@ internal static partial class RankGpu
         private Task<LoopResult[]>? loopWork;
         internal void InjectFaultedLoopWorkForTest(Exception exception) =>
             loopWork = Task.FromException<LoopResult[]>(exception);
+        internal void InjectCompletedLoopWorkForTest((int Index, LiveModularOrbit.LoopLane Lane, double Reward)[] items) =>
+            loopWork = Task.FromResult(items.Select(static it => new LoopResult(it.Index, it.Lane, it.Reward)).ToArray());
         internal bool HasPendingLoopWorkForTest => loopWork != null;
         public long LoopBatches { get; set; }
         public long LoopBusy { get; set; }
@@ -155,12 +157,12 @@ internal static partial class RankGpu
                 }
                 else if (newFeasibleTensor)
                 {
-                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.FeasibleTensorBest, lane.FeasibleMinTensor) is { } bridged)
+                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.FeasibleTensorBest, lane.FeasibleMinTensor, queueHitsOnly: true) is { } bridged)
                         QueueVerifiedProof(bridged);
                 }
                 else if (newMinTensor)
                 {
-                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.TensorBest, lane.MinTensor) is { } bridged)
+                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.TensorBest, lane.MinTensor, queueHitsOnly: true) is { } bridged)
                         QueueVerifiedProof(bridged);
                 }
                 Allocation.Signal[8] += result.Reward;

@@ -709,9 +709,9 @@ internal static partial class RankGpu
                 }
             }
             Phases.Add(SignedEngine, Phases.Commit, commitStart);
+            pendingSignedReward += totalReward;
             if (retainAllInQueue)
             {
-                pendingSignedReward += totalReward;
                 LiftPendingRawWorkerHits();
                 return (null, totalReward);
             }
@@ -723,11 +723,7 @@ internal static partial class RankGpu
         {
             CollectPendingSigned(finish: true);
             if (TakeWorkerProof() is { } priorHit)
-            {
-                double rew = pendingSignedReward;
-                pendingSignedReward = 0;
-                return (priorHit, 0, rew);
-            }
+                return (priorHit, 0, ClaimPendingSignedReward());
             if (stagedSigned is { } task)
             {
                 stagedSigned = null;
@@ -788,8 +784,6 @@ internal static partial class RankGpu
             Phases.Add(Phases.Commit, inputStart);
             var plan = batch.Plan;
             var preps = batch.Preps;
-            double carriedReward = pendingSignedReward;
-            pendingSignedReward = 0;
 
             if (asyncPostProcess)
             {
@@ -804,7 +798,8 @@ internal static partial class RankGpu
                     launchingSigned = false;
                 }
                 pendingSigned = new(plan, gpuPending, batch.Workspaces);
-                return (TakeWorkerProof(), gpuPending.BatchMs, carriedReward);
+                int[]? priorHit = TakeWorkerProof();
+                return (priorHit, gpuPending.BatchMs, ClaimPendingSignedReward());
             }
 
             var solved = JointBatchStep(preps, beforeLaunch);
@@ -812,8 +807,8 @@ internal static partial class RankGpu
             double totalMs = 0;
             for (int idx = 0; idx < 2 * plan.Pairs; idx++)
                 totalMs += solved[idx].Ms;
-            var (hit, totalReward) = CommitSignedBatchResults(plan, solved);
-            return (hit, totalMs, carriedReward + totalReward);
+            var (hit, _) = CommitSignedBatchResults(plan, solved);
+            return (hit, totalMs, ClaimPendingSignedReward());
         }
     }
 }

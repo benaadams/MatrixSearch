@@ -91,7 +91,7 @@ The [dyadic proof replay](dyadic-search.md#commands) requires two prepared endpo
 
 ### GPU test
 
-The rank verifier launches `python` (`python3` on Linux) from `PATH`. Keep [dyadic_gpu_verify.py](../dyadic_gpu_verify.py) and [replay.py](../replay.py) together in the project root. The default control is the [exact 48-product formula](../fixtures/rank48.json). On Linux run `dotnet bin/MatrixSearch.dll rank-gpu-test` from the repository root.
+The rank, certificate, dyadic and structural verifiers run in-process in `.NET 11` C# using exact `BigInteger` rational arithmetic ([`src/IndependentVerifier.cs`](../src/IndependentVerifier.cs)), requiring no Python installation ([`dyadic_gpu_verify.py`](../dyadic_gpu_verify.py) and [`replay.py`](../replay.py) remain available as optional external cross-checks). The default control is the [exact 48-product formula](../fixtures/rank48.json). On Linux run `dotnet bin/MatrixSearch.dll rank-gpu-test` from the repository root.
 
 ```powershell
 $app = 'bin/MatrixSearch.dll'
