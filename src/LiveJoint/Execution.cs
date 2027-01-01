@@ -133,8 +133,14 @@ internal static partial class RankGpu
                 catch (Exception launchError)
                 {
                     // A failed secondary launch must not orphan a replay or mask its fault.
-                    try { replay.GetAwaiter().GetResult(); }
-                    catch (Exception replayError) { throw new AggregateException(launchError, replayError); }
+                    try
+                    {
+                        replay.GetAwaiter().GetResult();
+                    }
+                    catch (Exception replayError)
+                    {
+                        throw new AggregateException(launchError, replayError);
+                    }
                     throw;
                 }
             }

@@ -1442,8 +1442,14 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         int errors = CountFieldErrors(parent, p);
         var lane = new LiveState.PrimeLane
         {
-            Rank = 46, P = p, Origin = "test/overlap", Best = parent, Current = parent,
-            Errors = errors, FeasibleBest = parent, FeasibleErrors = errors
+            Rank = 46,
+            P = p,
+            Origin = "test/overlap",
+            Best = parent,
+            Current = parent,
+            Errors = errors,
+            FeasibleBest = parent,
+            FeasibleErrors = errors
         };
         owner.Defect.StagePreparedLaneJointBatchForTest(1, 46, 19, lane, parent, 0, false, true, Task.CompletedTask);
 

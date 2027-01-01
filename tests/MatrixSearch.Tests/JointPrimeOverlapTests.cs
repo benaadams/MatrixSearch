@@ -13,7 +13,12 @@ public sealed class JointPrimeOverlapTests
         var x = LiveState.TraceStart(46, 7, new Random(17), true);
         var lane = new LiveState.PrimeLane
         {
-            Rank = 46, P = 7, Origin = "control/only", Best = x, Current = x, Visits = 10,
+            Rank = 46,
+            P = 7,
+            Origin = "control/only",
+            Best = x,
+            Current = x,
+            Visits = 10,
             Errors = FieldResidual(x, 7).Count(v => v != 0)
         };
         state.PrimeLanes.Add(lane);
@@ -60,7 +65,11 @@ public sealed class JointPrimeOverlapTests
         {
             var other = shared ? lane : new LiveState.PrimeLane
             {
-                Rank = 46, P = 7, Best = lane.Best, Current = lane.Current, Errors = lane.Errors
+                Rank = 46,
+                P = 7,
+                Best = lane.Best,
+                Current = lane.Current,
+                Errors = lane.Errors
             };
             state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(other, other.Current, other.Errors)], enqueuePending: true);
         }
