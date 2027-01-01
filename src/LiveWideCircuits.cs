@@ -199,10 +199,10 @@ internal static partial class RankGpu
         private long launched;
         private void Complete(Queue<LiveWalk.Hit> pending, bool finish)
         {
-            if (reducing != null)
+            if (reducing is { } task)
             {
-                exactReady = reducing.GetAwaiter().GetResult();
                 reducing = null;
+                exactReady = task.GetAwaiter().GetResult();
                 ExpansionMs += Stopwatch.GetElapsedTime(launched).TotalMilliseconds;
                 consumed = 0;
             }

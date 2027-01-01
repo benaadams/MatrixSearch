@@ -272,22 +272,19 @@ internal static partial class RankGpu
         {
             if (PendingWorkerHits.Count == 0)
                 return null;
-            if (!popLowestVerified)
-            {
-                bool anyRaw = false;
-                foreach (var h in PendingWorkerHits)
-                {
-                    if (h.P != 0)
-                    {
-                        anyRaw = true;
-                        break;
-                    }
-                }
-                if (!anyRaw)
-                    return null;
-            }
-
             int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
+            bool anyEligible = false;
+            foreach (var h in PendingWorkerHits)
+            {
+                if (h.Factors.Length < effCeiling * Width && (popLowestVerified || h.P != 0))
+                {
+                    anyEligible = true;
+                    break;
+                }
+            }
+            if (!anyEligible)
+                return null;
+
             var snapshot = new List<WorkerHit>(PendingWorkerHits.Count);
             while (PendingWorkerHits.TryDequeue(out var item))
                 snapshot.Add(item);
@@ -311,6 +308,11 @@ internal static partial class RankGpu
                         if (hit.Factors.Length < effCeiling * Width)
                             AddUniqueVerified(verified, hit.Factors);
                         else
+                            AddUniqueDeferred(deferred, hit);
+                    }
+                    else if (hit.Factors.Length >= effCeiling * Width)
+                    {
+                        if (hit.Factors.Length < liveLiftCeiling * Width)
                             AddUniqueDeferred(deferred, hit);
                     }
                     else if (Lift(hit.Factors, hit.P, effCeiling) is { } proof)
@@ -677,7 +679,7 @@ internal static partial class RankGpu
             return null;
         }
 
-        private int[]? CollectSatSlot(int j, bool finish, bool queueHitsOnly = false)
+        private int[]? CollectSatSlot(int j, bool finish, bool queueHitsOnly = false, int ceiling = 48)
         {
             if (sat[j] is not { } task || (!finish && !task.IsCompleted))
                 return null;
@@ -714,7 +716,7 @@ internal static partial class RankGpu
                     QueueWorkerHit(variant, 2);
             }
             if (!result.Changed)
-                return queueHitsOnly ? null : TakeWorkerProof(48);
+                return queueHitsOnly ? null : TakeWorkerProof(ceiling);
             if (result.Errors < result.Original)
                 SatGains++;
             else if (result.Errors == result.Original)
@@ -722,7 +724,7 @@ internal static partial class RankGpu
             if (result.Errors == 0)
             {
                 QueueWorkerHit(result.Values, result.P == 2 ? 4 : result.P);
-                return queueHitsOnly ? null : TakeWorkerProof(48);
+                return queueHitsOnly ? null : TakeWorkerProof(ceiling);
             }
             if (result.P != 2 && HasProducts(result.Values))
             {
@@ -748,7 +750,7 @@ internal static partial class RankGpu
                     {
                         if (result.Errors <= 20)
                         {
-                            if (OfferOrbit(result.P, result.PrimeOrigin, result.Values, result.Errors, queueHitsOnly) is { } orbitProof)
+                            if (OfferOrbit(result.P, result.PrimeOrigin, result.Values, result.Errors, queueHitsOnly, ceiling) is { } orbitProof)
                                 QueueVerifiedProof(orbitProof);
                         }
                         else
@@ -766,15 +768,16 @@ internal static partial class RankGpu
                         Walk.Offer(result.P, result.Values);
                 }
             }
-            return queueHitsOnly ? null : TakeWorkerProof(48);
+            return queueHitsOnly ? null : TakeWorkerProof(ceiling);
         }
 
-        internal int[]? Collect(int slot, int round, List<Candidate> candidates, bool finish)
+        internal int[]? Collect(int slot, int round, List<Candidate> candidates, bool finish, int ceiling = 0)
         {
+            int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
             CollectPrimeWorkers(finish);
-            if (TakeWorkerProof() is { } workerHit)
+            if (TakeWorkerProof(effCeiling) is { } workerHit)
                 return workerHit;
-            if (CollectLoops(finish) is { } loopHit)
+            if (CollectLoops(finish, ceiling: effCeiling) is { } loopHit)
                 return loopHit;
             int beforeGpu = candidates.Count;
             var gpu = CollectGpu(slot, round, candidates, finish);
@@ -788,19 +791,35 @@ internal static partial class RankGpu
                 Allocation.LifetimeReward[5] += reward;
             }
             if (gpu != null)
-                return gpu;
+            {
+                if (gpu.Length < effCeiling * Width)
+                    return gpu;
+                QueueVerifiedProof(gpu);
+            }
             CollectAnalysis(slot, round, candidates, finish);
-            if (CollectResearch(slot, finish) is { } found)
+            if (CollectResearch(slot, finish, ceiling: effCeiling) is { } found)
                 return found;
             if (CollectExploration(slot, round, candidates, finish) is { } exact)
-                return exact;
+            {
+                if (exact.Length < effCeiling * Width)
+                    return exact;
+                QueueVerifiedProof(exact);
+            }
             if (CollectRefineSlot(slot, round, candidates, finish) is { } refined)
-                return refined;
+            {
+                if (refined.Length < effCeiling * Width)
+                    return refined;
+                QueueVerifiedProof(refined);
+            }
             if (CollectRecoverySlot(slot, round, candidates, finish) is { } recovered)
-                return recovered;
+            {
+                if (recovered.Length < effCeiling * Width)
+                    return recovered;
+                QueueVerifiedProof(recovered);
+            }
             for (int j = 0; j < sat.Length; j++)
             {
-                if (CollectSatSlot(j, finish) is { } satHit)
+                if (CollectSatSlot(j, finish, ceiling: effCeiling) is { } satHit)
                     return satHit;
             }
             return null;
@@ -1132,20 +1151,23 @@ internal static partial class RankGpu
                     {
                         while (Walk.ShadowProofs.TryDequeue(out var shadow))
                             QueuePendingCertificate(shadow);
-                        Walk.Graph.Survey(round, true, Walk.Pending);
-                        Walk.Graph.WideTick(round, true, Walk.Pending);
-                        Walk.Graph.BeamTick(round, true, Walk.Pending);
-                        while (Walk.Pending.Count > 0)
+                    }, ref drainErrors);
+                    RunDrainStep(() => Walk.Graph.Survey(round, true, Walk.Pending), ref drainErrors);
+                    RunDrainStep(() => _ = Walk.Graph.WideTick(round, true, Walk.Pending), ref drainErrors);
+                    RunDrainStep(() => _ = Walk.Graph.BeamTick(round, true, Walk.Pending), ref drainErrors);
+                    while (Walk.Pending.Count > 0)
+                    {
+                        RunDrainStep(() =>
                         {
                             var factors = Walk.Step(0, 1, out int field);
                             if (factors == null)
-                                continue;
+                                return;
                             if (field == 0)
                                 QueueVerifiedProof(factors);
                             else if (!FieldResidual(factors, field).Any(v => v != 0))
                                 QueueWorkerHit(factors, field);
-                        }
-                    }, ref drainErrors);
+                        }, ref drainErrors);
+                    }
                 }
                 RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
                 RunDrainStep(() => _ = CollectLoops(finish: true, queueHitsOnly: true), ref drainErrors);

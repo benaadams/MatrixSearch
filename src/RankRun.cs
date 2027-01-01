@@ -211,7 +211,7 @@ internal static partial class RankGpu
                     {
                         // Preserve the primary round exception below after persisting any verified proofs.
                     }
-                    if (promotedOnFault || verifiedRank != beforeVerified || live.PendingWorkerHits.Count > 0 || live.PendingCertificates.Count > 0)
+                    if (promotedOnFault || verifiedRank != beforeVerified || live.PendingWorkerHits.Count > 0 || live.PendingCertificates.Count > 0 || live.Walk.Pending.Count > 0)
                     {
                         try
                         {
@@ -326,7 +326,8 @@ internal static partial class RankGpu
                 budget.Record(slot, skip47 || verifiedRank == 47 ? [0, 100, 0, 0, 0, 0] : [60, 40, 0, 0, 0, 0], result.DeviceMs);
                 if (result.Proof is { } proof)
                 {
-                    PromoteLive(proof);
+                    if (!PromoteLive(proof))
+                        scheduler.QueueVerifiedProof(proof);
                     proofPromoted = true;
                 }
             }

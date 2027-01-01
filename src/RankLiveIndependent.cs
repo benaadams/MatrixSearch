@@ -643,7 +643,7 @@ internal static partial class RankGpu
         }
 
         private (int[]? Hit, double Reward) CommitSignedBatchResults(
-            SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] solved, bool retainAllInQueue = false)
+            SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] solved, bool retainAllInQueue = false, int ceiling = 0)
         {
             long commitStart = Phases.Mark();
             int total = 2 * plan.Pairs;
@@ -712,17 +712,17 @@ internal static partial class RankGpu
             pendingSignedReward += totalReward;
             if (retainAllInQueue)
             {
-                LiftPendingRawWorkerHits();
+                LiftPendingRawWorkerHits(ceiling);
                 return (null, totalReward);
             }
-            return (TakeWorkerProof(), totalReward);
+            return (TakeWorkerProof(ceiling), totalReward);
         }
 
         internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunSignedBatch(int seed, int pairs = 6,
-            int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null)
+            int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null, int ceiling = 0)
         {
             CollectPendingSigned(finish: true);
-            if (TakeWorkerProof() is { } priorHit)
+            if (TakeWorkerProof(ceiling) is { } priorHit)
                 return (priorHit, 0, ClaimPendingSignedReward());
             if (stagedSigned is { } task)
             {
@@ -733,20 +733,22 @@ internal static partial class RankGpu
                 if (prepared.Plan.Pairs == Math.Clamp(pairs, 1, 6) &&
                     prepared.Plan.SignedTrials == signedTrials &&
                     prepared.Plan.TiedTrials == tiedTrials)
-                    return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess: directory.Length > 0);
+                {
+                    return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess: directory.Length > 0, ceiling: ceiling);
+                }
             }
-            return SignedAndTiedBatchStep(seed, pairs, signedTrials, tiedTrials, beforeLaunch, asyncPostProcess: directory.Length > 0);
+            return SignedAndTiedBatchStep(seed, pairs, signedTrials, tiedTrials, beforeLaunch, asyncPostProcess: directory.Length > 0, ceiling: ceiling);
         }
 
         internal (int[]? Hit, double Ms, double Reward) SignedAndTiedBatchStep(int seed, int pairs = 4,
-            int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null, bool asyncPostProcess = false)
+            int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null, bool asyncPostProcess = false, int ceiling = 0)
         {
             CollectPendingSigned(finish: true);
             long syncStart = Phases.Mark();
             var plan = PlanSignedJobsReadOnly(seed, pairs, signedTrials, tiedTrials);
             var prepared = BuildPreparedSignedBatch(plan);
             Phases.Add(Phases.Rebuild, syncStart);
-            return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess);
+            return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess, ceiling);
         }
 
         internal void CommitSignedInputs(PreparedSignedBatch batch)
@@ -777,7 +779,7 @@ internal static partial class RankGpu
         }
 
         private (int[]? Hit, double Ms, double Reward) CommitAndExecuteSignedBatch(
-            PreparedSignedBatch batch, Action? beforeLaunch, bool asyncPostProcess = false)
+            PreparedSignedBatch batch, Action? beforeLaunch, bool asyncPostProcess = false, int ceiling = 0)
         {
             long inputStart = Phases.Mark();
             CommitSignedInputs(batch);
@@ -798,7 +800,7 @@ internal static partial class RankGpu
                     launchingSigned = false;
                 }
                 pendingSigned = new(plan, gpuPending, batch.Workspaces);
-                int[]? priorHit = TakeWorkerProof();
+                int[]? priorHit = TakeWorkerProof(ceiling);
                 return (priorHit, gpuPending.BatchMs, ClaimPendingSignedReward());
             }
 
@@ -807,7 +809,7 @@ internal static partial class RankGpu
             double totalMs = 0;
             for (int idx = 0; idx < 2 * plan.Pairs; idx++)
                 totalMs += solved[idx].Ms;
-            var (hit, _) = CommitSignedBatchResults(plan, solved);
+            var (hit, _) = CommitSignedBatchResults(plan, solved, ceiling: ceiling);
             return (hit, totalMs, ClaimPendingSignedReward());
         }
     }

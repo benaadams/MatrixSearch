@@ -263,10 +263,10 @@ internal static partial class RankGpu
                 return default;
             long start = Stopwatch.GetTimestamp();
             double reward = 0;
-            if (beamTask != null)
+            if (beamTask is { } task)
             {
-                reward = SaveBeam(beamTask.GetAwaiter().GetResult(), pending);
                 beamTask = null;
+                reward = SaveBeam(task.GetAwaiter().GetResult(), pending);
             }
             if (!finish && round >= nextBeam)
             {

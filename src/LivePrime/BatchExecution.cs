@@ -290,7 +290,7 @@ internal static partial class RankGpu
             pending.ProcessMs = System.Diagnostics.Stopwatch.GetElapsedTime(postStart).TotalMilliseconds;
         }
 
-        private (int[]? Hit, double Ms, double Reward) FinishPrimeBatch(PrimePending pending, bool retainAllInQueue = false)
+        private (int[]? Hit, double Ms, double Reward) FinishPrimeBatch(PrimePending pending, bool retainAllInQueue = false, int ceiling = 0)
         {
             pending.Work.GetAwaiter().GetResult();
             PrimePostProcessMs += pending.ProcessMs;
@@ -423,10 +423,10 @@ internal static partial class RankGpu
             }
             if (retainAllInQueue)
             {
-                LiftPendingRawWorkerHits();
+                LiftPendingRawWorkerHits(ceiling);
                 return (null, pending.BatchMs, totalReward);
             }
-            return (TakeWorkerProof(), pending.BatchMs, totalReward);
+            return (TakeWorkerProof(ceiling), pending.BatchMs, totalReward);
         }
 
         internal (int[]? DirectHit, double DirectMs, double DirectReward) EnqueueOrFinishSyntheticPrimeForTest(

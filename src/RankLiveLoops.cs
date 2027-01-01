@@ -106,7 +106,7 @@ internal static partial class RankGpu
             return proof;
         }
 
-        internal int[]? CollectLoops(bool finish, bool queueHitsOnly = false)
+        internal int[]? CollectLoops(bool finish, bool queueHitsOnly = false, int ceiling = 48)
         {
             if (loopWork is not { } work || (!finish && !work.IsCompleted))
                 return null;
@@ -157,18 +157,18 @@ internal static partial class RankGpu
                 }
                 else if (newFeasibleTensor)
                 {
-                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.FeasibleTensorBest, lane.FeasibleMinTensor, queueHitsOnly: true) is { } bridged)
+                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.FeasibleTensorBest, lane.FeasibleMinTensor, queueHitsOnly: true, ceiling) is { } bridged)
                         QueueVerifiedProof(bridged);
                 }
                 else if (newMinTensor)
                 {
-                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.TensorBest, lane.MinTensor, queueHitsOnly: true) is { } bridged)
+                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.TensorBest, lane.MinTensor, queueHitsOnly: true, ceiling) is { } bridged)
                         QueueVerifiedProof(bridged);
                 }
                 Allocation.Signal[8] += result.Reward;
                 Allocation.LifetimeReward[8] += result.Reward;
             }
-            return queueHitsOnly ? null : TakeWorkerProof(48);
+            return queueHitsOnly ? null : TakeWorkerProof(ceiling);
         }
     }
 }

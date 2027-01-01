@@ -17,7 +17,11 @@ internal static partial class RankGpu
         public sealed record Hit(int P, int Denominator, int[] Factors);
         public LiveWalk() { }
         public LiveQuotient Graph { get; set; } = new();
-        public void InitializeGraph() => Graph.Initialize(Binary.Value);
+        public void InitializeGraph()
+        {
+            if (!Graph.IsReady)
+                Graph.Initialize(Binary.Value);
+        }
         public long Batches { get; set; }
         public long[] Visits { get; set; } = new long[Routes.Length];
         public List<Parent>[] Pools { get; set; } = Routes.Select(_ => new List<Parent>()).ToArray();

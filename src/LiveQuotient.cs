@@ -40,6 +40,7 @@ internal static partial class RankGpu
         private readonly Dictionary<string, List<int>> buckets = [];
         private readonly Dictionary<int, LiveEquivalence> descriptors = [];
         private bool ready;
+        internal bool IsReady => ready;
 
         public object Summary() => new
         {

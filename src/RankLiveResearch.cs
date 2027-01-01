@@ -50,7 +50,7 @@ internal static partial class RankGpu
             BridgeOrbits();
         }
 
-        internal void BridgeOrbits(bool queueHitsOnly = false)
+        internal void BridgeOrbits(bool queueHitsOnly = false, int ceiling = 48)
         {
             foreach (var lane in Modular.Lanes.Where(l => l.P is 7 or 11 or 13 && l.Rank is >= 40 and <= 47 &&
                 (!Skip47 || l.Rank < 47) && l.BestErrors > 0 && l.BestErrors <= OrbitLimit(l.Rank)))
@@ -61,11 +61,11 @@ internal static partial class RankGpu
                     continue;
                 var x = lane.Leader.SelectMany(b => b.Factors.Select((v, i) => i % Width < 16 ? Mod(v * b.Weight, lane.P) : Mod(v, lane.P))).ToArray();
                 if (HasProducts(x))
-                    OfferOrbit(lane.P, name, x, lane.BestErrors, queueHitsOnly);
+                    OfferOrbit(lane.P, name, x, lane.BestErrors, queueHitsOnly, ceiling);
             }
         }
 
-        private int[]? OfferOrbit(int p, string name, int[] x, int initial, bool queueHitsOnly = false)
+        private int[]? OfferOrbit(int p, string name, int[] x, int initial, bool queueHitsOnly = false, int ceiling = 48)
         {
             int rank = x.Length / Width;
             var (sparse, errors, basisInv) = SparseOrbitWithFrame(x, p, initial, maxSteps: initial > 64 ? 48 : 64);
@@ -75,7 +75,7 @@ internal static partial class RankGpu
             if (errors == 0)
             {
                 QueueWorkerHit(sparse, p);
-                return queueHitsOnly ? null : TakeWorkerProof(48);
+                return queueHitsOnly ? null : TakeWorkerProof(ceiling);
             }
             AddPrime(p, name, sparse, errors, basisInv);
             var start = PrimeLanes.Single(l => l.P == p && l.Rank == rank && l.Origin == name);
@@ -184,35 +184,52 @@ internal static partial class RankGpu
                 var entry = PendingCertificates[0];
                 if (entry.BorderLabel is { } label)
                 {
+                    string? extractedJson;
+                    try
+                    {
+                        LiveReconstruction.ValidateBorderCertificateJson(entry.Json, out extractedJson);
+                    }
+                    catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException)
+                    {
+                        PendingCertificates.RemoveAt(0);
+                        throw new InvalidDataException($"Rejected invalid pending border certificate '{label}'.", ex);
+                    }
+
                     string folder = Path.Combine(directory, "certificates", "formal");
                     Directory.CreateDirectory(folder);
                     string path = Path.Combine(folder, label + ".json");
                     File.WriteAllText(path + ".tmp", entry.Json);
                     File.Move(path + ".tmp", path, true);
                     BorderProofs[label] = path;
-                    using var doc = JsonDocument.Parse(entry.Json);
-                    var exact = doc.RootElement.GetProperty("Extraction");
-                    if (exact.ValueKind == JsonValueKind.Object)
+                    if (extractedJson != null)
                     {
-                        PendingCertificates[0] = new(exact.GetRawText(), null);
+                        PendingCertificates[0] = new(extractedJson, null);
                         continue;
                     }
                     PendingCertificates.RemoveAt(0);
                     continue;
                 }
 
-                PublishSingleCertificate(entry.Json);
+                int rank;
+                bool rational;
+                string tag;
+                try
+                {
+                    LiveReconstruction.ValidateCertificateJson(entry.Json, out rank, out rational, out tag);
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException)
+                {
+                    PendingCertificates.RemoveAt(0);
+                    throw new InvalidDataException("Rejected invalid pending certificate before publication.", ex);
+                }
+
+                PublishValidatedCertificate(entry.Json, rank, rational, tag);
                 PendingCertificates.RemoveAt(0);
             }
         }
 
-        private void PublishSingleCertificate(string json)
+        private void PublishValidatedCertificate(string json, int rank, bool rational, string tag)
         {
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            int rank = root.GetProperty("Terms").GetArrayLength();
-            bool rational = !root.TryGetProperty("Radicand", out var d);
-            string tag = rational ? "rational" : "quadratic-" + d.GetInt32();
             if (rank >= Certificates.GetValueOrDefault(tag, int.MaxValue))
                 return;
             string folder = Path.Combine(directory, "certificates", tag, rank.ToString());
@@ -253,7 +270,7 @@ internal static partial class RankGpu
                 FlushPendingCertificates();
         }
 
-        internal int[]? CollectResearch(int slot, bool finish, bool queueHitsOnly = false)
+        internal int[]? CollectResearch(int slot, bool finish, bool queueHitsOnly = false, int ceiling = 48)
         {
             if (borderJobs[slot] is { } job && (finish || job.IsCompleted))
             {
@@ -279,11 +296,11 @@ internal static partial class RankGpu
                 var (p, x) = pending.GetAwaiter().GetResult();
                 Modular = workspace!.ShallowSnapshot();
                 if (p is 7 or 11 or 13)
-                    BridgeOrbits(queueHitsOnly);
+                    BridgeOrbits(queueHitsOnly, ceiling);
                 if (!FieldResidual(x, p).Any(v => v != 0))
                 {
                     QueueWorkerHit(x, p);
-                    return queueHitsOnly ? null : TakeWorkerProof(48);
+                    return queueHitsOnly ? null : TakeWorkerProof(ceiling);
                 }
                 if (x.Length / Width is 46 or 47 && p is not (11 or 13) && HasProducts(x))
                     Defect.Seed(x, p);

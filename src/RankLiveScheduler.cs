@@ -246,12 +246,15 @@ internal static partial class RankGpu
             return circuitMs;
         }
 
+        internal bool SimulateCpuOnlyDispatchForTest { get; set; }
+
         public (int[]? Proof, double DeviceMs) Round(int slot, int round, Options settings, Progress h,
             Candidate[] population, List<Candidate> fresh, int? verified)
         {
             if (Skip47 && slot != 1)
                 throw new InvalidOperationException("Rank 47 is disabled");
             int rank = 47 - slot;
+            int targetCeiling = verified ?? 48;
             int seed = unchecked(settings.Seed + round * 1640531527) & int.MaxValue;
             long roundStart = Phases.Mark();
             int engine = ReadyEngine(slot, settings.Seed, verified);
@@ -261,7 +264,7 @@ internal static partial class RankGpu
             Visits[slot]++;
             double circuitMs = !Skip47 && verified == null && (engine == 0 || (round & 63) == 0)
                 ? GraphStep(round) : 0;
-            var hit = Collect(slot, round, fresh, false);
+            var hit = Collect(slot, round, fresh, false, ceiling: targetCeiling);
             if (hit != null)
             {
                 Phases.Step(engine, roundStart);
@@ -280,119 +283,124 @@ internal static partial class RankGpu
             var watch = Stopwatch.StartNew();
             double ms;
             bool jointBatch = false;
-            switch (engine)
+            if (SimulateCpuOnlyDispatchForTest)
             {
-                case 0:
-                    {
-                        double before = Walk.KernelMs;
-                        var graph = Walk.Graph;
-                        long classes = graph.NewEndpoints;
-                        if (Walk.Batches % 4 == 0)
-                        {
-                            long feedStart = Phases.Mark();
-                            FeedWalk(seed);
-                            Phases.Add(Phases.Plan, feedStart);
-                        }
-                        long stepStart = Phases.Mark();
-                        var x = Walk.Step(seed, 16384, out int p, affine: Walk.Batches % 4 != 0);
-                        double stepMs = Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds;
-                        if (x != null && x.Length < 48 * Width)
-                        {
-                            if (p == 0)
-                                QueueVerifiedProof(x);
-                            else if (!FieldResidual(x, p).Any(v => v != 0))
-                                QueueWorkerHit(x, p);
-                        }
-                        while (Walk.ShadowProofs.TryDequeue(out var proof))
-                            QueuePendingCertificate(proof);
-                        FlushPendingCertificates();
-                        ms = Walk.KernelMs - before;
-                        Phases.Add(Phases.Gpu, ms);
-                        Phases.Add(Phases.Process, stepMs - ms);
-                        WalkMs += watch.Elapsed.TotalMilliseconds;
-                        hit = TakeWorkerProof(48);
-                        reward = 2 * (graph.NewEndpoints - classes);
-                        if (x != null && p != 2 && x.Length <= 47 * Width)
-                            reward += 3;
-                        while (Walk.ToDefect.TryDequeue(out var offer))
-                            Defect.FromWalk(offer.P, offer.Factors);
-                        break;
-                    }
-                case 1:
-                    {
-                        long step = Projections[slot]++;
-                        int p = Prime(step);
-                        if (Batches[index] % 6 == 0)
-                            StartModular(slot, seed);
-                        double before = Defect.KernelMs;
-                        int[]? x;
-                        // The consumed buffer stays immutable while the producer
-                        // prepares a different pool during GPU scoring and selection.
-                        Defect.BeforeScore = () => PrefetchDefect(settings.Seed, verified);
-                        try
-                        { x = Defect.Step(p, rank, ProposalSeed(settings.Seed, slot, step), 8192); }
-                        finally { Defect.BeforeScore = null; }
-                        long measureStart = Phases.Mark();
-                        reward = Defect.MeasureCompleted(Allocation.Measure);
-                        Phases.Add(Phases.Commit, measureStart);
-                        ms = Defect.KernelMs - before;
-                        DefectMs += watch.Elapsed.TotalMilliseconds;
-                        hit ??= Lift(x, p, verified ?? 48);
-                        break;
-                    }
-                case 9:
-                    {
-                        long gains = Defect.JointGains;
-                        var joint = Defect.ConsumeOrRunJointBatch(slot, rank,
-                            JointBatchSeed(settings.Seed, slot, Batches[index]),
-                            batchSize: 6, trials: 4096, feasibleLanes: PrimeLanes,
-                            beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot));
-                        jointBatch = true;
-                        ms = joint.Ms;
-                        reward = Defect.JointGains - gains;
-                        hit = Lift(joint.Hit, joint.P, verified ?? 48);
-                        DefectMs += watch.Elapsed.TotalMilliseconds;
-                        break;
-                    }
-                case 2:
-                    ms = TrajectoryBatch(slot, round, seed, parents, fresh);
-                    ms += Polish(slot, round, seed, PolishParents(slot, parents), fresh);
-                    break;
-                case 3:
-                    ms = OrbitStep(slot, round, seed, fresh, out reward);
-                    break;
-                case 8:
-                    {
-                        StartLoops(Enumerable.Range(4, 12).Select(i => unchecked(seed + i * 1000000007) & int.MaxValue).ToArray());
-                        var batch8 = ConsumeOrRunSignedBatch(seed, pairs: 6, signedTrials: 4096, tiedTrials: 4096,
-                            beforeLaunch: () => PrefetchFieldEngines(settings.Seed, verified));
-                        ms = batch8.Ms;
-                        reward += batch8.Reward;
-                        hit = batch8.Hit;
-                        break;
-                    }
-                case 7:
-                    {
-                        StartModular(slot, seed);
-                        // Dispatch one batched 16-lane GPU field wave (2048 restarts per fibre)
-                        // with async background preparation, on-device top-K compaction, and rank-preserving post-processing.
-                        var next7 = ConsumeOrRunPrimeBatch(slot, rank, seed, 16, trials: 2048,
-                            beforeLaunch: () => PrefetchFieldEngines(settings.Seed, verified));
-                        ms = next7.Ms;
-                        reward += next7.Reward;
-                        hit = next7.Hit;
-                        break;
-                    }
-                case 6:
-                    (ms, hit, reward) = Scaled.Step(slot, Batches[index], seed);
-                    break;
-                case 5:
-                    ms = GpuExplore(slot, round, seed, parents, fresh, out hit);
-                    break;
-                default:
-                    ms = Generate(slot, round, seed, h, parents, fresh);
-                    break;
+                ms = 1.0;
             }
+            else
+                switch (engine)
+                {
+                    case 0:
+                        {
+                            double before = Walk.KernelMs;
+                            var graph = Walk.Graph;
+                            long classes = graph.NewEndpoints;
+                            if (Walk.Batches % 4 == 0)
+                            {
+                                long feedStart = Phases.Mark();
+                                FeedWalk(seed);
+                                Phases.Add(Phases.Plan, feedStart);
+                            }
+                            long stepStart = Phases.Mark();
+                            var x = Walk.Step(seed, 16384, out int p, affine: Walk.Batches % 4 != 0);
+                            double stepMs = Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds;
+                            if (x != null && x.Length < Math.Max(targetCeiling, liveLiftCeiling) * Width)
+                            {
+                                if (p == 0)
+                                    QueueVerifiedProof(x);
+                                else if (!FieldResidual(x, p).Any(v => v != 0))
+                                    QueueWorkerHit(x, p);
+                            }
+                            while (Walk.ShadowProofs.TryDequeue(out var proof))
+                                QueuePendingCertificate(proof);
+                            FlushPendingCertificates();
+                            ms = Walk.KernelMs - before;
+                            Phases.Add(Phases.Gpu, ms);
+                            Phases.Add(Phases.Process, stepMs - ms);
+                            WalkMs += watch.Elapsed.TotalMilliseconds;
+                            hit = TakeWorkerProof(targetCeiling);
+                            reward = 2 * (graph.NewEndpoints - classes);
+                            if (x != null && p != 2 && x.Length <= 47 * Width)
+                                reward += 3;
+                            while (Walk.ToDefect.TryDequeue(out var offer))
+                                Defect.FromWalk(offer.P, offer.Factors);
+                            break;
+                        }
+                    case 1:
+                        {
+                            long step = Projections[slot]++;
+                            int p = Prime(step);
+                            if (Batches[index] % 6 == 0)
+                                StartModular(slot, seed);
+                            double before = Defect.KernelMs;
+                            int[]? x;
+                            // The consumed buffer stays immutable while the producer
+                            // prepares a different pool during GPU scoring and selection.
+                            Defect.BeforeScore = () => PrefetchDefect(settings.Seed, verified);
+                            try
+                            { x = Defect.Step(p, rank, ProposalSeed(settings.Seed, slot, step), 8192); }
+                            finally { Defect.BeforeScore = null; }
+                            long measureStart = Phases.Mark();
+                            reward = Defect.MeasureCompleted(Allocation.Measure);
+                            Phases.Add(Phases.Commit, measureStart);
+                            ms = Defect.KernelMs - before;
+                            DefectMs += watch.Elapsed.TotalMilliseconds;
+                            hit ??= Lift(x, p, verified ?? 48);
+                            break;
+                        }
+                    case 9:
+                        {
+                            long gains = Defect.JointGains;
+                            var joint = Defect.ConsumeOrRunJointBatch(slot, rank,
+                                JointBatchSeed(settings.Seed, slot, Batches[index]),
+                                batchSize: 6, trials: 4096, feasibleLanes: PrimeLanes,
+                                beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot));
+                            jointBatch = true;
+                            ms = joint.Ms;
+                            reward = Defect.JointGains - gains;
+                            hit = Lift(joint.Hit, joint.P, verified ?? 48);
+                            DefectMs += watch.Elapsed.TotalMilliseconds;
+                            break;
+                        }
+                    case 2:
+                        ms = TrajectoryBatch(slot, round, seed, parents, fresh);
+                        ms += Polish(slot, round, seed, PolishParents(slot, parents), fresh);
+                        break;
+                    case 3:
+                        ms = OrbitStep(slot, round, seed, fresh, out reward);
+                        break;
+                    case 8:
+                        {
+                            StartLoops(Enumerable.Range(4, 12).Select(i => unchecked(seed + i * 1000000007) & int.MaxValue).ToArray());
+                            var batch8 = ConsumeOrRunSignedBatch(seed, pairs: 6, signedTrials: 4096, tiedTrials: 4096,
+                                beforeLaunch: () => PrefetchFieldEngines(settings.Seed, verified), ceiling: targetCeiling);
+                            ms = batch8.Ms;
+                            reward += batch8.Reward;
+                            hit = batch8.Hit;
+                            break;
+                        }
+                    case 7:
+                        {
+                            StartModular(slot, seed);
+                            // Dispatch one batched 16-lane GPU field wave (2048 restarts per fibre)
+                            // with async background preparation, on-device top-K compaction, and rank-preserving post-processing.
+                            var next7 = ConsumeOrRunPrimeBatch(slot, rank, seed, 16, trials: 2048,
+                                beforeLaunch: () => PrefetchFieldEngines(settings.Seed, verified), ceiling: targetCeiling);
+                            ms = next7.Ms;
+                            reward += next7.Reward;
+                            hit = next7.Hit;
+                            break;
+                        }
+                    case 6:
+                        (ms, hit, reward) = Scaled.Step(slot, Batches[index], seed);
+                        break;
+                    case 5:
+                        ms = GpuExplore(slot, round, seed, parents, fresh, out hit);
+                        break;
+                    default:
+                        ms = Generate(slot, round, seed, h, parents, fresh);
+                        break;
+                }
             if (!double.IsFinite(ms) || ms < 0)
                 throw new InvalidDataException("Invalid CUDA timing");
             if (Skip47 && engine < 7 && !jointBatch)
@@ -413,6 +421,11 @@ internal static partial class RankGpu
                 }
                 double gain = Remember(slot, fresh.Skip(first), engine);
                 reward += Math.Min(2, Math.Log(1 + 100 * gain));
+            }
+            if (hit != null && hit.Length >= targetCeiling * Width)
+            {
+                QueueVerifiedProof(hit);
+                hit = null;
             }
             if (Lifts > lifts)
                 reward += 4;

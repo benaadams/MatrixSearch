@@ -3000,17 +3000,53 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
                 Assert.True(vDoc.RootElement.GetProperty("corruptionRejected").GetBoolean());
             }
 
-            // Exceeding MaximumTerms must fail verification.
-            File.WriteAllText(witnessPath, JsonSerializer.Serialize(new
+            // Exceeding MaximumTerms, MaximumMagnitude, or valid dyadic bounds must fail verification,
+            // while fractional entries such as 3/2 <= 2 and 65/64 <= 64 must pass.
+            foreach (var (num, magLimit, denLimit, maxTermsLimit, shouldPass) in new[]
             {
-                Grid = 512,
-                Bounds = new { MaximumTerms = 48, MaximumMagnitude = 2, MaximumDenominator = 8 },
-                Initial = grid49,
-                Candidate = grid49,
-            }));
-            _ = Assert.Throws<InvalidDataException>(() => IndependentVerifier.VerifyDyadicGpu(dyadicDir));
+                (768, 2, 8, 50, true),      // 3/2 <= 2, den 2 | 8
+                (520, 64, 512, 50, true),   // 65/64 <= 64, den 64 | 512
+                (32776, 64, 512, 50, false),// 4097/64 > 64
+                (512, 64, 0, 50, false),    // zero MaximumDenominator
+                (512, 64, 3, 50, false),    // non-power-of-two MaximumDenominator
+                (512, 0, 512, 50, false),   // zero MaximumMagnitude
+                (512, 65, 512, 50, false),  // MaximumMagnitude > 64
+                (512, 64, 49, 48, false),   // MaximumTerms exceeded
+            })
+            {
+                int[][] firstU = [new int[16], new int[16], new int[16]];
+                for (int a = 0; a < 3; a++)
+                {
+                    for (int u = 0; u < 4; u++)
+                    {
+                        for (int v = 0; v < 4; v++)
+                            firstU[a][(u / 2 * 2 + v / 2) * 4 + u % 2 * 2 + v % 2] = LiveState.Strassen2x2Base[0][4 * a + u] * LiveState.Strassen2x2Base[0][4 * a + v] * 512;
+                    }
+                }
+                int[] splitPart = firstU[0].Select(t => t / 512 * num).ToArray();
+                int[] splitRest = firstU[0].Zip(splitPart, static (orig, part) => orig - part).ToArray();
+                var candidateTerms = num == 512
+                    ? grid49
+                    : new List<object>(50)
+                    {
+                        new { U = splitPart, V = firstU[1], W = firstU[2] },
+                        new { U = splitRest, V = firstU[1], W = firstU[2] },
+                    }.Concat(grid49.Skip(1)).ToList();
 
-            // 2. Structural verifier over 2x2 Strassen seed bank + bad BankHash rejection.
+                File.WriteAllText(witnessPath, JsonSerializer.Serialize(new
+                {
+                    Grid = 512,
+                    Bounds = new { MaximumTerms = maxTermsLimit, MaximumMagnitude = magLimit, MaximumDenominator = denLimit },
+                    Initial = candidateTerms,
+                    Candidate = candidateTerms,
+                }));
+                if (shouldPass)
+                    IndependentVerifier.VerifyDyadicGpu(dyadicDir);
+                else
+                    _ = Assert.Throws<InvalidDataException>(() => IndependentVerifier.VerifyDyadicGpu(dyadicDir));
+            }
+
+            // 2. Structural verifier over 2x2 Strassen seed bank + malformed improvements + bad BankHash rejection.
             string structDir = Path.Combine(tempDir, "structural");
             Directory.CreateDirectory(structDir);
             var scheme2x2 = new
@@ -3035,6 +3071,20 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
             }));
             Assert.True(IndependentVerifier.VerifyStructural(structDir));
             Assert.True(File.Exists(Path.Combine(structDir, "independent-verification.json")));
+
+            string impPath = Path.Combine(structDir, "improvement-000001.json");
+            foreach (string malformed in new[]
+            {
+                "{}",
+                "{\"initial\":null}",
+                "{\"initial\":{\"Side\":\"2\"}}",
+                "{\"initial\":{\"Side\":200000000000000000}}",
+            })
+            {
+                File.WriteAllText(impPath, malformed);
+                Assert.False(IndependentVerifier.VerifyStructural(structDir));
+            }
+            File.Delete(impPath);
 
             File.WriteAllText(Path.Combine(structDir, "checkpoint.json"), JsonSerializer.Serialize(new
             {
@@ -3321,5 +3371,273 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
             Assert.False(p1.AsSpan().SequenceEqual(p2));
             Assert.Null(distinctState.TakeWorkerProof(50));
         }
+    }
+
+    /// <summary>
+    /// Isolating Walk.Graph.Survey, WideTick, BeamTick, and Walk.Pending inside DrainIntoQueue and clearing
+    /// faulted graph tasks before awaiting ensures a survey or beam fault never loses pending walk discoveries.
+    /// </summary>
+    [Fact]
+    public void GraphSurveyAndBeamFaultsNeverLosePendingExactWalkDiscoveries()
+    {
+        const int p = 13;
+        var (x48, _) = BuildExactRank48And49ControlsMod13();
+        int[] proof = LiftField(x48, p, out _) ?? throw new InvalidOperationException("Expected rank-48 control lift");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-surveyfault-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string? prevSkipBuild = Environment.GetEnvironmentVariable("MATRIX_SKIP_AUTO_BUILD");
+        Environment.SetEnvironmentVariable("MATRIX_SKIP_AUTO_BUILD", "1");
+        try
+        {
+            foreach (bool injectSurveyFault in new[] { true, false })
+            {
+                string output = Path.Combine(tempDir, $"run-{injectSurveyFault}");
+                Directory.CreateDirectory(output);
+                string ckptPath = Path.Combine(output, "checkpoint.json");
+                var opts = new Options(17, 4, 1, PortfolioRanks, null, Portfolio: true);
+                using var state = new LiveState
+                {
+                    liveLiftCeiling = 50,
+                    Visits = [0, 7],
+                    directory = output,
+                    Seeded = true,
+                    LabSeeded = true,
+                    CatalogSeeded = true,
+                    SuppressNewBackgroundCpuForTest = true,
+                };
+                state.Walk.Graph.Initialize([]);
+                var cp = new Checkpoint(opts, 0, Array.ConvertAll(PortfolioRanks, static _ => Array.Empty<Candidate>()), 0, Live: state);
+                using (var writer = new CheckpointWriter(ckptPath, initialRound: 0))
+                    writer.Save(cp, final: true);
+
+                state.Walk.maxPendingWalkRank = 48;
+                state.Walk.Pending.Enqueue(new(0, Scale, proof));
+                if (injectSurveyFault)
+                    state.Walk.Graph.job = Task.FromException<LiveQuotient.SurveyBatch>(new IOException("survey fault"));
+
+                var req = new RunArguments(opts, output, true, true, false, false, 0, 0, 5, null, [], []);
+                if (injectSurveyFault)
+                {
+                    var ex = Assert.Throws<IOException>(() => ExecuteSearchRunForTest(req, cp, ckptPath));
+                    Assert.Equal("survey fault", ex.Message);
+                }
+                else
+                {
+                    ExecuteSearchRunForTest(req, cp, ckptPath);
+                }
+
+                Assert.Null(state.Walk.Graph.job);
+                Assert.Empty(state.Walk.Pending);
+                Assert.Single(state.PendingWorkerHits);
+
+                using var restored = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckptPath))!.Live!;
+                Assert.Empty(restored.Walk.Pending);
+                Assert.Single(restored.PendingWorkerHits);
+                int[]? recovered = restored.TakeWorkerProof(50);
+                Assert.NotNull(recovered);
+                Assert.True(recovered.AsSpan().SequenceEqual(proof));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MATRIX_SKIP_AUTO_BUILD", prevSkipBuild);
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// FlushPendingCertificates validates both rational and quadratic certificates in memory before writing to disk,
+    /// rejecting corrupted formulas while preserving any existing valid certificate file and publishing valid Q(i) embeds.
+    /// </summary>
+    [Fact]
+    public void CorruptedRationalAndQuadraticPendingCertificatesAreRejectedBeforeOverwritingValidFiles()
+    {
+        const int p = 13;
+        var (x48, _) = BuildExactRank48And49ControlsMod13();
+        int[] proof = LiftField(x48, p, out _) ?? throw new InvalidOperationException("Expected rank-48 control lift");
+        string validCert = LiveReconstruction.Recover(Array.ConvertAll(proof, static v => v / (double)Scale), null)
+            ?? throw new InvalidOperationException("Expected valid rational certificate");
+
+        static string BuildQiCertificate(int[] scaledFactors)
+        {
+            var terms = Enumerable.Range(0, 48).Select(t =>
+            {
+                string[][] Leg(int j) => Enumerable.Range(0, 16).Select(i =>
+                {
+                    int n = scaledFactors[t * Width + j * 16 + i];
+                    return j == 2 ? new[] { $"{n}/{Scale}", "0" } : new[] { "0", $"{(j == 0 ? n : -n)}/{Scale}" };
+                }).ToArray();
+                return new { U = Leg(0), V = Leg(1), W = Leg(2) };
+            }).ToArray();
+            return JsonSerializer.Serialize(new { Side = 4, Field = "Q(i)", Radicand = -1, Terms = terms });
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-certguard-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. Corrupted Q(i) certificate is rejected without creating a file or recording Certificates["quadratic--1"].
+            {
+                string qDir = Path.Combine(tempDir, "bad-qi");
+                Directory.CreateDirectory(qDir);
+                int[] broken = proof.ToArray();
+                broken[0] += Scale;
+                Assert.False(Exact(broken));
+
+                using var st = new LiveState { directory = qDir };
+                st.QueuePendingCertificate(BuildQiCertificate(broken));
+                using var restored = st.Freeze();
+                restored.directory = qDir;
+
+                _ = Assert.Throws<InvalidDataException>(() => restored.FlushPendingCertificates());
+                Assert.False(File.Exists(Path.Combine(qDir, "certificates", "quadratic--1", "48", "improvement-48.json")));
+                Assert.Empty(restored.Certificates);
+                Assert.Empty(restored.PendingCertificates);
+            }
+
+            // 2. Valid Q(i) certificate validates and publishes cleanly.
+            {
+                string goodQiDir = Path.Combine(tempDir, "good-qi");
+                Directory.CreateDirectory(goodQiDir);
+                using var st = new LiveState { directory = goodQiDir };
+                st.QueuePendingCertificate(BuildQiCertificate(proof));
+                st.FlushPendingCertificates();
+
+                Assert.True(File.Exists(Path.Combine(goodQiDir, "certificates", "quadratic--1", "48", "improvement-48.json")));
+                Assert.Equal(48, st.Certificates["quadratic--1"]);
+                Assert.Empty(st.PendingCertificates);
+            }
+
+            // 3. Corrupted rational certificate never overwrites an existing verified improvement-48.json file.
+            {
+                string rDir = Path.Combine(tempDir, "preserve-rational");
+                string existingFile = ResearchPath(rDir, 48);
+                Directory.CreateDirectory(Path.GetDirectoryName(existingFile)!);
+                File.WriteAllText(existingFile, validCert);
+                IndependentVerifier.VerifyDyadicGpu(Path.GetDirectoryName(existingFile)!);
+
+                var node = System.Text.Json.Nodes.JsonNode.Parse(validCert)!;
+                string u0 = node["Terms"]![0]!["U"]![0]!.GetValue<string>();
+                node["Terms"]![0]!["U"]![0] = u0 == "0" ? "1" : "0";
+                string badCert = node.ToJsonString();
+
+                using var st = new LiveState { directory = rDir };
+                st.QueuePendingCertificate(badCert);
+                using var restart = st.Freeze();
+                restart.directory = rDir;
+
+                _ = Assert.Throws<InvalidDataException>(() => restart.FlushPendingCertificates());
+                Assert.Equal(validCert, File.ReadAllText(existingFile));
+                Assert.Empty(restart.PendingCertificates);
+                double[] recovered = RestoreIdentity(rDir, saved: null, highestRank: 48)!;
+                Assert.Equal(proof.Length, recovered.Length);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Deferred verified proofs at or above the incumbent promotion ceiling survive 0, 1, and multiple live rounds
+    /// without short-circuiting rounds or being discarded when PromoteLive returns false.
+    /// </summary>
+    [Fact]
+    public void DeferredProofAtIncumbentCeilingSurvivesZeroOneAndMultipleLiveRoundsWithoutRedispatch()
+    {
+        const int p = 13;
+        var (x48, _) = BuildExactRank48And49ControlsMod13();
+        int[] proof = LiftField(x48, p, out _) ?? throw new InvalidOperationException("Expected rank-48 control lift");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-deferrounds-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string? prevSkipBuild = Environment.GetEnvironmentVariable("MATRIX_SKIP_AUTO_BUILD");
+        Environment.SetEnvironmentVariable("MATRIX_SKIP_AUTO_BUILD", "1");
+        try
+        {
+            foreach (int rounds in new[] { 0, 1, 4 })
+            {
+                string output = Path.Combine(tempDir, $"rounds-{rounds}");
+                Directory.CreateDirectory(output);
+                string ckptPath = Path.Combine(output, "checkpoint.json");
+                var opts = new Options(17, 4, 1, PortfolioRanks, null, Portfolio: true);
+                using var state = new LiveState
+                {
+                    liveLiftCeiling = 50,
+                    Visits = [0, 7],
+                    directory = output,
+                    Seeded = true,
+                    CatalogSeeded = true,
+                    SuppressNewBackgroundCpuForTest = true,
+                    SimulateCpuOnlyDispatchForTest = true,
+                };
+                state.Allocation.Exclude47();
+                state.QueueVerifiedProof(proof);
+
+                var cp = new Checkpoint(opts, 0, Array.ConvertAll(PortfolioRanks, static _ => Array.Empty<Candidate>()), 0, Live: state);
+                var req = new RunArguments(opts, output, false, true, true, false, 0, rounds, 5, null, [], []);
+                ExecuteSearchRunForTest(req, cp, ckptPath);
+
+                var saved = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckptPath))!;
+                Assert.Equal(rounds, saved.Rounds);
+                using var restored = saved.Live!;
+                Assert.Single(restored.PendingWorkerHits);
+                Assert.Equal(48 * Width, restored.TakeWorkerProof(50)?.Length);
+                Assert.Empty(Directory.GetFiles(output, "improvement-*.json"));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MATRIX_SKIP_AUTO_BUILD", prevSkipBuild);
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Offering a sheared source whose SparseOrbitWithFrame reduces back to the exact incumbent leader factors
+    /// (rawImproved == false, sparse.SequenceEqual(lane.Best)) does not overwrite a legacy empty [] identity frame.
+    /// </summary>
+    [Fact]
+    public void MatchingWorkingFactorsFromShearedSourcePreserveLegacyEmptyIdentityFrameAndCleanBest()
+    {
+        const int rank = 42;
+        const int p = 7;
+        const string name = "tied/SkewS3";
+        int[] orig = LoadFrontierCleanFixture(rank, p);
+        var (leader, le, _) = LiveState.SparseOrbitWithFrame(orig, p, CountFieldErrors(orig, p));
+        int[] early = leader.ToArray();
+        foreach (int idx in new[] { 335, 696 })
+            early[idx] = (early[idx] + 1) % p;
+
+        using var state = new LiveState { SuppressNewBackgroundCpuForTest = true };
+        _ = state.OfferOrbitForTest(p, name, early, CountFieldErrors(early, p));
+        var seedLane = state.PrimeLanes.Single();
+        LiveState.AcceptJointFeasible(seedLane, leader, le);
+        seedLane.BasisInv = [];
+        seedLane.CleanExploreBudget = 16;
+
+        using var loaded = state.Freeze();
+        loaded.SuppressNewBackgroundCpuForTest = true;
+        var lane = loaded.PrimeLanes.Single();
+        loaded.RefreshLaneDualFrameMetrics(lane);
+        Assert.Empty(lane.BasisInv);
+        Assert.Equal(le, lane.CleanBestErrors);
+
+        int[] source = LiveState.UnapplyBasisFrame(leader, LiveState.ComposeShearBasisInv48(null, p, 0, 3, 2, 1), p);
+        int sourceErr = CountFieldErrors(source, p);
+        var (sparse, se, _) = LiveState.SparseOrbitWithFrame(source, p, sourceErr);
+        Assert.True(sparse.AsSpan().SequenceEqual(leader));
+        Assert.Equal(le, se);
+
+        _ = loaded.OfferOrbitForTest(p, name, source, sourceErr);
+        Assert.True(lane.Best.AsSpan().SequenceEqual(leader));
+        Assert.True(lane.Current.AsSpan().SequenceEqual(leader));
+        Assert.True(LiveState.IsIdentityFrame48(lane.BasisInv));
+        Assert.Equal(le, lane.CleanBestErrors);
     }
 }

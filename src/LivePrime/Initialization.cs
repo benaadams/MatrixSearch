@@ -225,10 +225,9 @@ internal static partial class RankGpu
             bool changedFrame = false;
             // Store explicit 48-int frames verbatim (including IdentityFrame48()) so an explicit identity frame
             // is distinguished from an unknown empty [] frame and is never overwritten by a weaker sheared orbit.
-            // Restrict unknown-frame backfills to fresh lanes or candidates matching the incumbent leader.
-            bool canBackfillUnknownFrame = lane.BasisInv.Length != 48 &&
-                (lane.Best.Length != rank * Width || x.AsSpan().SequenceEqual(lane.Best));
-            if (basisInv is { Length: 48 } && (rawImproved || canBackfillUnknownFrame))
+            // Require a strict raw improvement (or fresh lane) before replacing an incumbent frame with a sheared one.
+            bool isFreshLane = lane.Best.Length != rank * Width;
+            if (basisInv is { Length: 48 } && (rawImproved || isFreshLane || (lane.BasisInv.Length != 48 && IsIdentityFrame48(basisInv))))
             {
                 bool prevIsId = IsIdentityFrame48(lane.BasisInv);
                 bool nextIsId = IsIdentityFrame48(basisInv);

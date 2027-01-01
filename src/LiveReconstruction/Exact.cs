@@ -75,6 +75,114 @@ internal static partial class LiveReconstruction
         return Array.ConvertAll(factors, x => (double)x.Value.A / (double)x.Den);
     }
 
+    internal static void ValidateCertificateJson(string json, out int rank, out bool rational, out string tag)
+    {
+        using var file = JsonDocument.Parse(json);
+        var root = file.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || root.GetProperty("Side").GetInt32() != 4 ||
+            root.TryGetProperty("Kind", out _))
+        {
+            throw new InvalidDataException("Invalid 4x4 certificate header");
+        }
+        rational = !root.TryGetProperty("Radicand", out var radEl);
+        int d = 0;
+        if (rational)
+        {
+            if (root.TryGetProperty("Field", out var fieldEl) && fieldEl.GetString() != "Q")
+                throw new InvalidDataException("Rational certificate declared non-Q field");
+            tag = "rational";
+        }
+        else
+        {
+            d = radEl.GetInt32();
+            if (d is 0 or 1)
+                throw new InvalidDataException("Invalid quadratic radicand");
+            if (d > 1)
+            {
+                int rt = (int)Math.Round(Math.Sqrt(d));
+                if ((long)rt * rt == d)
+                    throw new InvalidDataException("Square quadratic radicand");
+            }
+            string expectedField = d == -1 ? "Q(i)" : FormattableString.Invariant($"Q(sqrt({d}))");
+            if (root.TryGetProperty("Field", out var fieldEl) && fieldEl.GetString() != expectedField)
+                throw new InvalidDataException("Quadratic certificate field mismatch");
+            tag = "quadratic-" + d.ToString(CultureInfo.InvariantCulture);
+        }
+
+        var terms = root.GetProperty("Terms");
+        rank = terms.GetArrayLength();
+        if (rank is < 1 or > 256)
+            throw new InvalidDataException("Invalid certificate rank");
+        var factors = new Number[rank * 48];
+        int pos = 0;
+        foreach (var term in terms.EnumerateArray())
+        {
+            foreach (string name in new[] { "U", "V", "W" })
+            {
+                var vector = term.GetProperty(name);
+                if (vector.GetArrayLength() != 16)
+                    throw new InvalidDataException("Invalid certificate leg length");
+                foreach (var entry in vector.EnumerateArray())
+                {
+                    if (rational)
+                    {
+                        var (num, den) = ParseFractionElement(entry);
+                        factors[pos++] = Number.Create(num, 0, den);
+                    }
+                    else
+                    {
+                        if (entry.ValueKind != JsonValueKind.Array || entry.GetArrayLength() != 2)
+                            throw new InvalidDataException("Quadratic certificate coefficient must be a pair");
+                        var (na, da) = ParseFractionElement(entry[0]);
+                        var (nb, db) = ParseFractionElement(entry[1]);
+                        factors[pos++] = Number.Create(na * db, nb * da, da * db);
+                    }
+                }
+            }
+        }
+        if (!Exact(factors, d))
+            throw new InvalidDataException($"Invalid exact {tag} certificate identity");
+
+        static (BigInteger Num, BigInteger Den) ParseFractionElement(JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.Number)
+            {
+                if (!BigInteger.TryParse(element.GetRawText(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var intVal))
+                    throw new InvalidDataException("Invalid integer certificate coefficient");
+                return (intVal, BigInteger.One);
+            }
+            if (element.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("Invalid certificate coefficient token");
+            string[] parts = (element.GetString() ?? throw new InvalidDataException("Null coefficient")).Split('/');
+            BigInteger den = BigInteger.One;
+            if (parts.Length is < 1 or > 2 ||
+                !BigInteger.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var num) ||
+                (parts.Length == 2 && !BigInteger.TryParse(parts[1], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out den)) ||
+                den.Sign <= 0)
+            {
+                throw new InvalidDataException("Invalid rational certificate coefficient");
+            }
+            return (num, den);
+        }
+    }
+
+    internal static void ValidateBorderCertificateJson(string json, out string? extractedJson)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("Extraction", out var exact))
+            throw new InvalidDataException("Invalid formal border certificate");
+        if (exact.ValueKind == JsonValueKind.Object)
+        {
+            string raw = exact.GetRawText();
+            ValidateCertificateJson(raw, out _, out _, out _);
+            extractedJson = raw;
+        }
+        else
+        {
+            extractedJson = null;
+        }
+    }
+
     // Clear denominators one product at a time, then lift each product to
     // the common tensor denominator. W is the trace leg indexed by (k,i).
     private static bool Exact(Number[] f, int d)

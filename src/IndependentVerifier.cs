@@ -75,7 +75,7 @@ internal static class IndependentVerifier
 
     private static void CheckScheme(int side, ReadOnlySpan<RationalTerm> terms)
     {
-        if (side <= 0)
+        if (side is < 1 or > 64)
             throw new InvalidDataException($"Invalid matrix side {side}.");
         int dimension = checked(side * side);
         if (terms.Length == 0)
@@ -245,8 +245,15 @@ internal static class IndependentVerifier
                     throw new InvalidDataException("Unsupported witness grid.");
                 JsonElement bounds = root.GetProperty("Bounds");
                 int maxTerms = bounds.GetProperty("MaximumTerms").GetInt32();
-                BigInteger maxMagnitude = BigInteger.Parse(bounds.GetProperty("MaximumMagnitude").GetRawText(), CultureInfo.InvariantCulture);
-                BigInteger maxDenominator = BigInteger.Parse(bounds.GetProperty("MaximumDenominator").GetRawText(), CultureInfo.InvariantCulture);
+                int maxMagnitude = bounds.GetProperty("MaximumMagnitude").GetInt32();
+                int maxDenominator = bounds.GetProperty("MaximumDenominator").GetInt32();
+                if (maxMagnitude is < 1 or > 64 ||
+                    maxTerms is < 1 or > 8192 ||
+                    maxDenominator is < 1 or > DyadicRules.Grid ||
+                    (maxDenominator & (maxDenominator - 1)) != 0)
+                {
+                    throw new InvalidDataException("Witness bounds are out of range.");
+                }
                 foreach (string field in new[] { "Initial", "Candidate" })
                 {
                     RationalTerm[] terms = ParseTerms(root.GetProperty(field), grid: 512);
@@ -306,7 +313,7 @@ internal static class IndependentVerifier
         {
             for (int i = 0; i < leg.Length; i++)
             {
-                if (BigInteger.Abs(leg[i].Num) > maxMagnitude || !(maxDenominator % leg[i].Den).IsZero)
+                if (BigInteger.Abs(leg[i].Num) > maxMagnitude * leg[i].Den || !(maxDenominator % leg[i].Den).IsZero)
                     throw new InvalidDataException("Witness endpoint violates bounds.");
             }
         }
@@ -386,7 +393,7 @@ internal static class IndependentVerifier
             Console.WriteLine(JsonSerializer.Serialize(result));
             return true;
         }
-        catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException or KeyNotFoundException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException or ArgumentException)
         {
             return false;
         }

@@ -613,8 +613,8 @@ internal static partial class RankGpu
                 return;
             if (job is { } task && (finish || task.IsCompleted))
             {
-                readySurvey = task.GetAwaiter().GetResult();
                 job = null;
+                readySurvey = task.GetAwaiter().GetResult();
                 page = cursor = 0;
                 batchGain = 0;
                 batchMs = readySurvey.WorkerMs;
