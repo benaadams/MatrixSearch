@@ -1090,6 +1090,32 @@ internal static partial class RankGpu
             return allFullPaired;
         }
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong H1, ulong H2, int P, int ScreenCap), (int CheckedMaxUseful, int Bound)> repBoundCache = new();
+        private const int RepBoundCacheCapacity = 65536;
+        internal static long RepBoundCacheHits;
+
+        private static (ulong H1, ulong H2) HashReplacementCandidate128(ReadOnlySpan<int> x, int[]? basisInv48)
+        {
+            ulong h1 = 14695981039346656037UL ^ (uint)x.Length;
+            ulong h2 = 0x9E3779B97F4A7C15UL ^ ((ulong)(uint)x.Length << 32);
+            for (int i = 0; i < x.Length; i++)
+            {
+                uint v = (uint)x[i];
+                h1 = (h1 ^ v) * 1099511628211UL;
+                h2 = (h2 + v + 0x9E3779B97F4A7C15UL) * 0xBF58476D1CE4E5B9UL;
+            }
+            if (basisInv48 is { Length: 48 })
+            {
+                for (int i = 0; i < 48; i++)
+                {
+                    uint bv = (uint)basisInv48[i];
+                    h1 = (h1 ^ (bv + 0x100u)) * 1099511628211UL;
+                    h2 = (h2 ^ (bv + 0x200u)) * 0x94D049BB133111EBUL;
+                }
+            }
+            return (h1, h2);
+        }
+
         internal static int MinReplacementBound(int[] x, int p, int[]? residual = null, int? precomputedCfMin = null,
             int[]? basisInv48 = null) =>
             AnalyzeThreeModeReplacementCore(x, p, residual ?? FieldResidual(x, p), precomputedCfMin, null, null,
@@ -1097,10 +1123,37 @@ internal static partial class RankGpu
 
         internal static int MinReplacementBoundBounded(int[] x, int p, int[] residual, int precomputedCfMin, int maxUsefulBound,
             int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null,
-            long? flatBudgetStartTimestamp = null, double? flatInlineBudgetMs = null, int screenMaxSets = 256) =>
-            AnalyzeThreeModeReplacementCore(x, p, residual, precomputedCfMin, null, null,
+            long? flatBudgetStartTimestamp = null, double? flatInlineBudgetMs = null, int screenMaxSets = 256)
+        {
+            var (h1, h2) = HashReplacementCandidate128(x, basisInv48);
+            var key = (h1, h2, p, screenMaxSets);
+            if (repBoundCache.TryGetValue(key, out var cached))
+            {
+                if (cached.Bound <= cached.CheckedMaxUseful || cached.CheckedMaxUseful >= maxUsefulBound)
+                {
+                    Interlocked.Increment(ref RepBoundCacheHits);
+                    return cached.Bound;
+                }
+            }
+
+            long queuedBefore = Volatile.Read(ref FlatExactQueued);
+            int result = AnalyzeThreeModeReplacementCore(x, p, residual, precomputedCfMin, null, null,
                 out _, out _, out _, screenMaxSets: screenMaxSets, cachedEntry: null, maxUsefulBound: maxUsefulBound,
                 basisInv48: basisInv48, precomputedSub216: precomputedSub216,
                 flatBudgetStartTimestamp: flatBudgetStartTimestamp, flatInlineBudgetMs: flatInlineBudgetMs);
+
+            if (Volatile.Read(ref FlatExactQueued) == queuedBefore)
+            {
+                if (repBoundCache.Count > RepBoundCacheCapacity)
+                    repBoundCache.Clear();
+                repBoundCache.AddOrUpdate(
+                    key,
+                    (maxUsefulBound, result),
+                    (_, prev) => maxUsefulBound >= prev.CheckedMaxUseful || result <= maxUsefulBound
+                        ? (Math.Max(prev.CheckedMaxUseful, maxUsefulBound), result)
+                        : prev);
+            }
+            return result;
+        }
     }
 }

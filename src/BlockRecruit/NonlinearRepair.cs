@@ -217,7 +217,9 @@ internal static partial class RankGpu
             int[]? bestRes = null;
             ulong bestUsedMask = 0;
             NonlinearScore best = default;
-            HomogeneousQuotient? quotient = null;
+            HomogeneousQuotient? quotient = (initClean || support.FinalProjectedCompatible) && PrimeFieldSimd.IsSmallPrime(p)
+                ? ParentReduction(mw, baseX, res)
+                : null;
             bool adaptiveTried = false, adaptiveKept = false;
             bool altCokernelTried = false, bestFromAlt = false, bestAltQuietBeforeHelpers = false;
             int[] altCand = new int[baseX.Length];
@@ -238,7 +240,7 @@ internal static partial class RankGpu
                     : initErr + 64 * Math.Max(mSolve, k) + 128;
 
                 if (!system.TryGenerate(trial, mSolve, lockedCol48, rng, cand, cRes,
-                    out ulong activeNlMask, out bool adaptivePivot, ref adaptiveTried))
+                    out ulong activeNlMask, out bool adaptivePivot, ref adaptiveTried, cokernelQuotient: quotient))
                     continue;
                 int cErr = cRes.Length - cRes.AsSpan().Count(0);
                 if (cErr > errCap)
@@ -272,10 +274,10 @@ internal static partial class RankGpu
                 CountInvisibleAndColdFast(cand, p, cRes, out int invNow, out int coldNow);
 
                 // When the selected support is projected-compatible in the quotient yet one-shot DrawFirstLeg + DrawSecondLeg
-                // still violates full-cokernel compatibility, run alternating (B <-> A) bilinear cokernel elimination
-                // while retaining the best eligible intermediate half-step.
+                // still violates full-cokernel compatibility, run two fast alternating (B <-> A) full-cokernel minimum-spill
+                // half-steps on the first two trials while retaining the best eligible intermediate half-step.
                 bool trialFromAlt = false;
-                if (!check.LinearCompatible && support.FinalProjectedCompatible && trial < 8)
+                if (!check.LinearCompatible && support.FinalProjectedCompatible && trial < 2)
                 {
                     cand.CopyTo(altCand, 0);
                     cRes.CopyTo(altRes, 0);

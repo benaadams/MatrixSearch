@@ -281,13 +281,18 @@ internal static partial class RankGpu
                 }
                 if (mod == 2)
                 {
-                    if (HasActiveFloorEscape && ((turn / 6) & 1) == 1)
+                    if (HasActiveFloorEscape && (IsPinnedAtCrossFloor || ((turn / 6) & 1) == 1))
                         return (16, FloorBest, FloorBestErrors);
                     if (CrossBest.Length == width)
                         return (2, CrossBest, CrossBestErrors);
                 }
-                if (mod == 3 && RepairBest.Length == width)
-                    return (3, RepairBest, RepairErrors);
+                if (mod == 3)
+                {
+                    if (IsPinnedAtCrossFloor && HasActiveFloorEscape && ((turn / 6) & 1) == 1)
+                        return (16, FloorBest, FloorBestErrors);
+                    if (RepairBest.Length == width)
+                        return (3, RepairBest, RepairErrors);
+                }
                 if (mod == 4 && ParetoFrontier.Count > 0)
                 {
                     int pi = (int)((turn / 6) % ParetoFrontier.Count);
@@ -408,9 +413,9 @@ internal static partial class RankGpu
                     return maxUseful;
                 lock (windowGate)
                 {
-                    if (ParetoFrontier.Count < 8)
-                        return 48;
-                    int neededForPareto = 48;
+                    if (ParetoFrontier.Count == 0)
+                        return Math.Max(maxUseful, MaxParetoUsefulRepairBound);
+                    int neededForPareto = MaxParetoUsefulRepairBound;
                     bool dominatedOnOthers = false;
                     for (int i = 0; i < ParetoFrontier.Count; i++)
                     {
@@ -426,10 +431,23 @@ internal static partial class RankGpu
                             pt.TargetHoles <= targetHoles)
                         {
                             dominatedOnOthers = true;
-                            neededForPareto = Math.Min(neededForPareto, pt.RepairBound - 1);
+                            int ptCap = Math.Min(pt.RepairBound, ParetoRepairBoundCap);
+                            bool exact9Tie = pt.Errors == errors &&
+                                pt.MinCrossRank == cfMin &&
+                                pt.DeficientBlocks == sub.DeficientBlocks &&
+                                pt.BlockDeficit == sub.TotalDeficit &&
+                                pt.SpanDeficientBlocks == sub.SpanDeficientBlocks &&
+                                pt.PairedDeficientBlocks == sub.PairedDeficientBlocks &&
+                                pt.LocalRankSumDeficientBlocks == sub.LocalRankSumDeficientBlocks &&
+                                pt.ExactBlocks == sub.ExactBlocks &&
+                                pt.TargetHoles == targetHoles;
+                            int needAgainstPt = exact9Tie && ptCap < ParetoRepairBoundCap ? ptCap : ptCap - 1;
+                            neededForPareto = Math.Min(neededForPareto, needAgainstPt);
                         }
                     }
-                    return dominatedOnOthers ? Math.Max(maxUseful, neededForPareto) : 48;
+                    return dominatedOnOthers
+                        ? Math.Max(maxUseful, neededForPareto)
+                        : Math.Max(maxUseful, MaxParetoUsefulRepairBound);
                 }
             }
 

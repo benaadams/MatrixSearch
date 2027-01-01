@@ -188,7 +188,7 @@ internal static partial class RankGpu
                     outputs[s] = (y, null, 0, abs, false, null, 0, null, null);
                     return;
                 }
-                bool changedPerturbedAnchor = sl.PerturbAnchor && (sl.CleanGuard || sl.AtCrossFloor) &&
+                bool changedPerturbedAnchor = sl.PerturbAnchor && (sl.CleanGuard || sl.FloorGuard || sl.AtCrossFloor) &&
                     !y.AsSpan().SequenceEqual(sl.AnchorFactors);
                 if (abs == 0 && !changedPerturbedAnchor && (ReferenceEquals(y, inputs[s]) || y.AsSpan().SequenceEqual(inputs[s])))
                 {

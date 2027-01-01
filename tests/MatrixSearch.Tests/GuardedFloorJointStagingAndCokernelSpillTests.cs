@@ -1,0 +1,555 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Xunit;
+using static RankGpu;
+
+namespace MatrixSearch.Tests;
+
+/// <summary>
+/// Regression tests for cross-flattening-rank-guarded Prime fibre post-processing on FloorBest stepping stones,
+/// out-of-order staged Joint batch readiness and consumption, full-cokernel minimum-spill second-leg nonlinear
+/// repair, and ParetoRepairBoundCap = 22 order-independence and 128-bit replacement-bound memoization.
+/// </summary>
+[Collection("LiveStateWorkers")]
+public sealed class GuardedFloorJointStagingAndCokernelSpillTests
+{
+    private static string FindRepoPath(string relativePath)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "MatrixSearch.slnx")))
+                return Path.Combine(dir.FullName, relativePath);
+        }
+        return Path.GetFullPath(relativePath);
+    }
+
+    private static int[] LoadCleanFixture(int rank, int p)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/clean_lower40_45.json")));
+        var laneJson = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == rank && l.GetProperty("P").GetInt32() == p);
+        return laneJson.GetProperty("FeasibleBest").Deserialize<int[]>()!;
+    }
+
+    private const string R45F7PinnedFloorBase64 =
+        "AAAAAAMAAQAAAAAAAAAAAAAAAAEAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAACAAAB" +
+        "AAAAAAAAAAYAAAAAAAAAAAAAAAAAAQEAAAIAAAAAAAAABgQAAAMAAAAAAAAAAgAAAQUAAAAAAAAAAAMAAAYGAAAAAAAAAAAA" +
+        "AAAAAAMGAQAABAYAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAEABgAAAAAAAAAAAAYAAAAAAAAAAAAAAAEAAAAAAAAAAQAA" +
+        "AAAAAAAAAAAAAAUBAAMDAQAAAAAAAAAAAAAAAAQAAAYAAAAAAAAAAAABAAAGAwAAAAAAAAADAAAAAAAAAAEAAAAAAAAAAAAA" +
+        "AAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYAAAQAAAAGAQAA" +
+        "AAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAEAAQGAAAAAAAAAAAAAAAGAAAD" +
+        "AAAAAAAAAAAABgAAAAAAAAAAAAABAwAAAAAAAAAAAAAAAAYAAAYAAAAAAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAEFAAQFAAMB" +
+        "AAAEAAMAAAQBAAIFBQQDBgYAAAACAAAAAAAAAAIAAAABAAAABQYAAAUAAAAAAAAAAAAAAAAAAAAAAwMDAAAAAAAGAAAAAAAA" +
+        "AwAABgEAAAAAAAAABgMAAAIAAAIAAAAAAAAAAAUAAAIBAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAADAAAAAQAC" +
+        "AAAAAAAAAAABAAIFBQQAAgYAAAACAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAGAAAAAQAAAAAAAAAGAAAD" +
+        "AAUAAAUDBAAAAgMAAQAEAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAMA" +
+        "AAAAAAAABAAAAAAAAAAAAAAEBAAAAAAAAAAAAAIEAwAABQQAAAADAAADAAAAAAAAAAEAAAAAAAAAAAAAAAAABQAAAAAAAAAA" +
+        "AAQAAAAAAAAABQIAAAYAAAAAAAAAAQAAAQUAAAAAAAAAAAIAAAQEAAAAAAAAAAAAAAAAAAUDAAAAAgAAAAAAAAAGAAAAAAAA" +
+        "AAMAAAADAAAAAAAAAAQAAAAAAAAAAAAAAQAABgAAAAAAAAAAAgAABQAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAMAAAAD" +
+        "AAAAAAAAAAAAAQABAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAYAAgAABQAAAAAAAAAAAAAAAAAAAAIAAAAA" +
+        "AAAAAAAAAAAAAAAAAAAAAAIAAAYCAAAGAAEAAAAAAAAAAAAAAAAAAAAAAAAABAAEAAAAAAAAAAAAAAUCAgMCAwUAAAAAAAAA" +
+        "AAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAABgQAAAAAAAAAAAQAAAICAAAAAAAAAAAAAAYAAAAAAAADAAAAAAAAAAABAAAAAAAA" +
+        "AAAAAAAAAAAAAAAAAAAFAAAAAAAAAAAABAAAAAAAAAAAAAAAAQAAAAAABgAAAAAAAAAAAAAABgAAAAAAAAAAAAYAAAMAAAAA" +
+        "BAAABgAAAAAAAAAAAQAAAAAAAAEAAAAAAAAAAAAAAQAAAAAAAAAAAAYAAAQAAAABAAAAAAQAAAYAAAABAAAAAAUAAQAAAAAA" +
+        "AAAAAAAAAwMAAAAAAAAAAAABAAAAAAAAAAAAAAYDAAIAAgAAAAAAAAADAAAEAgAAAAAAAAAFAAAAAAAAAAYAAAAAAAAAAAAA" +
+        "AAEBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAUAAAAGAAAAAwUAAAIAAAAAAAAA" +
+        "AAAAAAAAAAADAgQEAAAAAAAEAAAAAAAAAAAAAAABAAAAAAABAAAAAAAAAAAAAAEAAAAAAAAAAAEAAAAAAAAAAAABAAAAAAEA" +
+        "AAAABQAAAAAAAAAAAAAFBAAAAAAAAAAAAAAABgAAAQYAAAAAAAAAAAAAAAAAAAADAAIAAAAAAAAAAAAAAAAAAAIAAAEDBgYE" +
+        "AAABAAYAAAECAAEGBgIFAwAAAAABAAAAAAAAAAEAAAIAAAAFAAAAAAQABQAAAAAAAAAAAAAABgYAAAAAAAAAAAAFAAAAAAAA" +
+        "AAAAAAAAAAAGAAAAAQQAAAEAAAAAAAAAAAAAAAAAAAABBAYAAAAAAAABAAAAAAAAAQIAAQUAAAAAAAAAAgEAAAIAAAEAAAAA" +
+        "AAAAAAYAAAEBAAAAAAAAAAAAAAAAAAAAAAAAAAEABAAAAAAAAAAAAAAAAAMAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAAABAAA" +
+        "AAAAAAADAAAABAAAAAAAAAAAAAAAAAUFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYABAAAAAAAAAAAAAAABgAAAAAABgEAAAAA" +
+        "AAAAAAAAAAAAAAAAAAAAAAYAAAQAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAQAAAAUAAAAAAAAABQUA" +
+        "AAAAAAABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAGAAAAAQAAAAAABgAAAAAAAAAAAAAFAgAAAAAAAAAA" +
+        "AAAABgAABAMAAAAAAAAAAAAAAAAAAAABAAEAAAAAAAAAAAAAAAAAAAQAAAIGAwMFAAAEAAUAAAIBAAAAAAAAAAMAAAAAAAAA";
+
+    private static (int[] Factors, int Errors) LoadFrontierFeasibleFixture(int rank, int p)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/lower_frontier40_46.json")));
+        var laneJson = doc.RootElement.GetProperty("FrontierLanes")
+            .EnumerateArray()
+            .Where(l => l.GetProperty("Rank").GetInt32() == rank && l.GetProperty("P").GetInt32() == p &&
+                l.TryGetProperty("FeasibleBest", out var fb) && fb.GetArrayLength() == rank * Width)
+            .First();
+        int[] feas = laneJson.GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        return (feas, CountFieldErrors(feas, p));
+    }
+
+    /// <summary>
+    /// PostProcessModeSystemTop enforces MinCrossRankGuard across top-k fibre proposals when descending FloorBest
+    /// stepping stones, and Prime batch planning maintains FloorGuard across all six visits of a FloorBest cycle.
+    /// </summary>
+    [Fact]
+    public void FloorGuardPreservesCrossFlatteningRankAcrossFibreDescentAndSixVisitSweep()
+    {
+        const int rank = 45;
+        const int p = 7;
+        int[] pinned = Array.ConvertAll(Convert.FromBase64String(R45F7PinnedFloorBase64), static b => (int)b);
+        int pinnedErr = CountFieldErrors(pinned, p);
+        int pinnedMinRk = LiveState.MinCrossFlatteningRank(pinned, p);
+        int pinnedFloor = 64 - pinnedMinRk;
+        Assert.Equal(18, pinnedErr);
+        Assert.Equal(18, pinnedFloor);
+
+        bool lifted = LiveState.TryLiftCrossFlatteningFloor(
+            pinned, p, pinnedMinRk + 1, new Random(20261231),
+            out int[] floorBest, out int floorErr, out int floorMinRk);
+        Assert.True(lifted);
+        Assert.True(floorMinRk > pinnedMinRk);
+        Assert.True(LiveState.FullFeasible(floorBest, p));
+
+        // Walk one coordinate at a time from floorBest toward pinned to locate the exact discrete boundary
+        // where a single coordinate flip on (bAxis, bFibre, bProd) collapses MinCrossFlatteningRank below floorMinRk.
+        int[] boundaryX = floorBest.ToArray();
+        int bAxis = -1, bFibre = -1, bProd = -1, collapseVal = -1;
+        for (int idx = 0; idx < boundaryX.Length; idx++)
+        {
+            if (boundaryX[idx] == pinned[idx])
+                continue;
+            int prev = boundaryX[idx];
+            boundaryX[idx] = pinned[idx];
+            if (!LiveState.FullFeasible(boundaryX, p))
+            {
+                boundaryX[idx] = prev;
+                continue;
+            }
+            if (LiveState.MinCrossFlatteningRank(boundaryX, p) < floorMinRk)
+            {
+                boundaryX[idx] = prev;
+                bProd = idx / Width;
+                int rem = idx % Width;
+                bAxis = rem / 16;
+                bFibre = rem % 16;
+                collapseVal = pinned[idx];
+                break;
+            }
+        }
+        Assert.True(bAxis >= 0);
+        int boundaryErr = CountFieldErrors(boundaryX, p);
+
+        // Verify that flipping bProd -> collapseVal reduces or changes error while collapsing cross-rank;
+        // find a bystander perturbation on the same (bAxis, bFibre) fibre so q = 0 (collapse) beats q = 1 (runner-up)
+        // or, if flipping bProd increases score slightly, perturb two bystanders so restoring both + flipping bProd
+        // still strictly improves startX while restoring one bystander is a valid guarded runner-up.
+        int[] collapseFromBoundary = boundaryX.ToArray();
+        collapseFromBoundary[Width * bProd + 16 * bAxis + bFibre] = collapseVal;
+        Assert.True(LiveState.MinCrossFlatteningRank(collapseFromBoundary, p) < floorMinRk);
+        int collapseBoundaryErr = CountFieldErrors(collapseFromBoundary, p);
+
+        // Construct startX by perturbing a bystander product tB != bProd on (bAxis, bFibre) that raises fibre errors
+        // while keeping startX FullFeasible and MinCrossFlatteningRank >= floorMinRk.
+        int[] startX = boundaryX.ToArray();
+        int tBystander = -1;
+        for (int t = 0; t < rank; t++)
+        {
+            if (t == bProd)
+                continue;
+            int pos = Width * t + 16 * bAxis + bFibre;
+            int origV = boundaryX[pos];
+            for (int dv = 1; dv < p; dv++)
+            {
+                startX[pos] = (origV + dv) % p;
+                int sErr = CountFieldErrors(startX, p);
+                if (sErr >= Math.Max(boundaryErr, collapseBoundaryErr) + 3 &&
+                    LiveState.FullFeasible(startX, p) &&
+                    LiveState.MinCrossFlatteningRank(startX, p) >= floorMinRk)
+                {
+                    tBystander = t;
+                    break;
+                }
+            }
+            if (tBystander >= 0)
+                break;
+            startX[pos] = origV;
+        }
+        Assert.True(tBystander >= 0);
+        int startErr = CountFieldErrors(startX, p);
+
+        var prepUnguarded = LiveState.PrepareModeSystem(startX, p, bAxis, 707, 64,
+            inputKnownFeasible: true, minCrossRankGuard: 0);
+        var prepGuarded = LiveState.PrepareModeSystem(startX, p, bAxis, 707, 64,
+            inputKnownFeasible: true, minCrossRankGuard: floorMinRk);
+        int keep = prepGuarded.Keep;
+
+        byte[] topDelta = new byte[16 * keep * rank];
+        int[] topScores = new int[16 * keep];
+        int[] topCounts = new int[16];
+        Array.Fill(topScores, int.MaxValue);
+
+        // Build two genuine fibre proposals on bFibre:
+        //   collapseDelta -> moves startX to collapseFromBoundary (collapses MinCrossFlatteningRank < floorMinRk)
+        //   guardedDelta  -> moves startX to boundaryX (preserves MinCrossRankGuard >= floorMinRk and reduces errors)
+        // Ensure collapseDelta has the strictly lower fibre score (q = 0) if collapseBoundaryErr < boundaryErr,
+        // or find a 1-coord supplement on collapseFromBoundary's fibre so q = 0 is strictly lowest score AND < floorMinRk!
+        int[] bestCollapseCand = collapseFromBoundary.ToArray();
+        int bestCollapseErr = collapseBoundaryErr;
+        if (bestCollapseErr >= boundaryErr)
+        {
+            for (int t = 0; t < rank && bestCollapseErr >= boundaryErr; t++)
+            {
+                if (t == bProd)
+                    continue;
+                int pos = Width * t + 16 * bAxis + bFibre;
+                int sv = bestCollapseCand[pos];
+                for (int nv = 0; nv < p; nv++)
+                {
+                    if (nv == sv)
+                        continue;
+                    bestCollapseCand[pos] = nv;
+                    int ce = CountFieldErrors(bestCollapseCand, p);
+                    if (ce < boundaryErr && LiveState.MinCrossFlatteningRank(bestCollapseCand, p) < floorMinRk &&
+                        LiveState.FullFeasible(bestCollapseCand, p))
+                    {
+                        bestCollapseErr = ce;
+                        break;
+                    }
+                }
+                if (bestCollapseErr >= boundaryErr)
+                    bestCollapseCand[pos] = sv;
+            }
+        }
+        // If boundaryX itself has fewer errors than every collapsing neighbor on that single fibre, swap roles:
+        // perturb boundaryX on a second bystander tB2 != tBystander so q = 0 restores BOTH bystanders + flips bProd
+        // (giving collapseBoundaryErr < partialRestoreErr < startErr), while q = 1 restores only tBystander (partialRestoreErr < startErr, >= floorMinRk)!
+        int[] runnerUpCand = boundaryX;
+        int runnerUpErr = boundaryErr;
+        if (bestCollapseErr >= runnerUpErr)
+        {
+            int targetNeed = bestCollapseErr - boundaryErr + 2;
+            int[] partialCand = boundaryX.ToArray();
+            for (int t = 0; t < rank; t++)
+            {
+                if (t == bProd || t == tBystander)
+                    continue;
+                int pos = Width * t + 16 * bAxis + bFibre;
+                int origV = boundaryX[pos];
+                for (int dv = 1; dv < p; dv++)
+                {
+                    partialCand[pos] = (origV + dv) % p;
+                    int pe = CountFieldErrors(partialCand, p);
+                    if (pe >= bestCollapseErr + 1 &&
+                        LiveState.FullFeasible(partialCand, p) &&
+                        LiveState.MinCrossFlatteningRank(partialCand, p) >= floorMinRk)
+                    {
+                        // Also apply this second bystander perturbation to startX so startErr > pe > bestCollapseErr!
+                        int[] twoPertStart = partialCand.ToArray();
+                        int pos1 = Width * tBystander + 16 * bAxis + bFibre;
+                        twoPertStart[pos1] = startX[pos1];
+                        int twoErr = CountFieldErrors(twoPertStart, p);
+                        if (twoErr > pe && targetNeed > 0 &&
+                            LiveState.FullFeasible(twoPertStart, p) &&
+                            LiveState.MinCrossFlatteningRank(twoPertStart, p) >= floorMinRk)
+                        {
+                            startX = twoPertStart;
+                            startErr = twoErr;
+                            runnerUpCand = partialCand;
+                            runnerUpErr = pe;
+                            prepUnguarded = LiveState.PrepareModeSystem(startX, p, bAxis, 707, 64,
+                                inputKnownFeasible: true, minCrossRankGuard: 0);
+                            prepGuarded = LiveState.PrepareModeSystem(startX, p, bAxis, 707, 64,
+                                inputKnownFeasible: true, minCrossRankGuard: floorMinRk);
+                            break;
+                        }
+                    }
+                }
+                if (bestCollapseErr < runnerUpErr)
+                    break;
+                partialCand[pos] = origV;
+            }
+        }
+        Assert.True(bestCollapseErr < runnerUpErr && runnerUpErr < startErr);
+
+        int otherFibresErr = startErr - prepGuarded.OrigFibreScore[bFibre];
+        topCounts[bFibre] = 2;
+        topScores[bFibre * keep + 0] = bestCollapseErr - otherFibresErr;
+        topScores[bFibre * keep + 1] = runnerUpErr - otherFibresErr;
+        for (int t = 0; t < rank; t++)
+        {
+            int pos = Width * t + 16 * bAxis + bFibre;
+            topDelta[(bFibre * keep + 0) * rank + t] = (byte)Mod(bestCollapseCand[pos] - startX[pos], p);
+            topDelta[(bFibre * keep + 1) * rank + t] = (byte)Mod(runnerUpCand[pos] - startX[pos], p);
+        }
+
+        var (yUng, errUng, _, _) = LiveState.PostProcessModeSystemTop(prepUnguarded, topDelta, topScores, topCounts, absorb: true);
+        Assert.Equal(bestCollapseErr, errUng);
+        Assert.True(LiveState.MinCrossFlatteningRank(yUng, p) < floorMinRk);
+
+        var (yGrd, errGrd, _, feasGrd) = LiveState.PostProcessModeSystemTop(prepGuarded, topDelta, topScores, topCounts, absorb: true);
+        Assert.True(feasGrd);
+        Assert.True(LiveState.FullFeasible(yGrd, p));
+        Assert.Equal(runnerUpErr, errGrd);
+        Assert.Equal(CountFieldErrors(yGrd, p), errGrd);
+        Assert.True(LiveState.MinCrossFlatteningRank(yGrd, p) >= floorMinRk);
+        Assert.True(errGrd < startErr);
+
+        // Verify Prime batch planning guards all six visits (UseAnchor, continuations, PerturbAnchor) of cycle % 8 == 1.
+        using var state = new LiveState();
+        state.Allocation.Skip47 = true;
+        int effPinnedErr = Math.Min(pinnedErr, pinnedFloor + 1);
+        var lane = new LiveState.PrimeLane
+        {
+            Rank = rank,
+            P = p,
+            Origin = "test/floor",
+            Best = pinned,
+            Current = pinned,
+            Errors = effPinnedErr,
+            FeasibleBest = pinned,
+            FeasibleErrors = effPinnedErr,
+            FeasibleCrossFloor = pinnedFloor,
+            FloorBest = floorBest,
+            FloorBestErrors = Math.Min(floorErr, effPinnedErr + 12),
+            FloorBestCrossFloor = 64 - floorMinRk,
+            FloorBestMinCrossRank = floorMinRk,
+            Visits = 6, // cycle = 1 -> cycle % 8 == 1
+        };
+        Assert.True(lane.HasActiveFloorEscape);
+        state.PrimeLanes.Add(lane);
+
+        for (int step = 0; step < 6; step++)
+        {
+            state.SetInFlightLanesForTest();
+            state.PrimeDispatches = 2; // LowerCycle[2] == 45
+            var planStep = state.ProbePrimeFloorGuardStepForTest(rank, 500 + step);
+            Assert.True(planStep.FloorGuard);
+            Assert.Equal(floorMinRk, planStep.MinCrossRankGuard);
+            if (step == 0)
+            {
+                Assert.True(planStep.UseAnchor);
+                Assert.True(planStep.Input.AsSpan().SequenceEqual(floorBest));
+                lane.Current = floorBest.ToArray();
+            }
+            else if (step == 3)
+            {
+                Assert.True(planStep.PerturbAnchor);
+                Assert.True(planStep.Input.AsSpan().SequenceEqual(floorBest));
+            }
+            else
+            {
+                Assert.True(planStep.IsContinuation);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Out-of-order stagedJoint readiness reports ready as soon as any later batch completes while an earlier
+    /// task is still running, dequeues the completed batch without head-of-line blocking, and generates distinct monotonic stage seeds.
+    /// </summary>
+    [Fact]
+    public void OutOfOrderJointStagingServesReadyBatchWithoutHeadOfLineBlockingAndAdvancesSeeds()
+    {
+        using var state = new LiveState();
+        int s0 = state.NextJointStageSeed(campaignSeed: 20261231, slot: 1);
+        int s1 = state.NextJointStageSeed(campaignSeed: 20261231, slot: 1);
+        int s2 = state.NextJointStageSeed(campaignSeed: 20261231, slot: 1);
+        int slot0Seed = state.NextJointStageSeed(campaignSeed: 20261231, slot: 0);
+        Assert.NotEqual(s0, s1);
+        Assert.NotEqual(s1, s2);
+        Assert.NotEqual(s0, s2);
+        Assert.NotEqual(s0, slot0Seed);
+
+        var defect = new LiveDefect { LowerRankRotation = true };
+        var blockedHead = new TaskCompletionSource();
+        defect.StageSyntheticJointTaskForTest(slot: 1, rank: 46, seed: s0, blockedHead.Task);
+        Assert.Equal(1, defect.StagedJointCount(1));
+        Assert.True(defect.JointPreparing(1));
+
+        var readySecond = new TaskCompletionSource();
+        defect.StageSyntheticJointTaskForTest(slot: 1, rank: 46, seed: s1, readySecond.Task);
+        Assert.Equal(2, defect.StagedJointCount(1));
+        Assert.True(defect.JointPreparing(1));
+
+        readySecond.SetResult();
+        var swWait = Stopwatch.StartNew();
+        while (defect.JointPreparing(1) && swWait.ElapsedMilliseconds < 1000)
+            Thread.Sleep(5);
+        Assert.False(defect.JointPreparing(1));
+
+        var swConsume = Stopwatch.StartNew();
+        _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9999, batchSize: 1, trials: 16);
+        swConsume.Stop();
+        Assert.True(swConsume.ElapsedMilliseconds < 500);
+        Assert.Equal(1, defect.StagedJointCount(1));
+        Assert.True(defect.JointPreparing(1));
+
+        blockedHead.SetResult();
+        defect.DrainStagedJoint();
+        Assert.Equal(0, defect.StagedJointCount(1));
+        Assert.False(defect.JointPreparing(1));
+    }
+
+    /// <summary>
+    /// HomogeneousQuotient.ReduceSparseColumn and ScoreRemainder agree identically with full Check reductions,
+    /// and the full-cokernel minimum-spill second-leg solver keeps CleanBest cokernel violations below parent NormalWeight.
+    /// </summary>
+    [Fact]
+    public void FullCokernelMinimumSpillSolverMatchesQuotientCheckAndReducesCokernelViolations()
+    {
+        const int rank = 44;
+        const int p = 7;
+        int[] baseX = LoadCleanFixture(rank, p);
+        int[] baseRes = FieldResidual(baseX, p);
+        var mw = LiveState.GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, baseRes);
+        Assert.True(mw.NormalWeight > 0);
+
+        var quotient = LiveState.ParentReduction(mw, baseX, baseRes);
+        byte[] baseRem = new byte[4096];
+        quotient.ReduceToRemainder(baseRes, baseRem);
+        Assert.Equal(quotient.Check(baseRes), quotient.ScoreRemainder(baseRem));
+
+        // Test sparse column linearity: Reduce(baseRes - v * col) == baseRem - v * ReduceSparseColumn(col) (mod p).
+        ushort[] rawCol =
+        [
+            (ushort)((17 << 4) | 3),
+            (ushort)((513 << 4) | 5),
+            (ushort)((2099 << 4) | 2),
+        ];
+        byte[] scratch = new byte[4096];
+        ushort[] qOut = new ushort[4096];
+        int qLen = quotient.ReduceSparseColumn(rawCol, scratch, qOut);
+
+        const int coeff = 4;
+        int[] shiftedRes = baseRes.ToArray();
+        foreach (ushort pk in rawCol)
+            shiftedRes[pk >> 4] = Mod(shiftedRes[pk >> 4] - coeff * (pk & 15), p);
+
+        byte[] combRem = baseRem.ToArray();
+        for (int i = 0; i < qLen; i++)
+        {
+            ushort pk = qOut[i];
+            int cell = pk >> 4;
+            combRem[cell] = (byte)Mod(combRem[cell] - coeff * (pk & 15), p);
+        }
+        Assert.Equal(quotient.Check(shiftedRes), quotient.ScoreRemainder(combRem));
+
+        int minViol = int.MaxValue;
+        int okCount = 0;
+        for (int s = 0; s < 4; s++)
+        {
+            bool ok = LiveState.TryMultiProductNonlinearRepair(
+                baseX, p, null, ReadOnlySpan<int>.Empty, new Random(20261231 + 31 * s),
+                out int[] escaped, out ulong nlMask, out _, out _,
+                out _, out _, out _, out _, out _, out var cov,
+                strictSingleLegHelpers: true, allowPartialCover: false);
+            if (!ok)
+                continue;
+            okCount++;
+            Assert.NotEqual(0UL, nlMask);
+            Assert.True(LiveState.FullFeasible(escaped, p));
+            var sub = LiveState.Evaluate216(escaped, p, null);
+            Assert.Equal(0, sub.DeficientBlocks);
+            Assert.Equal(0, sub.SpanDeficientBlocks);
+            Assert.Equal(0, sub.PairedDeficientBlocks);
+            Assert.Equal(0, sub.LocalRankSumDeficientBlocks);
+            minViol = Math.Min(minViol, cov.FullCheck.Violations);
+        }
+        Assert.True(okCount >= 3);
+        Assert.True(minViol < mw.NormalWeight,
+            $"Expected full-cokernel min-spill solver to reduce violations below parent NormalWeight ({mw.NormalWeight}), got {minViol}");
+    }
+
+    private static int[] LoadFrontierCleanFixture(int rank, int p)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/lower_frontier40_46.json")));
+        var laneJson = doc.RootElement.GetProperty("FrontierLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == rank && l.GetProperty("P").GetInt32() == p);
+        return laneJson.GetProperty("CleanBest").Deserialize<int[]>()!;
+    }
+
+    /// <summary>
+    /// ParetoRepairBoundCap = 22 preserves insertion-order independence on 9-axis ties and high-bound points,
+    /// protects RefreshLaneDualFrameMetrics from misreading clamped bounds as RepairBest, and memoizes exact bounds.
+    /// </summary>
+    [Fact]
+    public void ParetoRepairBoundCapPreservesOrderIndependenceRefreshAccuracyAndMemoization()
+    {
+        Assert.Equal(21, LiveState.MaxParetoUsefulRepairBound);
+        Assert.Equal(22, LiveState.ParetoRepairBoundCap);
+
+        const int rank = 45;
+        const int p = 7;
+        int[] baseX = LoadFrontierCleanFixture(rank, p);
+        int baseErr = CountFieldErrors(baseX, p);
+        Assert.True(baseErr <= LiveState.CrossErrorCeiling(rank));
+        int[] altX = baseX.ToArray();
+        // Scale leg 0 by 2 and leg 1 by inv(2) = 4 mod 7 on product 0: identical tensor, distinct Factors!
+        for (int c = 0; c < 16; c++)
+        {
+            altX[c] = altX[c] * 2 % p;
+            altX[16 + c] = altX[16 + c] * 4 % p;
+        }
+        Assert.False(baseX.AsSpan().SequenceEqual(altX));
+        Assert.Equal(baseErr, CountFieldErrors(altX, p));
+
+        static List<int[]> BuildFrontierOrder(int[] first, int? firstRep, int[] second, int? secondRep)
+        {
+            var lane = new LiveState.PrimeLane
+            {
+                Rank = rank,
+                P = p,
+                Origin = "test/pareto-order",
+                Best = first,
+                Current = first,
+                Errors = CountFieldErrors(first, p),
+            };
+            LiveState.UpdateFeasibleChampions(lane, first, CountFieldErrors(first, p), out _,
+                precomputedRepBound: firstRep, allowCrossPrimeTransfer: false);
+            LiveState.UpdateFeasibleChampions(lane, second, CountFieldErrors(second, p), out _,
+                precomputedRepBound: secondRep, allowCrossPrimeTransfer: false);
+            return lane.ParetoFrontier.Select(pt => pt.Factors).ToList();
+        }
+
+        // Case 1: 9-axis tie with one exact bound < 22 (18) and one > 18 (19) -> winner must be the 18-bound point in both orders.
+        var order18First = BuildFrontierOrder(baseX, 18, altX, 19);
+        var order19First = BuildFrontierOrder(altX, 19, baseX, 18);
+        Assert.Single(order18First);
+        Assert.Single(order19First);
+        Assert.True(order18First[0].AsSpan().SequenceEqual(baseX));
+        Assert.True(order19First[0].AsSpan().SequenceEqual(baseX));
+
+        // Case 2: 9-axis tie where both bounds are >= 22 (24 vs 27) -> both clamp to 22 and tie-break identically by Factors.
+        var order24First = BuildFrontierOrder(baseX, 24, altX, 27);
+        var order27First = BuildFrontierOrder(altX, 27, baseX, 24);
+        Assert.Single(order24First);
+        Assert.Single(order27First);
+        Assert.True(order24First[0].AsSpan().SequenceEqual(order27First[0]));
+
+        // Case 3: RefreshLaneDualFrameMetrics must recompute rather than trust a clamped ParetoPoint.RepairBound == 22.
+        var (lowCand, lowErr) = LoadFrontierFeasibleFixture(46, 11);
+        Assert.True(lowErr <= LiveState.RepairErrorCeiling(46));
+        int trueLowRep = LiveState.MinReplacementBound(lowCand, 11);
+        Assert.True(trueLowRep < LiveState.ParetoRepairBoundCap);
+        using var state = new LiveState();
+        var refreshLane = new LiveState.PrimeLane
+        {
+            Rank = 46,
+            P = 11,
+            Origin = "test/refresh",
+            Best = lowCand,
+            Current = lowCand,
+            Errors = lowErr,
+        };
+        refreshLane.ParetoFrontier.Add(new(lowCand, lowErr, 56, LiveState.ParetoRepairBoundCap, 0, 0, lowErr));
+        state.PrimeLanes.Add(refreshLane);
+        state.RefreshLaneDualFrameMetrics(refreshLane);
+        Assert.Equal(trueLowRep, refreshLane.MinRepairBound);
+        Assert.Equal(trueLowRep, refreshLane.ParetoFrontier[0].RepairBound);
+
+        // Case 4: 128-bit replacement-bound memoization hits on repeated queries and escalates cleanly when maxUseful rises.
+        int[] res = FieldResidual(baseX, p);
+        var sub = LiveState.Evaluate216(baseX, p, null, res);
+        int cfMin = LiveState.CrossFlatteningRanks(baseX, p, res).Min();
+        int bLow = LiveState.MinReplacementBoundBounded(baseX, p, res, cfMin, maxUsefulBound: 10,
+            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 0.75, screenMaxSets: 61);
+        long hitsBefore = Interlocked.Read(ref LiveState.RepBoundCacheHits);
+        int bLowCached = LiveState.MinReplacementBoundBounded(baseX, p, res, cfMin, maxUsefulBound: 10,
+            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 0.75, screenMaxSets: 61);
+        long hitsAfter = Interlocked.Read(ref LiveState.RepBoundCacheHits);
+        Assert.Equal(bLow, bLowCached);
+        Assert.True(hitsAfter > hitsBefore);
+
+        int bHigh = LiveState.MinReplacementBoundBounded(baseX, p, res, cfMin, maxUsefulBound: 21,
+            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 0.75, screenMaxSets: 61);
+        Assert.True(bHigh >= bLow);
+    }
+}

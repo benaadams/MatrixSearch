@@ -14,6 +14,12 @@ internal static partial class RankGpu
             return holes;
         }
 
+        // SelectExactWidthIndex saturates at widthIdx = 3 (24 products) for all repair bounds >= 21.
+        // Capping Pareto-only repair bounds at 22 (with maxUseful = 21) preserves monotone, insertion-order-independent
+        // Pareto dominance while avoiding expensive three-mode flat walks past width 21 on non-RepairBest probes.
+        internal const int MaxParetoUsefulRepairBound = 21;
+        internal const int ParetoRepairBoundCap = 22;
+
         internal static int CleanErrorCeiling(int rank) => rank >= 47 ? 96 : 112 + 12 * (47 - rank);
         internal static int BlockErrorCeiling(int rank) => rank >= 47 ? 72 : 72 + 10 * (47 - rank);
         internal static int CrossErrorCeiling(int rank) => rank >= 47 ? 36 : 44 + 8 * (47 - rank);
@@ -134,6 +140,8 @@ internal static partial class RankGpu
 
         private static bool TryInsertParetoPoint(PrimeLane lane, PrimeLane.ParetoPoint cand)
         {
+            if (cand.RepairBound > ParetoRepairBoundCap)
+                cand = cand with { RepairBound = ParetoRepairBoundCap };
             lock (lane.windowGate)
             {
                 var frontier = lane.ParetoFrontier;

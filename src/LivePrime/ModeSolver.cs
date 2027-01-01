@@ -49,11 +49,11 @@ internal static partial class RankGpu
 
         internal sealed record ModePrepared(int P, int Rank, int Axis, int Trials, int Keep, uint Seed,
             int[] X, int[] Offsets, int[] Terms, byte[] Rhs, int[] OrigFibreScore, bool InputKnownFeasible,
-            bool CleanGuard = false, int[]? EvalBasis = null);
+            bool CleanGuard = false, int[]? EvalBasis = null, int MinCrossRankGuard = 0);
 
         [SkipLocalsInit]
         internal static ModePrepared PrepareModeSystem(int[] x, int p, int axis, int seed, int trials,
-            bool inputKnownFeasible = false, bool cleanGuard = false, int[]? evalBasis = null)
+            bool inputKnownFeasible = false, bool cleanGuard = false, int[]? evalBasis = null, int minCrossRankGuard = 0)
         {
             int rank = x.Length / Width;
             int keep = Math.Min(trials, PrimeTopKeep);
@@ -113,16 +113,17 @@ internal static partial class RankGpu
                 var origFibreScore = GC.AllocateUninitializedArray<int>(16);
                 FieldResidualBytesForAxis(src, p, axis, rhs, origFibreScore);
                 return new(p, rank, axis, trials, keep, (uint)seed, x, offsets, terms, rhs, origFibreScore,
-                    inputKnownFeasible, cleanGuard, evalBasis);
+                    inputKnownFeasible, cleanGuard, evalBasis, minCrossRankGuard);
             }
 
             return PrepareModeSystemGeneral(x, p, axis, seed, trials, rank, keep, b, c, offsets,
-                inputKnownFeasible, cleanGuard, evalBasis);
+                inputKnownFeasible, cleanGuard, evalBasis, minCrossRankGuard);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static ModePrepared PrepareModeSystemGeneral(int[] x, int p, int axis, int seed, int trials,
-            int rank, int keep, int b, int c, int[] offsets, bool inputKnownFeasible, bool cleanGuard, int[]? evalBasis)
+            int rank, int keep, int b, int c, int[] offsets, bool inputKnownFeasible, bool cleanGuard,
+            int[]? evalBasis, int minCrossRankGuard)
         {
             int[]? cachedInv = PrimeFieldSimd.TryGetInverseTable(p);
             int[]? invArr = cachedInv is null ? new int[p] : null;
@@ -175,7 +176,7 @@ internal static partial class RankGpu
             // Compute the RHS independently when a larger field is inspected.
             FieldResidualBytesForAxis(x, p, axis, rhsL, origFibreScoreL);
             return new(p, rank, axis, trials, keep, (uint)seed, x, offsets, termsL, rhsL, origFibreScoreL,
-                inputKnownFeasible, cleanGuard, evalBasis);
+                inputKnownFeasible, cleanGuard, evalBasis, minCrossRankGuard);
         }
 
         // Insertion sort preserves fibre order for equal scores in both directions.
@@ -420,6 +421,93 @@ internal static partial class RankGpu
                     }
                     return (yClean, curTotalErr, 0, true);
                 }
+            }
+
+            // Cross-flattening-rank-preserving fibre descent when optimizing FloorBest stepping stones or
+            // newly floor-lifted anchors: prevents greedy single-leg L_0 updates from collapsing min_a rk(Psi_a)
+            // back to the trapped partial-monomial-identity floor while scanning top-k runner-up fibre updates.
+            if (prep.MinCrossRankGuard > 0 && absorb && (prep.InputKnownFeasible || FullFeasible(x, p)) &&
+                MinCrossFlatteningRank(x, p) >= prep.MinCrossRankGuard)
+            {
+                int[] yFloor = x.ToArray();
+                int curFloorErr = 0;
+                for (int i = 0; i < 16; i++)
+                    curFloorErr += origFibreScore[i];
+                Span<int> fOrder = stackalloc int[16];
+                OrderFibres(origFibreScore, fOrder, descending: true);
+                Span<int> savedCol = stackalloc int[rank];
+                int strictAccepted = 0, plateauAccepted = 0, plateauTries = 0;
+
+                foreach (int i in fOrder)
+                {
+                    int kept = topCounts[i];
+                    if (kept <= 0)
+                        continue;
+                    int origSc = origFibreScore[i];
+                    int sBase = i * keep;
+                    if (topScores[sBase] > origSc)
+                        continue;
+                    if (topScores[sBase] == origSc && (strictAccepted > 0 || plateauAccepted >= 1 || plateauTries >= 2))
+                        continue;
+
+                    int dBase = sBase * rank;
+                    for (int t = 0; t < rank; t++)
+                        savedCol[t] = yFloor[Width * t + 16 * axis + i];
+
+                    int strictTriedOnFibre = 0;
+                    for (int q = 0; q < kept; q++)
+                    {
+                        int sc = topScores[sBase + q];
+                        bool isPlateau = sc == origSc;
+                        if (sc > origSc)
+                            break;
+                        if (isPlateau)
+                        {
+                            if (strictAccepted > 0 || plateauAccepted >= 1 || plateauTries >= 2)
+                                break;
+                        }
+                        else if (strictTriedOnFibre >= 4)
+                        {
+                            break;
+                        }
+
+                        int off = dBase + q * rank;
+                        bool anyDiff = false;
+                        for (int t = 0; t < rank; t++)
+                        {
+                            byte dv = topDelta[off + t];
+                            if (dv != 0)
+                                anyDiff = true;
+                            yFloor[Width * t + 16 * axis + i] = (savedCol[t] + dv) % p;
+                        }
+                        if (!anyDiff)
+                            continue;
+                        if (isPlateau)
+                            plateauTries++;
+                        else
+                            strictTriedOnFibre++;
+
+                        if (HasProductsOnAxis(yFloor, axis, p) &&
+                            AxisMatrixRankSum(yFloor, axis, p) >= 64 &&
+                            LegRank(yFloor, axis, p) == 16 &&
+                            FullPairedRanksSkippingMode(yFloor, axis, p) &&
+                            MinCrossFlatteningRank(yFloor, p) >= prep.MinCrossRankGuard)
+                        {
+                            curFloorErr += sc - origSc;
+                            if (isPlateau)
+                                plateauAccepted++;
+                            else
+                                strictAccepted++;
+                            for (int t = 0; t < rank; t++)
+                                savedCol[t] = yFloor[Width * t + 16 * axis + i];
+                            break;
+                        }
+
+                        for (int t = 0; t < rank; t++)
+                            yFloor[Width * t + 16 * axis + i] = savedCol[t];
+                    }
+                }
+                return (yFloor, curFloorErr, 0, true);
             }
 
             static bool NonZeroOrig(int[] src, int r, int ax, int fibre)

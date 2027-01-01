@@ -178,7 +178,7 @@ internal static partial class RankGpu
                 if (pt.Factors.Length != w)
                     continue;
                 int[] cRes = FieldResidual(pt.Factors, p);
-                int? prevRep = pt.RepairBound is > 0 and < 48 ? pt.RepairBound : null;
+                int? prevRep = pt.RepairBound is > 0 and < ParetoRepairBoundCap ? pt.RepairBound : null;
                 UpdateFeasibleChampions(lane, pt.Factors, cRes.Count(v => v != 0), out _,
                     residual: cRes, precomputedRepBound: prevRep, isRefresh: true);
             }
