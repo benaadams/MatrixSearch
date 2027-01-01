@@ -84,6 +84,15 @@ internal static partial class RankGpu
                     JointMultiActualInvisibleCovered += state.MultiCoverage.ActualContribCovered;
                     JointMultiExactInvisibleCleared += state.MultiCoverage.ExactCoeffCleared;
                     var coverage = state.MultiCoverage;
+                    if (coverage.CoupledTried)
+                        JointMultiCoupledTried++;
+                    JointMultiCoupledEvaluated += coverage.CoupledEvaluated;
+                    if (coverage.CoupledKept)
+                    {
+                        JointMultiCoupledKept++;
+                        if (!state.MultiNonlinearStillObstructed)
+                            JointMultiCoupledUnobstructed++;
+                    }
                     if (coverage.ShortlistSwitched)
                         JointMultiShortlistSwitched++;
                     JointMultiHomogeneousQuiet += coverage.HomogeneousQuiet;
@@ -129,6 +138,8 @@ internal static partial class RankGpu
                 if (state.BlockRecruitMode)
                 {
                     JointBlockRecruitTried++;
+                    if (state.GroupedRecruitMode)
+                        JointGroupedRecruitTried++;
                     if (state.MultiBlockRecruitMode)
                     {
                         JointMultiBlockRecruitTried++;
@@ -267,6 +278,8 @@ internal static partial class RankGpu
                 if (state.MultiNonlinearApplied)
                 {
                     JointMultiNonlinearRetained++;
+                    if (state.MultiCoverage.CoupledKept)
+                        JointMultiCoupledRetained++;
                     if (state.MultiCoverage.ShortlistSwitched)
                         JointMultiShortlistRetained++;
                 }
@@ -283,6 +296,8 @@ internal static partial class RankGpu
                 if (state.BlockRecruitMode)
                 {
                     JointBlockRecruitGains++;
+                    if (state.GroupedRecruitMode)
+                        JointGroupedRecruitGains++;
                     st.PrimeLane.BlockRecruitGains++;
                     if (state.ErrorGain)
                         JointBlockRecruitErrorGains++;

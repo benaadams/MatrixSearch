@@ -26,7 +26,10 @@ internal static partial class RankGpu
             bool AlternatingCokernelTried = false,
             bool AlternatingCokernelQuiet = false,
             bool EnforcedSingleLegHelpers = false,
-            bool ShortlistSwitched = false);
+            bool ShortlistSwitched = false,
+            bool CoupledTried = false,
+            int CoupledEvaluated = 0,
+            bool CoupledKept = false);
 
         private readonly record struct NonlinearTrial(NonlinearScore Score, ulong Mask, bool AdaptivePivot, bool FromAlt);
 
@@ -144,7 +147,8 @@ internal static partial class RankGpu
             out int beforeHelperWitnessesCleared, out int witnessesCleared, out bool stillObstructed,
             out (int Cell, int Weight)[][] baseWitnesses, out NonlinearRepairOutcome outcome,
             out NonlinearCoverageMetrics coverageMetrics, out bool enforcedSingleLegHelpers,
-            bool strictSingleLegHelpers = true, bool allowPartialCover = false, ShortlistTrace? trace = null)
+            bool strictSingleLegHelpers = true, bool allowPartialCover = false, ShortlistTrace? trace = null,
+            bool targetCoupled = false)
         {
             escapedX = baseX;
             nonlinearMask = 0;
@@ -432,7 +436,7 @@ internal static partial class RankGpu
             {
                 winner = selected;
                 bestCand = altCand;
-                bestRes = altRes;
+                (bestRes, altRes) = (altRes, bestRes!);
             }
             var best = winner.Score;
             if (bestCand == null || bestRes == null || winner.Mask == 0)
@@ -456,8 +460,39 @@ internal static partial class RankGpu
 
             bool enforceSingleLegHelpers = strictSingleLegHelpers || best.Check.LinearCompatible || best.Check.Violations <= 8;
             enforcedSingleLegHelpers = enforceSingleLegHelpers;
+            if (targetCoupled && !enforceSingleLegHelpers)
+                bestRes.CopyTo(altRes, 0);
             int[] lockedHelperAxis = ProjectLinearHelpers(bestCand, bestRes, p, evalBasis, best.Errors, nonlinearMask,
                 lockedCol48, initSub, initClean, checkFullSub, enforceSingleLegHelpers, rng, out helperWindowIds);
+
+            bool coupledTried = false, coupledKept = false;
+            int coupledEvaluated = 0;
+            if (targetCoupled)
+            {
+                // This is the same reduction used by the final obstruction check. Never edit
+                // these factors after caching their Jacobian. Trials use separate scratch.
+                var fresh = GetMultiWitnessObstructionBasis(bestCand, p, precomputedResidual: bestRes);
+                stillObstructed = fresh.NormalWeight != 0;
+                if (stillObstructed && fresh.Witnesses.Length != 0)
+                {
+                    coupledTried = true;
+                    coupledKept = system.TryRefineCoupled(bestCand, bestRes, nonlinearMask, fresh, mw, evalQuotient!,
+                        evalBasis, lockedCol48, lockedExactBlocks, invCells, initSub, initClean, checkFullSub,
+                        cand, cRes, out coupledEvaluated, out stillObstructed);
+                    if (coupledKept)
+                    {
+                        // Nonlinear edits commute with the disjoint helpers. Report the revised
+                        // nonlinear-only witness count even if a helper used multiple legs.
+                        if (!enforceSingleLegHelpers)
+                            for (int u = 0; u < altRes.Length; u++)
+                                altRes[u] = Mod(altRes[u] + cRes[u] - bestRes[u], p);
+                        beforeHelperWitnessesCleared = CountAnnihilatedWitnesses(mw.Witnesses,
+                            enforceSingleLegHelpers ? cRes : altRes, p);
+                        bestCand = cand;
+                        bestRes = cRes;
+                    }
+                }
+            }
 
             // Independently replay the returned residual after the incremental edits.
             if (!FieldResidual(bestCand, p).AsSpan().SequenceEqual(bestRes))
@@ -472,7 +507,8 @@ internal static partial class RankGpu
                 support.ProjectedTested, support.InitialProjectedCompatible, support.FinalProjectedCompatible,
                 support.ProjectedReselections, altCokernelTried,
                 winner.FromAlt && (best.Check.Quiet || finalFullCheck.Quiet),
-                enforceSingleLegHelpers, ShortlistSwitched: alternate.HasValue);
+                enforceSingleLegHelpers, ShortlistSwitched: alternate.HasValue,
+                CoupledTried: coupledTried, CoupledEvaluated: coupledEvaluated, CoupledKept: coupledKept);
             if (!allowPartialCover && !finalComplete)
             {
                 escapedX = baseX;
@@ -495,7 +531,8 @@ internal static partial class RankGpu
 
             escapedX = bestCand;
             witnessesCleared = CountAnnihilatedWitnesses(mw.Witnesses, bestRes, p);
-            stillObstructed = GetJacobianObstructionWitness(bestCand, p, bestRes).Obstructed;
+            if (!targetCoupled)
+                stillObstructed = GetJacobianObstructionWitness(bestCand, p, bestRes).Obstructed;
             outcome = finalComplete ? NonlinearRepairOutcome.StrictFullCover : NonlinearRepairOutcome.PartialExploratory;
             return true;
         }

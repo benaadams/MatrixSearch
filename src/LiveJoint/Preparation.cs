@@ -26,6 +26,7 @@ internal static partial class RankGpu
             internal bool ExploratoryMode;
             internal bool BlockRecruitMode;
             internal bool MultiBlockRecruitMode;
+            internal bool GroupedRecruitMode;
             internal bool BlockRecruitUnapplied;
             internal bool ParentFourLawClean;
             internal bool OnePassBlocked;
@@ -529,7 +530,7 @@ internal static partial class RankGpu
                     out int[] multiNlX, out ulong nonlinearMask, out int[] helperIds, out int[] helperAxes,
                     out int beforeHelperCleared, out int witCleared, out bool stillObs,
                     out var baseWits, out var nlOutcome, out var nlCov, out bool enforcedSingleLeg,
-                    strictSingleLegHelpers: strict, allowPartialCover: true, trace: state.Shortlist))
+                    strictSingleLegHelpers: strict, allowPartialCover: true, trace: state.Shortlist, targetCoupled: true))
                 {
                     x = multiNlX;
                     state.WitnessEscaped = true;

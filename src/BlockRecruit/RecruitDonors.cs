@@ -4,8 +4,8 @@ internal static partial class RankGpu
 {
     sealed partial class LiveState
     {
-        private static ulong RecruitDonors(int[] y, int p, int[] targets, ReadOnlySpan<int> exactTouch,
-            ulong frozen, Random rng)
+        private static ulong RecruitDonors(int[] y, int p, ReadOnlySpan<int> targets, ReadOnlySpan<int> exactTouch,
+            ulong frozen, Random rng, ulong editable = ulong.MaxValue)
         {
             Span<int> missCoords = stackalloc int[4];
             Span<(int Cost, int Product)> donors = stackalloc (int, int)[64];
@@ -26,6 +26,8 @@ internal static partial class RankGpu
                         curAct |= 1UL << t;
                         continue;
                     }
+                    if (((editable >> t) & 1UL) == 0)
+                        continue;
                     int coreBonus = ((frozen >> t) & 1UL) != 0 ? 18 : 0;
                     int sharedTeamBonus = ((teamMask >> t) & 1UL) != 0 ? 14 : 0;
                     int score = 12 * legs + coreBonus + sharedTeamBonus - 6 * exactTouch[t] + rng.Next(9);
@@ -74,7 +76,7 @@ internal static partial class RankGpu
                         {
                             // Prefer active products used in the fewest exact blocks.
                             int bestAct = -1, bestEt = int.MaxValue;
-                            for (ulong bits = curAct; bits != 0; bits &= bits - 1)
+                            for (ulong bits = curAct & editable; bits != 0; bits &= bits - 1)
                             {
                                 int candT = BitOperations.TrailingZeroCount(bits);
                                 if (exactTouch[candT] < bestEt)
@@ -102,7 +104,7 @@ internal static partial class RankGpu
                 }
                 teamMask |= curAct;
             }
-            return teamMask;
+            return teamMask & editable;
         }
 
         // Editing an overlapping block can remove a pivot from an earlier target.

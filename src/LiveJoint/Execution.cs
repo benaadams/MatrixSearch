@@ -61,8 +61,17 @@ internal static partial class RankGpu
                 JointSolves += slots.Length;
                 // Systems with no editable terms return directly from the host.
                 foreach (var prep in preps)
+                {
                     if (!prep.PackedTerms.IsEmpty)
                         JointTrialsRun += prep.Trials;
+                    if (prep.Residual?.ShortlistTail is { Tried: > 0 } tail)
+                    {
+                        JointShortlistTailSystems++;
+                        JointShortlistTailTried += tail.Tried;
+                        if (tail.Accepted)
+                            JointShortlistTailAccepted++;
+                    }
+                }
                 long passStart = Phases.Mark();
                 for (int i = 0; i < slots.Length; i++)
                 {

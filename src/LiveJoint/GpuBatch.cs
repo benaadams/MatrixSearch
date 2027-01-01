@@ -58,7 +58,7 @@ internal static partial class RankGpu
                 continue;
             }
             active[m++] = s;
-            int keep = Math.Min(sys.Trials, Math.Clamp(Math.Max(sys.MaxDistinct + 16, 48), 48, 256));
+            int keep = sys.ShortlistSize;
             totalOff += sys.Cols + 1;
             totalTerms += sys.PackedTerms.Length;
             totalRhs += 4096;
@@ -99,7 +99,7 @@ internal static partial class RankGpu
             for (int k = 0; k < m; k++)
             {
                 var sys = systems[active[k]];
-                int keep = Math.Min(sys.Trials, Math.Clamp(Math.Max(sys.MaxDistinct + 16, 48), 48, 256));
+                int keep = sys.ShortlistSize;
                 buf.Primes[k] = sys.P;
                 buf.Rows[k] = 4096;
                 buf.Cols[k] = sys.Cols;
@@ -213,7 +213,7 @@ internal static partial class RankGpu
                 continue;
             }
             active[m++] = s;
-            int keep = Math.Min(sys.Trials, Math.Clamp(Math.Max(sys.MaxDistinct + 16, 48), 48, 256));
+            int keep = sys.ShortlistSize;
             totalOff += sys.Cols + 1;
             totalTerms += sys.PackedTerms.Length;
             totalRhs += 4096;
@@ -246,7 +246,7 @@ internal static partial class RankGpu
         for (int k = 0; k < m; k++)
         {
             var sys = systems[active[k]];
-            int keep = Math.Min(sys.Trials, Math.Clamp(Math.Max(sys.MaxDistinct + 16, 48), 48, 256));
+            int keep = sys.ShortlistSize;
             buf.Primes[k] = sys.P;
             buf.Rows[k] = 4096;
             buf.Cols[k] = sys.Cols;
@@ -324,6 +324,7 @@ internal static partial class RankGpu
     // two fixed makes this an exact linear system even for mixed modes.
     // Each column collects all coincident images before reducing modulo p.
     private static (int[] X, int Errors, float Ms) JointStep(int[] x, int p, int[] starts,
-        int[] axes, int[][]? images, int seed, int trials, int[]?[][]? blocks = null, Func<int[], bool>? accept = null, int maxDistinct = 24) =>
+        int[] axes, int[][]? images, int seed, int trials, int[]?[][]? blocks = null, Func<int[], bool>? accept = null,
+        int maxDistinct = DefaultJointMaxDistinct) =>
         JointBatchStep([PrepareJoint(x, p, starts, axes, images, seed, trials, blocks, accept, maxDistinct)])[0];
 }

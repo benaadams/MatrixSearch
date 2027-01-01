@@ -29,21 +29,31 @@ internal static partial class RankGpu
         public long AlternateRecords { get; set; }
         public LiveAllocation Allocation { get; set; } = new();
         internal bool Skip47 => Allocation.Skip47;
-        // Worker-local settings and counters. A resume can use a different trial budget.
-        private int fieldTrialScale = 1;
-        private long primeTrialsRun;
-        internal int PrimeTrials => 2048 * fieldTrialScale;
-        internal int JointTrials => 4096 * fieldTrialScale;
 
-        internal void ConfigureFieldTrials(string? value)
+        // Staged work and these settings are worker-local. A resume reads both scales again.
+        private (int Prime, int Joint) trialScales = (1, 1);
+        private long primeTrialsRun;
+        internal int PrimeTrials => 2048 * trialScales.Prime;
+        internal int JointTrials => 4096 * trialScales.Joint;
+
+        internal void ConfigureFieldTrials(string? shared, string? prime = null, string? joint = null)
         {
-            fieldTrialScale = (Skip47 ? value?.Trim() : null) switch
+            if (!Skip47)
+                return;
+
+            static int? Scale(string? value, string name) => value?.Trim() switch
             {
-                null or "" or "1" => 1,
+                null or "" => null,
+                "1" => 1,
                 "2" => 2,
                 "4" => 4,
-                _ => throw new ArgumentException("MATRIX_LOWER_TRIAL_SCALE must be 1, 2 or 4")
+                _ => throw new ArgumentException($"{name} must be 1, 2 or 4")
             };
+
+            int? common = Scale(shared, "MATRIX_LOWER_TRIAL_SCALE");
+            trialScales = (
+                Scale(prime, "MATRIX_LOWER_PRIME_TRIAL_SCALE") ?? common ?? 1,
+                Scale(joint, "MATRIX_LOWER_JOINT_TRIAL_SCALE") ?? common ?? 2);
         }
 
         internal static readonly int[] Caps = [.. NormLimits, 4096];

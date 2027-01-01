@@ -44,7 +44,10 @@ internal static partial class RankGpu
             settings = checkpoint.Options;
             live = checkpoint.Live;
             skip47 = live?.Allocation.Skip47 == true;
-            live?.ConfigureFieldTrials(Environment.GetEnvironmentVariable("MATRIX_LOWER_TRIAL_SCALE"));
+            live?.ConfigureFieldTrials(
+                Environment.GetEnvironmentVariable("MATRIX_LOWER_TRIAL_SCALE"),
+                Environment.GetEnvironmentVariable("MATRIX_LOWER_PRIME_TRIAL_SCALE"),
+                Environment.GetEnvironmentVariable("MATRIX_LOWER_JOINT_TRIAL_SCALE"));
             budget = checkpoint.Schedule ?? new();
             if (settings.Portfolio)
                 budget.Restore(checkpoint.Rounds - (checkpoint.History?.FirstOrDefault()?.Core?.Rounds ?? 0));

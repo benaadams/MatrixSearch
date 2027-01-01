@@ -9,8 +9,16 @@ internal static partial class RankGpu
         // and missing 4D subspace directions while returning the recruited product mask + spillover window.
         internal static bool TryCreateBlockRecruitProposal(
             int[] sourceX, int p, int[]? basisInv48, int seed, bool strassenMode,
-            out int[] workX, out int blockId, out bool unappliedFrame, out ulong recruitedBlockMask, out int[] windowIds)
+            out int[] workX, out int blockId, out bool unappliedFrame, out ulong recruitedBlockMask, out int[] windowIds) =>
+            TryCreateBlockRecruitProposal(sourceX, p, basisInv48, seed, strassenMode,
+                out workX, out blockId, out unappliedFrame, out recruitedBlockMask, out windowIds, out _);
+
+        internal static bool TryCreateBlockRecruitProposal(
+            int[] sourceX, int p, int[]? basisInv48, int seed, bool strassenMode,
+            out int[] workX, out int blockId, out bool unappliedFrame, out ulong recruitedBlockMask,
+            out int[] windowIds, out bool grouped)
         {
+            grouped = false;
             var rng = new Random(seed);
             int[] res0 = FieldResidual(sourceX, p);
             var sub = Evaluate216(sourceX, p, basisInv48, res0);
@@ -386,6 +394,16 @@ internal static partial class RankGpu
             }
 
             blockId = sub.WorstBlock;
+            if ((seed & 1) != 0)
+            {
+                InlineBuf64<int> noExactTouch = default;
+                if (TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, [blockId], noExactTouch, rng, strassenMode,
+                    out workX, out recruitedBlockMask, out windowIds))
+                {
+                    grouped = true;
+                    return true;
+                }
+            }
             var coords = BlockCoords216[blockId];
             int n = baseX.Length / Width;
             ulong active = sub.WorstActiveMask;

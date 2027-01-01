@@ -10,9 +10,9 @@ internal static partial class RankGpu
             if (job.MultiBlockRecruit &&
                 LiveState.TryCreateMultiBlockRecruitProposal(source, p, lane.BasisInv, rng.Next(),
                     out int[] proposed, out int[] targets, out int[] protectedBlocks, out bool unapplied,
-                    out ulong mask, out int[] slots))
+                    out ulong mask, out int[] slots, out bool grouped))
             {
-                if (!LiveState.FullFeasible(proposed, p))
+                if (!grouped && !LiveState.FullFeasible(proposed, p))
                 {
                     (proposed, _, _) = LiveState.AbsorbAndRefill(proposed, p);
                     if (protectedBlocks.Length > 0 && !LiveState.BlocksAreExact(proposed, p, protectedBlocks))
@@ -21,6 +21,7 @@ internal static partial class RankGpu
                 if (targets.Length >= 2 && TargetsPass(proposed, p, targets, requireSpan: true))
                 {
                     state.MultiBlockRecruitMode = true;
+                    state.GroupedRecruitMode = grouped;
                     state.MultiBlockTargets = targets;
                     state.MultiBlockProtected = protectedBlocks;
                     window = BuildRecruitWindow(job, lane, rng, proposed, slots, mask, targets, protectedBlocks,
@@ -33,12 +34,14 @@ internal static partial class RankGpu
             // from the same RNG stream and the original parent.
             bool strassenMode = (job.CutTurn & 3) != 3;
             if (LiveState.TryCreateBlockRecruitProposal(source, p, lane.BasisInv, rng.Next(), strassenMode,
-                out int[] single, out int target, out bool singleUnapplied, out ulong singleMask, out int[] singleSlots))
+                out int[] single, out int target, out bool singleUnapplied, out ulong singleMask, out int[] singleSlots,
+                out bool singleGrouped))
             {
-                if (!LiveState.FullFeasible(single, p))
+                if (!singleGrouped && !LiveState.FullFeasible(single, p))
                     (single, _, _) = LiveState.AbsorbAndRefill(single, p);
                 if (LiveState.ActiveProductsOnBlock(single, target) >= 7)
                 {
+                    state.GroupedRecruitMode = singleGrouped;
                     window = BuildRecruitWindow(job, lane, rng, single, singleSlots, singleMask, [target], [],
                         singleUnapplied, LiveState.BlockHasFullLocalSpan(single, p, target), ref state);
                     return true;
