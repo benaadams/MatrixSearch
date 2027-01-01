@@ -320,7 +320,44 @@ struct alignas(16) SystemDesc {
     int passes;
     unsigned seed;
     int warpEnd; // exclusive prefix sum of warps in this fused launch
+    int16_t stationaryScore[16]; // even Prime group only, -1 if a column can improve
 };
+
+__host__ __device__ inline bool primeMode(int rows, int cols, int sides){
+    return rows == 256 && sides == 16 && cols >= 40 && cols <= 47;
+}
+
+// One block per Prime fibre, with one thread counting votes per column.
+// A step must beat zero strictly. If no column does, any order or subset
+// of unperturbed votes leaves the initial point and residual unchanged.
+template<int P>
+__global__ void classify_prime_fibres(SystemDesc *descs){
+    SystemDesc &d = descs[blockIdx.x];
+    if(!primeMode(d.rows, d.cols, d.sides)) return;
+    const int side = blockIdx.y, j = threadIdx.x;
+    __shared__ byte rhs[256];
+    __shared__ int votes[P][48];
+    rhs[j] = d.rhs[side * 256 + j];
+    int errors = __syncthreads_count(rhs[j] != 0);
+    bool improves = false;
+    if(j < d.cols && errors){
+        int from = d.offset[j], to = d.offset[j + 1];
+        // Validation ensures that rows within each column are distinct.
+        if(to - from < 2 * errors){
+            for(int v = 0; v < P; v++) votes[v][j] = 0;
+            int best = 0;
+            for(int i = from; i < to; i++){
+                int h = d.terms[i];
+                int v = modSmall<P>(int(rhs[h >> 8]) * (h & 15));
+                int count = ++votes[v][j];
+                if(v) best = max(best, count);
+            }
+            improves = best > votes[0][j];
+        }
+    }
+    int moving = __syncthreads_or(improves);
+    if(!j) d.stationaryScore[side] = int16_t(moving ? -1 : errors);
+}
 
 template<int P>
 __device__ __forceinline__ void votePasses(
@@ -526,6 +563,22 @@ __global__ void __launch_bounds__(LaunchThreads, MinBlocks) votes_fused(
     int reverse = int(draw(order) & 1u);
     int freeze = trial & 7;
 
+    const bool canPerturbFirst = !DoMinor && (trial % 3) == 2;
+    if constexpr (!DoMinor){
+        if(primeMode(rows, cols, sides)){
+            int score = dp->stationaryScore[sideIdx];
+            // Only the first column of pass zero can perturb. Peek at its
+            // freeze draw without advancing the actual trial's random stream.
+            unsigned peek = order;
+            if(score >= 0 && (!canPerturbFirst || int(draw(peek) & 7u) < freeze)){
+                byte *dst = dp->delta + size_t(id) * size_t(cols);
+                for(int j = lane; j < cols; j += 32) dst[j] = 0;
+                if(!lane) dp->scores[id] = score;
+                return;
+            }
+        }
+    }
+
     const byte * __restrict__ rhsSrc = dp->rhs + sideIdx * rows;
     if((rows & 15) == 0 && (reinterpret_cast<uintptr_t>(rhsSrc) & 15u) == 0){
         const uint4 * __restrict__ r16 = reinterpret_cast<const uint4*>(rhsSrc);
@@ -564,7 +617,6 @@ __global__ void __launch_bounds__(LaunchThreads, MinBlocks) votes_fused(
         }
     }
 
-    const bool canPerturbFirst = !DoMinor && (trial % 3) == 2;
     votePasses<P>(offset, terms, error, point, hist, rows, cols, passes, start, reverse, freeze, order, rng, canPerturbFirst, lane);
 
     byte *dstDelta = dp->delta + size_t(id) * size_t(cols);
@@ -1119,9 +1171,12 @@ int validate_batch(
     return 0;
 }
 
-constexpr size_t MaxDescSlots = 64 * 3; // [0]=no-minor warps, [1]=single-RHS minor warps, [2]=shared-RHS minor blocks
+// One even descriptor and at most one odd descriptor per system. The
+// single-RHS and shared-RHS minor groups are mutually exclusive.
+constexpr size_t descriptorBytes(int count){ return size_t(count) * 2 * sizeof(SystemDesc); }
 
 struct FusedPlan {
+    bool hasPrimeMode[3] = {};
     int groupCount[3][3] = {};
     int groupOff[3][3] = {};
     int groupWork[3][3] = {};     // totalWarps for g=0,1; totalBlocks (odd trials) for g=2
@@ -1139,7 +1194,7 @@ FusedPlan build_fused_plan(
         const int *allOffsets, const int *d_offBase, const int *d_termBase, const byte *d_rhsBase,
         int *d_scoreBase, byte *d_deltaBase, SystemDesc *h_descs){
     FusedPlan plan;
-    SystemDesc sysTmp[64];
+    SystemDesc sysTmp[64] = {};
     int sysPIdx[64], sysWork[64][3] = {};
     size_t offCur = 0, termCur = 0, rhsCur = 0, scoreCur = 0, deltaCur = 0;
     for(int s = 0; s < count; s++){
@@ -1167,6 +1222,7 @@ FusedPlan build_fused_plan(
         sd.passes = passesArr[s];
         sd.seed = seeds[s];
         sd.warpEnd = 0;
+        if(primeMode(rows, cols, sides)) plan.hasPrimeMode[pIdx] = true;
         for(int g = 0; g < 3; g++){
             if(sysWork[s][g] > 0){
                 plan.groupCount[pIdx][g]++;
@@ -1204,9 +1260,13 @@ FusedPlan build_fused_plan(
 }
 
 template<int P, int Group>
-int launch_fused_group(const SystemDesc *d_descs, int sysCount, int totalWork,
-                       int maxRows, int maxCols, int maxSides, cudaStream_t stream){
+int launch_fused_group(SystemDesc *d_descs, int sysCount, int totalWork,
+                       int maxRows, int maxCols, int maxSides, cudaStream_t stream, bool hasPrimeMode = false){
     if constexpr (Group == 0){
+        if(hasPrimeMode){
+            classify_prime_fibres<P><<<dim3(sysCount, 16), 256, 0, stream>>>(d_descs);
+            TRY(cudaGetLastError());
+        }
         int wBytes = WarpBytes<false>(maxRows, maxCols);
         if(wBytes <= 1024 && totalWork >= 4){
             int warps = 4;
@@ -1237,7 +1297,7 @@ int launch_fused_group(const SystemDesc *d_descs, int sysCount, int totalWork,
     }
 }
 
-int launch_fused_plan(const FusedPlan &plan, const SystemDesc *d_descs,
+int launch_fused_plan(const FusedPlan &plan, SystemDesc *d_descs,
                       cudaStream_t mainStream, cudaStream_t auxStream,
                       cudaEvent_t uploadDone, cudaEvent_t auxDone){
     static constexpr int primeVals[3] = {7, 11, 13};
@@ -1261,14 +1321,15 @@ int launch_fused_plan(const FusedPlan &plan, const SystemDesc *d_descs,
             if(totalWork <= 0) continue;
             cudaStream_t targetStream = (g == 0 && hasBoth) ? auxStream : mainStream;
             if(targetStream == auxStream) usedAux = true;
-            const SystemDesc *gDescs = d_descs + plan.groupOff[pIdx][g];
+            SystemDesc *gDescs = d_descs + plan.groupOff[pIdx][g];
             int sc = plan.groupCount[pIdx][g];
             int mr = plan.groupMaxRows[pIdx][g], mc = plan.groupMaxCols[pIdx][g], ms = plan.groupMaxSides[pIdx][g];
             int rc = 0;
             if(g == 0){
-                if(p == 7) rc = launch_fused_group<7, 0>(gDescs, sc, totalWork, mr, mc, ms, targetStream);
-                else if(p == 11) rc = launch_fused_group<11, 0>(gDescs, sc, totalWork, mr, mc, ms, targetStream);
-                else rc = launch_fused_group<13, 0>(gDescs, sc, totalWork, mr, mc, ms, targetStream);
+                bool classify = plan.hasPrimeMode[pIdx];
+                if(p == 7) rc = launch_fused_group<7, 0>(gDescs, sc, totalWork, mr, mc, ms, targetStream, classify);
+                else if(p == 11) rc = launch_fused_group<11, 0>(gDescs, sc, totalWork, mr, mc, ms, targetStream, classify);
+                else rc = launch_fused_group<13, 0>(gDescs, sc, totalWork, mr, mc, ms, targetStream, classify);
             }else if(g == 1){
                 if(p == 7) rc = launch_fused_group<7, 1>(gDescs, sc, totalWork, mr, mc, ms, targetStream);
                 else if(p == 11) rc = launch_fused_group<11, 1>(gDescs, sc, totalWork, mr, mc, ms, targetStream);
@@ -1302,7 +1363,7 @@ extern "C" EXPORT int field_modes_batch(
             totalScoreInts, totalDeltaBytes, totalSides, topScoreInts, topDeltaBytes) != 0)
         return -1;
 
-    size_t descBytes = MaxDescSlots * sizeof(SystemDesc);
+    size_t descBytes = descriptorBytes(count);
     size_t offBytes = totalOffInts * sizeof(int);
     size_t termBytes = totalTermInts * sizeof(int);
     size_t rhsOff = (descBytes + offBytes + termBytes + 15ULL) & ~15ULL;
@@ -1319,7 +1380,7 @@ extern "C" EXPORT int field_modes_batch(
     int rc = ws.ensure(totalDevBytes, stageBytes, ms != nullptr);
     if(rc != 0) return rc;
 
-    auto d_descs = reinterpret_cast<const SystemDesc*>(ws.d_mem);
+    auto d_descs = reinterpret_cast<SystemDesc*>(ws.d_mem);
     auto d_offBase = reinterpret_cast<const int*>(ws.d_mem + descBytes);
     auto d_termBase = reinterpret_cast<const int*>(ws.d_mem + descBytes + offBytes);
     auto d_rhsBase = ws.d_mem + rhsOff;
@@ -1368,7 +1429,7 @@ extern "C" EXPORT int field_modes_top(
             totalScoreInts, totalDeltaBytes, totalSides, topScoreInts, topDeltaBytes) != 0)
         return -1;
 
-    size_t descBytes = MaxDescSlots * sizeof(SystemDesc);
+    size_t descBytes = descriptorBytes(count);
     size_t metaBytes = totalSides * sizeof(SideMeta);
     size_t offBytes = totalOffInts * sizeof(int);
     size_t termBytes = totalTermInts * sizeof(int);
@@ -1391,7 +1452,7 @@ extern "C" EXPORT int field_modes_top(
     int rc = ws.ensure(totalDevBytes, stageBytes, ms != nullptr);
     if(rc != 0) return rc;
 
-    auto d_descs = reinterpret_cast<const SystemDesc*>(ws.d_mem);
+    auto d_descs = reinterpret_cast<SystemDesc*>(ws.d_mem);
     auto d_meta = reinterpret_cast<const SideMeta*>(ws.d_mem + descBytes);
     auto d_offBase = reinterpret_cast<const int*>(ws.d_mem + descBytes + metaBytes);
     auto d_termBase = reinterpret_cast<const int*>(ws.d_mem + descBytes + metaBytes + offBytes);

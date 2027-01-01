@@ -41,31 +41,137 @@ internal static partial class RankGpu
             if (!FullFeasible(x, p))
                 return 0;
 
-            // The low seed bit reserves even draws for ordinary recruitment. Pick one
-            // outsider with the remaining bits, then grow the smallest passing
-            // group containing it. Bound the work even on very dependent inputs.
-            ulong anchor = pool;
-            int pick = (int)(((uint)seed >> 1) % (uint)BitOperations.PopCount(pool));
-            while (pick-- > 0)
-                anchor &= anchor - 1;
-            int first = BitOperations.TrailingZeroCount(anchor);
+            // Even draws use ordinary recruitment. Rotate anchors independently
+            // of the choice of group shape and the tie breaks during expansion.
+            uint draw = (uint)seed >> 1;
+            int first = PickGroupMember(pool, ref draw);
+            ulong remaining = pool ^ (1UL << first);
             var search = new DonorGroupSearch(outside, PrimeFieldSimd.GetSmallTable(p));
+            // On the certified Split parent twelve slots can improve intermediate
+            // states, but an exact repair needs at least nine outside products.
+            // The current job edits existing slots and cannot spend an extra
+            // slot even when the campaign also searches a higher rank.
+            bool expand = sub.MinActive == 4 && x.Length == 46 * Width;
+            if (expand && (draw & 3) == 1)
+            {
+                // Look for seven outsiders all touching the same local leg
+                // (or none). A fourth pivot on any leg still leaves room for
+                // one more donor under the five-pivot budget.
+                ulong matching = remaining;
+                for (int a = 0; a < 3; a++)
+                {
+                    bool hit = HitsBlockLeg(x, first, a, coords[a]);
+                    for (ulong bits = matching; bits != 0; bits &= bits - 1)
+                    {
+                        int t = BitOperations.TrailingZeroCount(bits);
+                        if (HitsBlockLeg(x, t, a, coords[a]) != hit)
+                            matching ^= 1UL << t;
+                    }
+                }
+                ulong group = search.Extend(first, matching, 7, 4, 0, 0, 0);
+                if (group != 0)
+                    return search.Grow(group, pool, draw >> 2);
+            }
             for (int cap = 1; cap <= 3; cap++)
             {
                 int d = 7 - sub.MinActive + cap;
-                ulong group = search.Extend(first, pool ^ (1UL << first), d, cap, 0, 0, 0);
-                if (group != 0)
+                ulong group = search.Extend(first, remaining, d, cap, 0, 0, 0);
+                if (group == 0)
+                    continue;
+                if (!expand)
                     return group;
+                if (d == 6 && (draw & 2) != 0)
+                {
+                    ulong nine = search.CombineTeams(group, first, pool & ~group, draw >> 2);
+                    if (nine != 0)
+                        return nine;
+                }
+                return search.Grow(group, pool, draw >> 2);
             }
             return 0;
         }
 
+        private static int PickGroupMember(ulong mask, ref uint draw)
+        {
+            uint count = (uint)BitOperations.PopCount(mask);
+            uint skip = draw % count;
+            draw /= count;
+            while (skip-- > 0)
+                mask &= mask - 1;
+            return BitOperations.TrailingZeroCount(mask);
+        }
+
         private ref struct DonorGroupSearch(ReadOnlySpan<byte> outside, PrimeFieldSimd.SmallModTable table)
         {
+            private const int MaxRank = 12 - 7;
             private readonly ReadOnlySpan<byte> projections = outside;
             private InlineBuf16<int> pivots;
             private InlineBuf256<byte> basis;
             private int visitsLeft = 32_768;
+            private int rankX, rankY, rankZ;
+
+            // Combine five members of the first team with four of a disjoint
+            // second team. Preserve the first bases for the eight-donor fallback
+            // and spend only the visits left by the first search.
+            public readonly ulong CombineTeams(ulong first, int anchor, ulong remaining, uint draw)
+            {
+                if (BitOperations.PopCount(remaining) < 6)
+                    return 0;
+                var trial = this;
+                int next = PickGroupMember(remaining, ref draw);
+                ulong second = trial.Extend(next, remaining ^ (1UL << next), 6, 3, 0, 0, 0);
+                if (second == 0)
+                    return 0;
+                first ^= 1UL << PickGroupMember(first ^ (1UL << anchor), ref draw);
+                second ^= 1UL << PickGroupMember(second ^ (1UL << next), ref draw);
+                ulong choices = second ^ (1UL << next);
+                while (choices != 0)
+                {
+                    ulong omit = 1UL << PickGroupMember(choices, ref draw);
+                    ulong group = first | (second ^ omit);
+                    if (PassesNine(group))
+                        return group;
+                    choices ^= omit;
+                }
+                return 0;
+            }
+
+            // A donor lowers projected rank on deletion iff its unit row is
+            // in the row space, hence appears in the unique reduced echelon
+            // basis. A drop on two legs would allow two retractions taking
+            // the certified parent's replacement back to eight donors.
+            private readonly bool PassesNine(ulong group)
+            {
+                InlineBuf256<byte> scratch = default;
+                InlineBuf16<int> columns = default;
+                Span<byte> matrix = scratch;
+                int drops = 0;
+                for (int a = 0; a < 3; a++)
+                {
+                    int column = 0;
+                    for (ulong bits = group; bits != 0; bits &= bits - 1)
+                    {
+                        int t = BitOperations.TrailingZeroCount(bits);
+                        var leg = projections.Slice(Width * t + 16 * a, 16);
+                        for (int i = 0; i < 16; i++)
+                            matrix[i * 16 + column] = leg[i];
+                        column++;
+                    }
+                    int rank = PrimeFieldSimd.RrefBytesBy16(matrix, 16, table, columns);
+                    if (rank > 13 - 7)
+                        return false;
+                    for (int i = 0; i < rank; i++)
+                    {
+                        if (matrix.Slice(i * 16, 9).Count((byte)0) != 8)
+                            continue;
+                        int bit = 1 << columns[i];
+                        if ((drops & bit) != 0)
+                            return false;
+                        drops |= bit;
+                    }
+                }
+                return true;
+            }
 
             // Each push only appends a normalized row. Passing the three ranks
             // by value restores all bases on return without copying any rows.
@@ -77,7 +183,10 @@ internal static partial class RankGpu
                     (rz = Push(t, 2, rz, cap)) > cap)
                     return 0;
                 if (needed == 1)
+                {
+                    (rankX, rankY, rankZ) = (rx, ry, rz);
                     return 1UL << t;
+                }
                 while (visitsLeft > 0 && BitOperations.PopCount(pool) >= needed - 1)
                 {
                     int next = BitOperations.TrailingZeroCount(pool);
@@ -89,13 +198,46 @@ internal static partial class RankGpu
                 return 0;
             }
 
+            // Extend leaves the winning bases intact. Score the next donor
+            // against all selected vectors, retaining the smallest sum of
+            // projected ranks. Each added column raises each rank by at most
+            // one, so the total window always passes the rank-five screen.
+            public ulong Grow(ulong group, ulong pool, uint draw)
+            {
+                while (BitOperations.PopCount(group) < 8)
+                {
+                    ulong best = 0;
+                    int cost = int.MaxValue;
+                    for (ulong bits = pool & ~group; bits != 0; bits &= bits - 1)
+                    {
+                        int t = BitOperations.TrailingZeroCount(bits);
+                        int sum = Push(t, 0, rankX, MaxRank) + Push(t, 1, rankY, MaxRank) + Push(t, 2, rankZ, MaxRank);
+                        if (sum < cost)
+                        {
+                            cost = sum;
+                            best = 0;
+                        }
+                        if (sum == cost)
+                            best |= 1UL << t;
+                    }
+                    if (best == 0)
+                        return 0;
+                    int next = PickGroupMember(best, ref draw);
+                    group |= 1UL << next;
+                    rankX = Push(next, 0, rankX, MaxRank);
+                    rankY = Push(next, 1, rankY, MaxRank);
+                    rankZ = Push(next, 2, rankZ, MaxRank);
+                }
+                return group;
+            }
+
             private int Push(int t, int axis, int rank, int cap)
             {
                 InlineBuf16<byte> scratch = default;
                 Span<byte> row = scratch;
                 projections.Slice(t * Width + axis * 16, 16).CopyTo(row);
                 Span<byte> rows = basis;
-                int start = 3 * axis;
+                int start = MaxRank * axis;
                 for (int i = start; i < start + rank; i++)
                 {
                     int factor = row[pivots[i]];

@@ -29,7 +29,12 @@ internal static partial class RankGpu
             bool ShortlistSwitched = false,
             bool CoupledTried = false,
             int CoupledEvaluated = 0,
-            bool CoupledKept = false);
+            bool CoupledKept = false,
+            int CoupledProjected = 0,
+            int CoupledPairs = 0,
+            int CoupledCompletePairs = 0,
+            bool CoupledPairKept = false,
+            int CoupledRowsCleared = 0);
 
         private readonly record struct NonlinearTrial(NonlinearScore Score, ulong Mask, bool AdaptivePivot, bool FromAlt);
 
@@ -466,7 +471,7 @@ internal static partial class RankGpu
                 lockedCol48, initSub, initClean, checkFullSub, enforceSingleLegHelpers, rng, out helperWindowIds);
 
             bool coupledTried = false, coupledKept = false;
-            int coupledEvaluated = 0;
+            CoupledStats coupled = default;
             if (targetCoupled)
             {
                 // This is the same reduction used by the final obstruction check. Never edit
@@ -478,7 +483,7 @@ internal static partial class RankGpu
                     coupledTried = true;
                     coupledKept = system.TryRefineCoupled(bestCand, bestRes, nonlinearMask, fresh, mw, evalQuotient!,
                         evalBasis, lockedCol48, lockedExactBlocks, invCells, initSub, initClean, checkFullSub,
-                        cand, cRes, out coupledEvaluated, out stillObstructed);
+                        cand, cRes, out coupled, out stillObstructed);
                     if (coupledKept)
                     {
                         // Nonlinear edits commute with the disjoint helpers. Report the revised
@@ -508,7 +513,10 @@ internal static partial class RankGpu
                 support.ProjectedReselections, altCokernelTried,
                 winner.FromAlt && (best.Check.Quiet || finalFullCheck.Quiet),
                 enforceSingleLegHelpers, ShortlistSwitched: alternate.HasValue,
-                CoupledTried: coupledTried, CoupledEvaluated: coupledEvaluated, CoupledKept: coupledKept);
+                CoupledTried: coupledTried, CoupledEvaluated: coupled.Evaluated, CoupledKept: coupledKept,
+                CoupledProjected: coupled.Projected, CoupledPairs: coupled.Pairs,
+                CoupledCompletePairs: coupled.CompletePairs, CoupledPairKept: coupled.PairKept,
+                CoupledRowsCleared: coupled.RowsCleared);
             if (!allowPartialCover && !finalComplete)
             {
                 escapedX = baseX;

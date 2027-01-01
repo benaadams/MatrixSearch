@@ -24,6 +24,10 @@ internal static partial class RankGpu
         public long JointBlockRecruitTried { get; set; }
         public long JointGroupedRecruitTried { get; set; }
         public long JointGroupedRecruitGains { get; set; }
+        public long JointEightDonorTried { get; set; }
+        public long JointEightDonorGains { get; set; }
+        public long JointNineDonorTried { get; set; }
+        public long JointNineDonorGains { get; set; }
         public long JointBlockRecruitAccepted { get; set; }
         public long JointBlockRecruitGains { get; set; }
         public long JointBlockRecruitPassGains { get; set; }
@@ -39,15 +43,26 @@ internal static partial class RankGpu
         public long JointShortlistTailSystems { get; set; }
         public long JointShortlistTailTried { get; set; }
         public long JointShortlistTailAccepted { get; set; }
+        public long JointUnchangedRecruitStarts { get; set; }
+        public long JointChangedTieTried { get; set; }
+        public long JointChangedTieOffered { get; set; }
+        public long JointChangedTieRetained { get; set; }
         public long JointMultiNonlinearApplied { get; set; }
         public long JointMultiNonlinearStrictCovered { get; set; }
         public long JointMultiNonlinearPartialExploratory { get; set; }
         public long JointMultiNonlinearStillObstructed { get; set; }
         public long JointMultiCoupledTried { get; set; }
         public long JointMultiCoupledEvaluated { get; set; }
+        public long JointMultiCoupledProjected { get; set; }
+        public long JointMultiCoupledPairs { get; set; }
+        public long JointMultiCoupledCompletePairs { get; set; }
+        public long JointMultiCoupledRowsCleared { get; set; }
         public long JointMultiCoupledKept { get; set; }
         public long JointMultiCoupledUnobstructed { get; set; }
         public long JointMultiCoupledRetained { get; set; }
+        public long JointMultiCoupledPairKept { get; set; }
+        public long JointMultiCoupledPairUnobstructed { get; set; }
+        public long JointMultiCoupledPairRetained { get; set; }
         public long JointMultiActualInvisibleCovered { get; set; }
         public long JointMultiExactInvisibleCleared { get; set; }
         public long JointMultiHomogeneousQuiet { get; set; }

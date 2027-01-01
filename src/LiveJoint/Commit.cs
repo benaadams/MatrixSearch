@@ -87,6 +87,16 @@ internal static partial class RankGpu
                     if (coverage.CoupledTried)
                         JointMultiCoupledTried++;
                     JointMultiCoupledEvaluated += coverage.CoupledEvaluated;
+                    JointMultiCoupledProjected += coverage.CoupledProjected;
+                    JointMultiCoupledPairs += coverage.CoupledPairs;
+                    JointMultiCoupledCompletePairs += coverage.CoupledCompletePairs;
+                    JointMultiCoupledRowsCleared += coverage.CoupledRowsCleared;
+                    if (coverage.CoupledPairKept)
+                    {
+                        JointMultiCoupledPairKept++;
+                        if (!state.MultiNonlinearStillObstructed)
+                            JointMultiCoupledPairUnobstructed++;
+                    }
                     if (coverage.CoupledKept)
                     {
                         JointMultiCoupledKept++;
@@ -138,8 +148,12 @@ internal static partial class RankGpu
                 if (state.BlockRecruitMode)
                 {
                     JointBlockRecruitTried++;
-                    if (state.GroupedRecruitMode)
+                    if (state.GroupedRecruitWidth > 0)
                         JointGroupedRecruitTried++;
+                    if (state.GroupedRecruitWidth == 12)
+                        JointEightDonorTried++;
+                    if (state.GroupedRecruitWidth == 13)
+                        JointNineDonorTried++;
                     if (state.MultiBlockRecruitMode)
                     {
                         JointMultiBlockRecruitTried++;
@@ -153,7 +167,7 @@ internal static partial class RankGpu
         }
 
         private void OfferJointCandidate(ref JointWindow st, ref JointProgress state, int[] rawCand,
-            int rawErrors, bool fromGpuPass)
+            int rawErrors, bool fromGpuPass, bool changedTie = false)
         {
             if (st.PrimeLane == null)
                 return;
@@ -211,6 +225,8 @@ internal static partial class RankGpu
             if (!anyRecord)
                 return;
 
+            if (changedTie)
+                JointChangedTieRetained++;
             st.StructWinner = laneCand;
             st.StructErrors = laneErr;
             state.RetainedGain = true;
@@ -280,6 +296,8 @@ internal static partial class RankGpu
                     JointMultiNonlinearRetained++;
                     if (state.MultiCoverage.CoupledKept)
                         JointMultiCoupledRetained++;
+                    if (state.MultiCoverage.CoupledPairKept)
+                        JointMultiCoupledPairRetained++;
                     if (state.MultiCoverage.ShortlistSwitched)
                         JointMultiShortlistRetained++;
                 }
@@ -296,8 +314,12 @@ internal static partial class RankGpu
                 if (state.BlockRecruitMode)
                 {
                     JointBlockRecruitGains++;
-                    if (state.GroupedRecruitMode)
+                    if (state.GroupedRecruitWidth > 0)
                         JointGroupedRecruitGains++;
+                    if (state.GroupedRecruitWidth == 12)
+                        JointEightDonorGains++;
+                    if (state.GroupedRecruitWidth == 13)
+                        JointNineDonorGains++;
                     st.PrimeLane.BlockRecruitGains++;
                     if (state.ErrorGain)
                         JointBlockRecruitErrorGains++;

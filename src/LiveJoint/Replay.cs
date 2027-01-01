@@ -10,7 +10,7 @@ internal static partial class RankGpu
         for (int i = 0; i < trials; i++)
             order[i] = (scores[i], i);
         Array.Sort(order);
-        int[]? y = null;
+        var replay = new JointReplay(prep);
         // Deduplicate raw proposals before applying the same limit as compacted replay.
         int maxDistinct = prep.ReplayLimit;
         Span<int> seenIdx = stackalloc int[maxDistinct];
@@ -19,7 +19,7 @@ internal static partial class RankGpu
         int distinctChecked = 0;
         foreach (var (sc, i) in order)
         {
-            if (sc > prep.ScoreCeiling || distinctChecked >= maxDistinct)
+            if (sc > replay.Ceiling || distinctChecked >= maxDistinct)
                 break;
             int baseOff = n * i;
             var slice = delta.Slice(baseOff, n);
@@ -49,25 +49,23 @@ internal static partial class RankGpu
                 seenIdx[distinctChecked] = i;
                 distinctChecked++;
             }
-            y ??= new int[prep.X.Length];
-            if (TryReplayJointDelta(prep, slice, sc, y))
-                return FinishJointReplay(prep, distinctChecked, y, sc);
+            if (replay.TryCandidate(slice, sc, distinctChecked))
+                break;
         }
-        return FinishJointReplay(prep, distinctChecked);
+        return replay.Finish(distinctChecked);
     }
 
     internal static (int[] X, int Errors) ReplayJointTop(JointPrepared prep, ReadOnlySpan<byte> topDelta, ReadOnlySpan<int> topScores, int kept)
     {
         int n = prep.Cols;
-        int[]? y = null;
+        var replay = new JointReplay(prep);
         int maxDistinct = prep.ReplayLimit;
         int distinctChecked = 0;
-        // CUDA has already sorted and deduplicated these finalists. The first
-        // success wins, so only a rejected prefix can reach the remaining slots.
+        // CUDA has already sorted and deduplicated these finalists.
         for (int q = 0; q < kept; q++)
         {
             int sc = topScores[q];
-            if (sc > prep.ScoreCeiling)
+            if (sc > replay.Ceiling)
                 break;
             if (sc > 0 && prep.Accept != null)
             {
@@ -76,21 +74,59 @@ internal static partial class RankGpu
                 distinctChecked++;
             }
             var slice = topDelta.Slice(q * n, n);
-            y ??= new int[prep.X.Length];
-            if (TryReplayJointDelta(prep, slice, sc, y))
-                return FinishJointReplay(prep, distinctChecked, y, sc);
+            if (replay.TryCandidate(slice, sc, distinctChecked))
+                break;
         }
-        return FinishJointReplay(prep, distinctChecked);
+        return replay.Finish(distinctChecked);
     }
 
-    private static (int[] X, int Errors) FinishJointReplay(JointPrepared prep, int checkedCount,
-        int[]? accepted = null, int score = 0)
+    // The first accepted trial always drives the next pass. When it reproduces
+    // the input, recruitment can also offer one verified tie to the archive.
+    private struct JointReplay(JointPrepared prep)
     {
-        // Each window owns its residual until the scheduler joins the replay workers.
-        if (prep.Residual is { } residual)
-            residual.ShortlistTail = prep.MaxDistinct == DefaultJointMaxDistinct && checkedCount > JointReplayPrefix
-                ? (checkedCount - JointReplayPrefix, accepted != null) : default;
-        return accepted != null ? (accepted, score) : (prep.X, prep.Rhs.Length - prep.Rhs.AsSpan().Count((byte)0));
+        private int[]? scratch, winner, alternative;
+        private int winnerIndex;
+        private bool seekingTie;
+
+        internal int Ceiling { get; private set; } = prep.ScoreCeiling;
+
+        internal bool TryCandidate(ReadOnlySpan<byte> slice, int score, int checkedCount)
+        {
+            scratch ??= new int[prep.X.Length];
+            if (!TryReplayJointDelta(prep, slice, score, scratch))
+                return false;
+            if (seekingTie)
+            {
+                if (scratch.AsSpan().SequenceEqual(prep.X))
+                    return false;
+                alternative = scratch;
+                return true;
+            }
+
+            winner = scratch;
+            winnerIndex = checkedCount;
+            Ceiling = score;
+            if (!prep.CollectChangedTie || score == 0 || prep.Residual == null || prep.Accept == null ||
+                !winner.AsSpan().SequenceEqual(prep.X))
+                return true;
+            seekingTie = true;
+            scratch = null;
+            return false;
+        }
+
+        internal readonly (int[] X, int Errors) Finish(int checkedCount)
+        {
+            // Tail counters describe the continuation only. Each window owns
+            // its residual until the scheduler joins the replay workers.
+            if (prep.Residual is { } residual)
+            {
+                int tried = winner == null ? checkedCount : winnerIndex;
+                residual.ShortlistTail = prep.MaxDistinct == DefaultJointMaxDistinct && tried > JointReplayPrefix
+                    ? (tried - JointReplayPrefix, winner != null) : default;
+                residual.ChangedTie = seekingTie ? (checkedCount - winnerIndex, alternative) : null;
+            }
+            return winner != null ? (winner, Ceiling) : (prep.X, prep.Rhs.Length - prep.Rhs.AsSpan().Count((byte)0));
+        }
     }
 
     private static bool TryReplayJointDelta(JointPrepared prep, ReadOnlySpan<byte> slice, int score, int[] y)

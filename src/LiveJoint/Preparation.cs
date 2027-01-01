@@ -26,7 +26,7 @@ internal static partial class RankGpu
             internal bool ExploratoryMode;
             internal bool BlockRecruitMode;
             internal bool MultiBlockRecruitMode;
-            internal bool GroupedRecruitMode;
+            internal int GroupedRecruitWidth;
             internal bool BlockRecruitUnapplied;
             internal bool ParentFourLawClean;
             internal bool OnePassBlocked;
@@ -104,7 +104,7 @@ internal static partial class RankGpu
                     state.PrecomputedBeforeCudaErrors = true;
                     preps[k] = PrepareJoint(st.X, st.P, st.Starts, st.Axes, null, st.Rng.Next(), trials,
                         blocks: st.Blocks, accept: st.Accept, knownSparseSupport: st.Perturbed ? null : st.Parent.Support,
-                        residual: st.Residual);
+                        residual: st.Residual, collectChangedTie: state.BlockRecruitMode && st.PrimeLane != null);
                 }
             }
 
