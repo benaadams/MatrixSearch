@@ -43,6 +43,9 @@ internal static partial class RankGpu
         public long JointMultiHomogeneousQuiet { get; set; }
         public long JointMultiFullTested { get; set; }
         public long JointMultiFullQuiet { get; set; }
+        public long JointMultiShortlistSwitched { get; set; }
+        public long JointMultiShortlistRetained { get; set; }
+        public long JointMultiNonlinearRetained { get; set; }
         public long JointMultiNewSpill { get; set; }
         public long JointMultiRatioMismatch { get; set; }
         public long JointMultiAdaptiveTried { get; set; }
@@ -72,10 +75,11 @@ internal static partial class RankGpu
         public long JointGains { get; set; }
         public long JointStructGains { get; set; }
         public double JointMs { get; set; }
-        // Passes, kernel time, retained gains and exact closures on windows the exact flat solver proved dead.
+        // A winner can improve the parent without setting an archive record.
         public long JointDeadFlatSolves { get; set; }
         public double JointDeadFlatMs { get; set; }
         public long JointDeadFlatGains { get; set; }
+        public long JointDeadFlatRetained { get; set; }
         public long JointDeadFlatClosed { get; set; }
 
         public sealed record PartialTarget(int Id, int P, Entry Leader, long Visits = 0, long Solves = 0);
@@ -276,7 +280,8 @@ internal static partial class RankGpu
         }
 
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
-            int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
+            int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null,
+            LiveState? overlap = null)
         {
             if ((uint)slot < 2 && stagedJoint[slot].Count > 0)
             {
@@ -296,7 +301,8 @@ internal static partial class RankGpu
                 var prepBatch = item.Work.GetAwaiter().GetResult();
                 Phases.Add(Phases.Stage, waitStart);
                 if (prepBatch.Rank == rank)
-                    return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch);
+                    return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch,
+                        slot == 1 && rank == 46 ? overlap : null, item.PickedLanes);
             }
             return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes, beforeLaunch);
         }

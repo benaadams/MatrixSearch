@@ -69,6 +69,12 @@ Allowing Y and all higher leg coefficients to vary gives a 47-product example wi
 
 The [two-parameter check](Corrections/circuit.py) extends the obstruction to every nonzero P,Q in the [circuit](Circuit/README.md) with the Geometry pivot embeddings and the same M,S. The [first-order calculation](Corrections/first.py) extends the original 99 directions to 102 by taking three sums of omitted coordinates. With the 786 independent corrections this gives **888 parameters** preserving the first three coefficients. The [CPU experiments](Corrections/README.md#finite-parameter-probe) lowered the numerical residual at t = 1/8. Ordinary rank 47 remains open.
 
+## Live repair controls
+
+The [live scheduler](../../docs/rank-search.md) checks each single-coordinate opening edit against the 54 affected blocks. Nonlinear selection compares a second candidate against the full parent constraints. Compare `JointMultiShortlistSwitched` with `JointMultiShortlistRetained` to measure how often the selection updates an archive.
+
+Set `MATRIX_LIVE_SAT_WORKERS` to 1 through 4 to cap workers per SAT client. In a lower-rank campaign, `MATRIX_DISABLE_JOINT_OVERLAP=1` disables Prime dispatch during Joint replay. The [running guide](../../docs/running.md#interpret-the-output) describes the timing and search counters.
+
 ## Live search results
 
 On 26 December 2026, revision `1395d404` ran the live rank-47 and rank-46 portfolio for 30 minutes on a copy of the stopped checkpoint. It advanced from round 39,342,833 to 39,385,817. The worker recorded 6,668,288 walks, 241,180,672 modular repair proposals and zero new modular hits. Both unrestricted numerical records held. No ordinary formula or new border certificate was found.

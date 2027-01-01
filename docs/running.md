@@ -56,7 +56,7 @@ The [BenchmarkDotNet suite](../benchmarks/MatrixSearch.Benchmarks/) measures fie
 dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*' --job short
 ```
 
-The short job measured these per-operation costs on a Ryzen 9 9950X running .NET 11.0.1 on Windows x64 with AVX-512. These six benchmarks use 46 products modulo 7. The residual benchmark writes into an existing buffer. The local checks reuse that residual. The ancestor benchmark restores the original basis and checks both frames.
+The short job measured these per-operation costs on a Ryzen 9 9950X running .NET 11.0.1 on Windows x64 with AVX-512. The first six benchmarks use 46 products modulo 7. The residual benchmark writes into an existing buffer. The local checks reuse that residual. The ancestor benchmark restores the original basis and checks both frames.
 
 | Operation | Mean | Standard deviation | Managed allocation |
 |---|---:|---:|---:|
@@ -66,8 +66,11 @@ The short job measured these per-operation costs on a Ryzen 9 9950X running .NET
 | Check 216 local restrictions | 16.6 µs | 0.35 µs | 0 B |
 | Prepare 16 fibres | 2.67 µs | 0.09 µs | 6,712 B |
 | Absorb and refill a dependent column | 35.7 µs | 1.52 µs | 8,856 B |
+| Open three paired-rank repair steps at rank 44 | 65.54 ms | 0.374 ms | 200.7 KiB |
 
 Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
+
+The [paired-rank benchmark](../benchmarks/MatrixSearch.Benchmarks/PairedDeficitBenchmarks.cs) starts with a rank-44 formula modulo 7, clears three coordinates and checks that all 216 blocks still pass activity and span. It measures three opening steps without polishing. To reproduce that row, run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*PairedDeficitBenchmarks*' --job short`.
 
 To profile a live search, read `pid` from its `status.json` and attach `dotnet-trace` to that process. The trace covers the managed search process. Each SAT worker has its own process and request deadline. When a profiler launches the search, the worker starts without waiting for the parent's diagnostic port to resume it.
 
@@ -144,6 +147,10 @@ The supervisor stores the deadline and worker state in `campaign.json`. It retri
 To request a stop, create a file named `stop` in the run directory. Remove it before resuming. Copy a stopped run as a complete directory. Keep `checkpoint.json`, `checkpoint.previous.json` when available, `starts.sqlite`, `source.json` when present, and `records/` together. On resume, the worker can recover from the previous checkpoint if the current file is missing or damaged.
 
 ### Interpret the output
+
+Live search uses four persistent SAT clients. Each client budgets one worker per eight visible logical CPUs, rounded down to a minimum of one and a maximum of four. Set `MATRIX_LIVE_SAT_WORKERS` to 1, 2, 3 or 4 before launch to select a per-client limit. The solver can use fewer workers for short requests. This setting leaves process affinity unchanged.
+
+In a `--live --skip-47` run, the scheduler can launch a ready Prime wave during Joint replay. Set `MATRIX_DISABLE_JOINT_OVERLAP=1` to disable this scheduling option. Compare separate copies of the same stopped checkpoint and subtract the starting cumulative counters. Record worker and SAT CPU seconds, kernel time, `live.scheduler.JointOverlapPrimeWaves`, retained archive gains and SAT outcomes alongside rounds per second. Overlapped Prime waves increase the batch count within a round.
 
 - `status.json` reports `bestNumerical`, `boundedCandidates` and `normCandidates`. Relative error is the Frobenius norm of the tensor residual divided by 8. For a bounded candidate, each term’s three maximum absolute factor entries have a product greater than zero and at most 64. The separate norm limits constrain the sum of the product norms divided by 8. A large ratio can indicate cancellation. For ranks 45 and higher, `geometry` reports alignment between pairs of factors and opposition between whole products.
 - `coreSearch.free47.cuts` tracks the ternary search. The [selection rule](../src/RankCutArchive.cs) keeps up to nine low-error profiles and gives two of three exploratory slots priority to candidates missing the fewest independent target slices across the three orientations. A lower defect score alone does not certify a solution.

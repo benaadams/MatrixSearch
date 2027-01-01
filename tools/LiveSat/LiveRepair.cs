@@ -4,6 +4,17 @@ using Google.OrTools.Sat;
 
 internal static partial class LiveRepair
 {
+    internal static readonly int WorkerLimit = ComputeWorkerLimit(Environment.ProcessorCount,
+        Environment.GetEnvironmentVariable("MATRIX_LIVE_SAT_WORKERS"));
+
+    // Four persistent clients share the machine with GPU preparation, replay and polish.
+    // Slice lanes run one solver thread each. Coupled solves reuse the same budget.
+    internal static int ComputeWorkerLimit(int processors, string? setting)
+    {
+        int requested = int.TryParse(setting, out int n) && n is >= 1 and <= 4 ? n : processors / 8;
+        return Math.Clamp(requested, 1, Math.Min(4, processors));
+    }
+
     // Requests have three little-endian Int32s and one byte per coefficient.
     // Wire field -2 opts into an F2 reply followed by a byte count and
     // up to four verified low-bit vectors. Ordinary field codes retain the
@@ -156,8 +167,7 @@ internal static partial class LiveRepair
         var residual = new int[Target.Length];
         int score = FillResidual(current, p, residual);
         bool enforceClean = cleanGuard && score > 0 && p >= 7 && PreservesFourLawAndFeasible(current, p);
-        // Limit each client's share with four concurrent field clients.
-        int capacity = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
+        int capacity = WorkerLimit;
         if (blockExplore && score > 0 && p >= 3 && watch.ElapsedMilliseconds + 50 < budget)
         {
             int workers = Math.Min(capacity, budget >= 900 ? 4 : 2);

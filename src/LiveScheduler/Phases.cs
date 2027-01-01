@@ -19,12 +19,15 @@ internal static class Phases
 
     internal static long Mark() => Stopwatch.GetTimestamp();
 
-    internal static void Step(int engine, long start)
+    internal static void Step(int engine, long start, double excludedMs = 0)
+        => StepElapsed(engine, Math.Max(0, Stopwatch.GetElapsedTime(start).TotalMilliseconds - excludedMs));
+
+    internal static void StepElapsed(int engine, double elapsedMs)
     {
         lock (gate)
         {
             steps[engine]++;
-            roundMs[engine] += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            roundMs[engine] += elapsedMs;
         }
     }
 

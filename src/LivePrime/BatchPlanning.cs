@@ -48,6 +48,7 @@ internal static partial class RankGpu
         private readonly PrimeBatchPlan?[] launchingPrime = new PrimeBatchPlan?[2];
         // The index of the prime engine among Engines.
         private const int PrimeEngine = 7;
+        private const int LowerPrimePendingLimit = 3;
         private readonly HashSet<PrimeLane> lastPlannedPrimeLanes = [];
         private readonly List<int> lastPlannedPrimeIndices = new(16);
         private readonly HashSet<PrimeLane> cleanAnchoredInSession = [];
@@ -653,7 +654,7 @@ internal static partial class RankGpu
             // never drops committed rewards before the caller can charge Allocation.
             if ((uint)slot < 2)
             {
-                int maxPending = Skip47 ? 3 : 1;
+                int maxPending = Skip47 ? LowerPrimePendingLimit : 1;
                 var q = pendingPrime[slot];
                 while (q.Count > 0 && (q.Peek().Work.IsCompleted || q.Count >= maxPending))
                 {
@@ -835,6 +836,14 @@ internal static partial class RankGpu
                 throw new AggregateException(batchErrors);
         }
 
+        private static bool PrimeInputIsStale(PrimeSlotPlan sl, int[] input, out bool burstChanged)
+        {
+            bool liveBurst = sl.Lane.PendingBurst > 0;
+            burstChanged = sl.Burst != liveBurst || sl.FinishBurst != (sl.Lane.PendingBurst == 1);
+            return burstChanged || (sl.IsContinuation || sl.Burst) &&
+                (sl.Lane.CurrentGeneration != sl.ExpectedGeneration || !ReferenceEquals(input, sl.Lane.Current));
+        }
+
         private PreparedPrimeBatch ValidateOrRefreshPrefetchedContinuations(PreparedPrimeBatch prepared)
         {
             var slots = prepared.Plan.Slots;
@@ -842,14 +851,10 @@ internal static partial class RankGpu
             for (int s = 0; s < slots.Length; s++)
             {
                 var sl = slots[s];
+                if (!PrimeInputIsStale(sl, prepared.Inputs[s], out bool burstChanged))
+                    continue;
                 bool liveBurst = sl.Lane.PendingBurst > 0;
                 bool liveFinishBurst = liveBurst && sl.Lane.PendingBurst == 1;
-                bool burstChanged = sl.Burst != liveBurst || sl.FinishBurst != liveFinishBurst;
-                bool trackCurrent = sl.IsContinuation || sl.Burst;
-                bool staleCurrent = trackCurrent &&
-                    (sl.Lane.CurrentGeneration != sl.ExpectedGeneration || !ReferenceEquals(prepared.Inputs[s], sl.Lane.Current));
-                if (!burstChanged && !staleCurrent)
-                    continue;
 
                 bool nextContinuation = !liveBurst && !sl.FreshReseed && !sl.UseAnchor && !sl.PerturbAnchor;
                 if (burstChanged)

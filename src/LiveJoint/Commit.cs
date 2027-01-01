@@ -84,6 +84,8 @@ internal static partial class RankGpu
                     JointMultiActualInvisibleCovered += state.MultiCoverage.ActualContribCovered;
                     JointMultiExactInvisibleCleared += state.MultiCoverage.ExactCoeffCleared;
                     var coverage = state.MultiCoverage;
+                    if (coverage.ShortlistSwitched)
+                        JointMultiShortlistSwitched++;
                     JointMultiHomogeneousQuiet += coverage.HomogeneousQuiet;
                     JointMultiFullTested++;
                     if (coverage.FullCheck.Quiet)
@@ -252,6 +254,14 @@ internal static partial class RankGpu
             if (state.RetainedGain)
             {
                 JointRetainedArchiveGains++;
+                if (state.FlatDead)
+                    JointDeadFlatRetained++;
+                if (state.MultiNonlinearApplied)
+                {
+                    JointMultiNonlinearRetained++;
+                    if (state.MultiCoverage.ShortlistSwitched)
+                        JointMultiShortlistRetained++;
+                }
                 if (st.ParentRank is >= 40 and <= 47)
                     RankJointRetainedGains[st.ParentRank - 40]++;
             }
