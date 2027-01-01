@@ -6,10 +6,10 @@ namespace MatrixSearch.Tests;
 /// <summary>Checks the scheduler's bounded Prime dispatch during Joint replay without CUDA.</summary>
 public sealed class JointPrimeOverlapTests
 {
-    private static LiveState.PrimeLane Stage(LiveState state, string? scale = null)
+    private static LiveState.PrimeLane Stage(LiveState state, string? shared = null, string? prime = null, string? joint = null)
     {
         state.Allocation.Exclude47();
-        state.ConfigureFieldTrials(scale);
+        state.ConfigureFieldTrials(shared, prime, joint);
         state.Allocation.Credit[7] = 10;
         var x = LiveState.TraceStart(46, 7, new Random(17), true);
         var lane = new LiveState.PrimeLane
@@ -31,22 +31,29 @@ public sealed class JointPrimeOverlapTests
 
     /// <summary>Only lower-rank live workers scale field trials, including prefetched waves.</summary>
     [Theory]
-    [InlineData(null, 1)]
-    [InlineData(" ", 1)]
-    [InlineData("1", 1)]
-    [InlineData("2", 2)]
-    [InlineData("4", 4)]
-    public void LowerTrialBudgetMatchesStagedWave(string? setting, int scale)
+    [InlineData(null, null, null, 1, 2)]
+    [InlineData(" ", "", " ", 1, 2)]
+    [InlineData("1", null, null, 1, 1)]
+    [InlineData("2", null, null, 2, 2)]
+    [InlineData("4", null, null, 4, 4)]
+    [InlineData(null, "4", null, 4, 2)]
+    [InlineData(null, null, " 1 ", 1, 1)]
+    [InlineData("4", "2", null, 2, 4)]
+    [InlineData("4", null, "1", 4, 1)]
+    [InlineData("2", "1", "4", 1, 4)]
+    public void LowerTrialBudgetMatchesStagedWave(string? shared, string? prime, string? joint, int primeScale, int jointScale)
     {
         using var state = new LiveState();
-        state.ConfigureFieldTrials(setting);
+        state.ConfigureFieldTrials(shared, prime, joint);
         Assert.Equal(2048, state.PrimeTrials);
         Assert.Equal(4096, state.JointTrials);
-        Stage(state, setting);
-        Assert.Equal(2048 * scale, state.PrimeTrials);
-        Assert.Equal(4096 * scale, state.JointTrials);
+        Stage(state, shared, prime, joint);
+        Assert.Equal(2048 * primeScale, state.PrimeTrials);
+        Assert.Equal(4096 * jointScale, state.JointTrials);
         Assert.True(state.CanOverlapJointReplay([]));
-        state.ConfigureFieldTrials(scale == 1 ? "2" : "1");
+        state.ConfigureFieldTrials(shared, prime, jointScale == 1 ? "4" : "1");
+        Assert.True(state.CanOverlapJointReplay([]));
+        state.ConfigureFieldTrials(primeScale == 1 ? "2" : "1");
         Assert.False(state.CanOverlapJointReplay([]));
         Assert.Equal(1, state.JointOverlap.Incompatible);
     }
@@ -60,9 +67,17 @@ public sealed class JointPrimeOverlapTests
     public void InvalidLowerTrialBudgetFailsAtStartup(string setting)
     {
         using var state = new LiveState();
-        state.ConfigureFieldTrials(setting);
+        state.ConfigureFieldTrials(setting, setting, setting);
         state.Allocation.Exclude47();
-        Assert.Throws<ArgumentException>(() => state.ConfigureFieldTrials(setting));
+        state.ConfigureFieldTrials(null, "2", "4");
+        Assert.Contains("MATRIX_LOWER_TRIAL_SCALE", Assert.Throws<ArgumentException>(
+            () => state.ConfigureFieldTrials(setting)).Message);
+        Assert.Contains("MATRIX_LOWER_PRIME_TRIAL_SCALE", Assert.Throws<ArgumentException>(
+            () => state.ConfigureFieldTrials(null, setting)).Message);
+        Assert.Contains("MATRIX_LOWER_JOINT_TRIAL_SCALE", Assert.Throws<ArgumentException>(
+            () => state.ConfigureFieldTrials(null, "1", setting)).Message);
+        Assert.Equal(4096, state.PrimeTrials);
+        Assert.Equal(16384, state.JointTrials);
     }
 
     /// <summary>Conflicting or stale inputs stay staged for ordinary validation and dispatch.</summary>

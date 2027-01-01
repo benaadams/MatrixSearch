@@ -5,21 +5,21 @@ internal static partial class RankGpu
     internal static (int[] X, int Errors) ReplayJoint(JointPrepared prep, ReadOnlySpan<byte> delta, ReadOnlySpan<int> scores)
     {
         int n = prep.Cols, trials = prep.Trials;
-        int[] order = Enumerable.Range(0, trials).ToArray();
-        var keys = scores[..trials].ToArray();
-        Array.Sort(keys, order);
+        // Match CUDA compaction's (score, trial) order even across a tied cutoff.
+        var order = new (int Score, int Trial)[trials];
+        for (int i = 0; i < trials; i++)
+            order[i] = (scores[i], i);
+        Array.Sort(order);
         int[]? y = null;
-        // Deduplicate CUDA proposals before applying the structural acceptance
-        // limit (default 24 distinct finalists for FullFeasible, 128..256 for cheap 4x4 rank sums).
-        int maxDistinct = Math.Clamp(prep.MaxDistinct, 1, 256);
+        // Deduplicate raw proposals before applying the same limit as compacted replay.
+        int maxDistinct = prep.ReplayLimit;
         Span<int> seenIdx = stackalloc int[maxDistinct];
         Span<int> seenScore = stackalloc int[maxDistinct];
         Span<ulong> seenHash = stackalloc ulong[maxDistinct];
         int distinctChecked = 0;
-        foreach (int i in order)
+        foreach (var (sc, i) in order)
         {
-            int sc = scores[i];
-            if (sc > prep.ScoreCeiling)
+            if (sc > prep.ScoreCeiling || distinctChecked >= maxDistinct)
                 break;
             int baseOff = n * i;
             var slice = delta.Slice(baseOff, n);
@@ -44,8 +44,6 @@ internal static partial class RankGpu
                 }
                 if (dup)
                     continue;
-                if (distinctChecked >= maxDistinct)
-                    break;
                 seenScore[distinctChecked] = sc;
                 seenHash[distinctChecked] = h;
                 seenIdx[distinctChecked] = i;
@@ -53,17 +51,19 @@ internal static partial class RankGpu
             }
             y ??= new int[prep.X.Length];
             if (TryReplayJointDelta(prep, slice, sc, y))
-                return (y, sc);
+                return FinishJointReplay(prep, distinctChecked, y, sc);
         }
-        return (prep.X, prep.Rhs.Length - prep.Rhs.AsSpan().Count((byte)0));
+        return FinishJointReplay(prep, distinctChecked);
     }
 
     internal static (int[] X, int Errors) ReplayJointTop(JointPrepared prep, ReadOnlySpan<byte> topDelta, ReadOnlySpan<int> topScores, int kept)
     {
         int n = prep.Cols;
         int[]? y = null;
-        int maxDistinct = Math.Clamp(prep.MaxDistinct, 1, 256);
+        int maxDistinct = prep.ReplayLimit;
         int distinctChecked = 0;
+        // CUDA has already sorted and deduplicated these finalists. The first
+        // success wins, so only a rejected prefix can reach the remaining slots.
         for (int q = 0; q < kept; q++)
         {
             int sc = topScores[q];
@@ -78,9 +78,19 @@ internal static partial class RankGpu
             var slice = topDelta.Slice(q * n, n);
             y ??= new int[prep.X.Length];
             if (TryReplayJointDelta(prep, slice, sc, y))
-                return (y, sc);
+                return FinishJointReplay(prep, distinctChecked, y, sc);
         }
-        return (prep.X, prep.Rhs.Length - prep.Rhs.AsSpan().Count((byte)0));
+        return FinishJointReplay(prep, distinctChecked);
+    }
+
+    private static (int[] X, int Errors) FinishJointReplay(JointPrepared prep, int checkedCount,
+        int[]? accepted = null, int score = 0)
+    {
+        // Each window owns its residual until the scheduler joins the replay workers.
+        if (prep.Residual is { } residual)
+            residual.ShortlistTail = prep.MaxDistinct == DefaultJointMaxDistinct && checkedCount > JointReplayPrefix
+                ? (checkedCount - JointReplayPrefix, accepted != null) : default;
+        return accepted != null ? (accepted, score) : (prep.X, prep.Rhs.Length - prep.Rhs.AsSpan().Count((byte)0));
     }
 
     private static bool TryReplayJointDelta(JointPrepared prep, ReadOnlySpan<byte> slice, int score, int[] y)

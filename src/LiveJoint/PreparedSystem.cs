@@ -110,6 +110,7 @@ internal static partial class RankGpu
     {
         private readonly byte[] rhs = GC.AllocateUninitializedArray<byte>(4096);
         private int[]? rhsFactors, residualFactors, residual;
+        internal (int Tried, bool Accepted) ShortlistTail;
 
         internal int[]? For(int[] x, int modulus) =>
             modulus == p && ReferenceEquals(x, residualFactors) ? residual : null;
@@ -127,6 +128,7 @@ internal static partial class RankGpu
         internal byte[] PrepareRhs(int[] x, int modulus, int[]? knownSparseSupport)
         {
             ArgumentOutOfRangeException.ThrowIfNotEqual(modulus, p);
+            ShortlistTail = default;
             if (ReferenceEquals(x, rhsFactors))
                 return rhs;
             if (For(x, p) is { } verified)
@@ -150,17 +152,27 @@ internal static partial class RankGpu
             rhs[h >> 8] = (byte)(h & 255);
     }
 
+    private const int JointReplayPrefix = 24;
+    private const int DefaultJointMaxDistinct = 48;
+
     internal sealed record JointPrepared(int[] X, int P, int[] Starts, int[] Axes, int[][]? Images,
         int[]?[][]? Blocks, int Cols, int Trials, uint Seed, int[] Offsets, int[] Terms, byte[] Rhs,
-        Func<int[], bool>? Accept, int MaxDistinct = 24, int ScoreCeiling = int.MaxValue, JointResidual? Residual = null)
+        Func<int[], bool>? Accept, int MaxDistinct = DefaultJointMaxDistinct, int ScoreCeiling = int.MaxValue, JointResidual? Residual = null)
     {
+        internal int ReplayLimit => Math.Clamp(MaxDistinct, 1, 256);
+
+        // Ordinary replay uses the 48 finalists already returned by CUDA.
+        // Preserve the extra slots for the wider signed and tied systems.
+        internal int ShortlistSize => Math.Min(Trials, ReplayLimit <= DefaultJointMaxDistinct
+            ? DefaultJointMaxDistinct : Math.Min(ReplayLimit + 16, 256));
+
         // The last column offset delimits the populated prefix of a reusable buffer.
         internal ReadOnlySpan<int> PackedTerms => Offsets.Length == 0 ? [] : Terms.AsSpan(0, Offsets[^1]);
     }
 
     [SkipLocalsInit]
     internal static JointPrepared PrepareJoint(int[] x, int p, int[] starts, int[] axes, int[][]? images,
-        int seed, int trials, int[]?[][]? blocks = null, Func<int[], bool>? accept = null, int maxDistinct = 24,
+        int seed, int trials, int[]?[][]? blocks = null, Func<int[], bool>? accept = null, int maxDistinct = DefaultJointMaxDistinct,
         int[]? knownSparseSupport = null, int scoreCeiling = int.MaxValue, TiedColumnWorkspace? workspace = null,
         JointResidual? residual = null)
     {

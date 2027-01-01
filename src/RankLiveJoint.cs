@@ -22,6 +22,8 @@ internal static partial class RankGpu
         public long JointExactFallback { get; set; }
         public long JointExploratoryWindows { get; set; }
         public long JointBlockRecruitTried { get; set; }
+        public long JointGroupedRecruitTried { get; set; }
+        public long JointGroupedRecruitGains { get; set; }
         public long JointBlockRecruitAccepted { get; set; }
         public long JointBlockRecruitGains { get; set; }
         public long JointBlockRecruitPassGains { get; set; }
@@ -34,10 +36,18 @@ internal static partial class RankGpu
         public long JointAll216ClearedGains { get; set; }
         public long JointWitnessEscapes { get; set; }
         public long JointMultiNonlinearTried { get; set; }
+        public long JointShortlistTailSystems { get; set; }
+        public long JointShortlistTailTried { get; set; }
+        public long JointShortlistTailAccepted { get; set; }
         public long JointMultiNonlinearApplied { get; set; }
         public long JointMultiNonlinearStrictCovered { get; set; }
         public long JointMultiNonlinearPartialExploratory { get; set; }
         public long JointMultiNonlinearStillObstructed { get; set; }
+        public long JointMultiCoupledTried { get; set; }
+        public long JointMultiCoupledEvaluated { get; set; }
+        public long JointMultiCoupledKept { get; set; }
+        public long JointMultiCoupledUnobstructed { get; set; }
+        public long JointMultiCoupledRetained { get; set; }
         public long JointMultiActualInvisibleCovered { get; set; }
         public long JointMultiExactInvisibleCleared { get; set; }
         public long JointMultiHomogeneousQuiet { get; set; }

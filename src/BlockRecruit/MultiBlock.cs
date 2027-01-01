@@ -10,8 +10,17 @@ internal static partial class RankGpu
         internal static bool TryCreateMultiBlockRecruitProposal(
             int[] sourceX, int p, int[]? basisInv48, int seed,
             out int[] workX, out int[] targetBlocks, out int[] protectedExactBlocks,
-            out bool unappliedFrame, out ulong recruitedMask, out int[] windowIds)
+            out bool unappliedFrame, out ulong recruitedMask, out int[] windowIds) =>
+            TryCreateMultiBlockRecruitProposal(sourceX, p, basisInv48, seed,
+                out workX, out targetBlocks, out protectedExactBlocks, out unappliedFrame, out recruitedMask,
+                out windowIds, out _);
+
+        internal static bool TryCreateMultiBlockRecruitProposal(
+            int[] sourceX, int p, int[]? basisInv48, int seed,
+            out int[] workX, out int[] targetBlocks, out int[] protectedExactBlocks,
+            out bool unappliedFrame, out ulong recruitedMask, out int[] windowIds, out bool grouped)
         {
+            grouped = false;
             var rng = new Random(seed);
             int[] res0 = FieldResidual(sourceX, p);
             var sub = Evaluate216(sourceX, p, basisInv48, res0);
@@ -68,6 +77,17 @@ internal static partial class RankGpu
             if (!SelectRecruitTargets(baseX, p, baseRes, PrimaryTarget(sub), spansPass, rng, exactTouch,
                 out int[] targets, out int[] kept))
                 return false;
+
+            if ((seed & 1) != 0 && !spansPass &&
+                TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, targets, exactTouch, rng, strassenMode: true,
+                    out workX, out recruitedMask, out windowIds))
+            {
+                targetBlocks = targets;
+                protectedExactBlocks = RetainExactBlocks(workX, p, kept);
+                unappliedFrame = wantOrig;
+                grouped = true;
+                return true;
+            }
 
             // Score donors in the same order for either branch. Their random
             // tie-breaks precede the paired-rank edits even on full-span parents.

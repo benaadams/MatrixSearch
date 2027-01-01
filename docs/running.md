@@ -69,8 +69,9 @@ The short job measured these per-operation costs on a Ryzen 9 9950X running .NET
 | Open three paired-rank repair steps at rank 44 | 65.54 ms | 0.374 ms | 200.7 KiB |
 | Prepare, replay and score three rotated Joint passes at rank 44 | 7.57 µs | 0.20 µs | 75.75 KiB |
 | Build rank-46 Jacobian witnesses without retaining a reduction | 2.16 ms | 0.10 ms | 39.82 KiB |
+| Repair a rank-46 parent modulo 7 with coupled refinement and cached Jacobian profiles | 13.84 ms | 0.18 ms | 274.2 KiB |
 
-Run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*JointReplayBenchmarks*' '*JacobianBenchmarks*' --job short` to reproduce the final two rows. Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
+Run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*JointReplayBenchmarks*' '*JacobianBenchmarks*' '*CoupledRefinementBenchmarks*' --job short` to reproduce the final three rows. Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
 
 The [paired-rank benchmark](../benchmarks/MatrixSearch.Benchmarks/PairedDeficitBenchmarks.cs) starts with a rank-44 formula modulo 7, clears three coordinates and checks that all 216 blocks still pass activity and span. It measures three opening steps without polishing. To reproduce that row, run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*PairedDeficitBenchmarks*' --job short`.
 
@@ -152,7 +153,16 @@ To request a stop, create a file named `stop` in the run directory. Remove it be
 
 Live search uses four persistent SAT clients. Each client budgets one worker per 16 visible logical CPUs, rounded down to a minimum of one and a maximum of four. Set `MATRIX_LIVE_SAT_WORKERS` to 1, 2, 3 or 4 before launch to select a per-client limit. The solver can use fewer workers for short requests. This setting leaves process affinity unchanged.
 
-For `--live --skip-47`, set `MATRIX_LOWER_TRIAL_SCALE=2` or `4` before starting the worker to try more random starts per system. The default of `1` uses 2,048 trials per Prime fibre and 4,096 per Joint system per pass. The worker reads the setting again on resume. Signed orbit batches use their own fixed trial counts.
+For `--live --skip-47`, the worker reads these trial multipliers at startup and on resume. Each accepts `1`, `2` or `4`. A blank value leaves that setting unset.
+
+| Variable | Trial count | Default without overrides |
+| --- | --- | --- |
+| `MATRIX_LOWER_PRIME_TRIAL_SCALE` | 2,048 × multiplier per Prime fibre | 2,048 |
+| `MATRIX_LOWER_JOINT_TRIAL_SCALE` | 4,096 × multiplier per Joint system per pass | 8,192 |
+
+`MATRIX_LOWER_TRIAL_SCALE` supplies a shared multiplier for either engine without an explicit setting. For example, setting it to `2` and setting `MATRIX_LOWER_PRIME_TRIAL_SCALE=1` gives 2,048 and 8,192 trials. Runs including rank 47 use 2,048 and 4,096. Signed orbit batches have separate fixed budgets.
+
+For ordinary Joint passes, `JointShortlistTailSystems` counts systems that needed more than 24 guarded replays. `JointShortlistTailTried` counts the extra proposals and `JointShortlistTailAccepted` counts passes recovered from that group. See the [Joint search description](rank-search.md) for the separate checks on grouped replacements and coupled edits.
 
 In `status.json`, `live.scheduler.fieldTrials` reports `primePerFibre`, `jointPerSystem` and the worker totals `primeTrialsRun` and `jointTrialsRun`. Each Prime lane has 16 fibres. Joint skips systems with no terms. Divide the totals by `live.usage.elapsedSeconds` for trial rates. These counters reset on worker startup. Multiple trials can yield the same proposal, so compare retained improvements per hour and parent jobs per second as well.
 
@@ -173,7 +183,7 @@ Run this diagnostic on a saved lower-rank checkpoint after building the solution
 dotnet tools/ChecksDefect/bin/ChecksDefect.dll --shortlist-pairs results/lower/checkpoint.json 8 4096 20270101
 ```
 
-The three optional numbers specify the desired pair count, maximum planned jobs and seed. The defaults are 8, 4,096 and 20270101. Add `--cpu` to stop after helper edits and the prepared archive offer. For GPU replay, make the CUDA libraries in `bin` available on the library search path.
+The three optional numbers specify the desired pair count, maximum planned jobs and seed. The defaults are 8, 4,096 and 20270101. Add `--cpu` to stop after the helpers, coupled refinement and the prepared archive offer. GPU replay uses a fixed 4,096 trials per system per pass, independent of live worker settings. Make the CUDA libraries in `bin` available on the library search path.
 
 The diagnostic takes switched jobs from a frozen set of parents. It replays both candidates with the same job seed and separate copies of the lane. It writes JSON with pre-helper and final errors, obstruction checks, offer outcomes and archive gains. The checkpoint stays unchanged. The job limit can yield fewer pairs than requested.
 
