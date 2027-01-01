@@ -1067,7 +1067,11 @@ internal static partial class RankGpu
             int maxResRk = ComputeResidualMaxModeRank(qRes, q, out _);
             int normW = GetJacobianObstructionWitness(xfer, q, qRes).NormalWeight;
             int shearFail = EvaluateShearPanel8(xfer, q, out int firstFail);
-            var preInfo = new PrecomputedCleanInfo(cover.InvisibleErrors, nlCover, holes, maxResRk, shearFail, firstFail, normW);
+            int firstPlaneFail = -1;
+            int planeFail = shearFail == 0 ? EvaluateSecondaryPlaneCutPanel12(xfer, q, out firstPlaneFail) : 12;
+            var preInfo = new PrecomputedCleanInfo(
+                cover.InvisibleErrors, nlCover, holes, maxResRk,
+                shearFail, firstFail, normW, planeFail, firstPlaneFail);
             prepared = new(rank, origin, groupTag, q, xfer, qErr, qRes, qSub, preInfo,
                 fromMultiPrimeCrt, rescued, avgAdelicHeightMilli, fromDyadicBridge);
             return true;

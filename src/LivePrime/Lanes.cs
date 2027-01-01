@@ -139,12 +139,15 @@ internal static partial class RankGpu
             public int CleanBestMaxResidualRank { get; set; } = 17;
             public int CleanBestShearFailures { get; set; } = 9;
             public int CleanFirstFailingShear { get; set; } = -1;
+            public int CleanBestPlaneCutFailures { get; set; } = 13;
+            public int CleanFirstFailingPlaneCut { get; set; } = -1;
             public int[] CleanStructBest { get; set; } = [];
             public int CleanStructErrors { get; set; } = 4097;
             public int CleanStructTargetHoles { get; set; } = 64;
             public int CleanStructExactBlocks { get; set; }
             public int CleanStructMaxResidualRank { get; set; } = 17;
             public int CleanStructShearFailures { get; set; } = 9;
+            public int CleanStructPlaneCutFailures { get; set; } = 13;
             public int[] CleanAlt { get; set; } = [];
             public int CleanAltErrors { get; set; } = 4097;
             public int CleanAltExactBlocks { get; set; }

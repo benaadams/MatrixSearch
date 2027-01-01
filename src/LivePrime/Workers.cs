@@ -139,7 +139,10 @@ internal static partial class RankGpu
                             int maxRk = ComputeResidualMaxModeRank(bestRes, p, out _);
                             int normW = GetJacobianObstructionWitness(bestX, p, bestRes).NormalWeight;
                             int shear = EvaluateShearPanel8(bestX, p, out int firstFail);
-                            bestInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail, normW);
+                            int firstPlane = -1;
+                            int plane = shear == 0 ? EvaluateSecondaryPlaneCutPanel12(bestX, p, out firstPlane) : 12;
+                            bestInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors,
+                                holes, maxRk, shear, firstFail, normW, plane, firstPlane);
                         }
                     }
                     if (structX is { Length: > 0 } sx && sx.Length == w && structErr > 0)
@@ -154,7 +157,10 @@ internal static partial class RankGpu
                             int holes = CountTargetHoles(structRes);
                             int maxRk = ComputeResidualMaxModeRank(structRes, p, out _);
                             int shear = EvaluateShearPanel8(sx, p, out int firstFail);
-                            structInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail);
+                            int firstPlane = -1;
+                            int plane = shear == 0 ? EvaluateSecondaryPlaneCutPanel12(sx, p, out firstPlane) : 12;
+                            structInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors,
+                                holes, maxRk, shear, firstFail, PlaneCutFailures: plane, FirstFailingPlaneCut: firstPlane);
                         }
                     }
                     cleanPolishDone.Enqueue(new(item.Lane, item.BasisSnap, bestX, bestErr, bestRes, bestSub, bestInfo,

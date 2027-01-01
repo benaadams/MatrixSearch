@@ -336,4 +336,128 @@ public sealed class OpenAiTensorGeometrySearchTests
         Assert.True(LiveState.FullFeasible(liftedX, p));
         Assert.Equal(CountFieldErrors(liftedX, p), liftedErr);
     }
+
+    /// <summary>
+    /// SecondaryPlaneCutPanel12 passes 0/12 on exact rank-48 identities, inverts byte-for-byte via both
+    /// InvertCompoundPlaneCutShear and UnapplyBasisFrame(ComposeCompoundPlaneCutBasisInv48), exposes oblique
+    /// defects on 0/8-shear lower-rank clean records, and breaks 0/8-shear archive ties by lower plane-cut failures.
+    /// </summary>
+    [Fact]
+    public void SecondaryPlaneCutPanel12PassesRank48InvertsExactlyAndExposesZeroShearLowerDefects()
+    {
+        var rng = new Random(20270102);
+        foreach (int p in new[] { 7, 11, 13 })
+        {
+            int[] r48 = LoadExactRank48ModScrambled(p, rng);
+            Assert.Equal(0, LiveState.EvaluateShearPanel8(r48, p, out _));
+            Assert.Equal(0, LiveState.EvaluateSecondaryPlaneCutPanel12(r48, p, out int firstFail48));
+            Assert.Equal(-1, firstFail48);
+
+            int[] sheared = new int[r48.Length];
+            int[] scratch = new int[r48.Length];
+            int[] restored = new int[r48.Length];
+            for (int ci = 0; ci < LiveState.SecondaryPlaneCutPanel12.Length; ci++)
+            {
+                ref readonly var cut = ref LiveState.SecondaryPlaneCutPanel12[ci];
+                LiveState.ApplyCompoundPlaneCutShear(r48, sheared, scratch, p, in cut);
+                Assert.Equal(0, CountFieldErrors(sheared, p));
+
+                LiveState.InvertCompoundPlaneCutShear(sheared, restored, scratch, p, in cut);
+                Assert.True(r48.AsSpan().SequenceEqual(restored));
+
+                int[] basisInv = LiveState.ComposeCompoundPlaneCutBasisInv48(null, p, in cut);
+                int[] unapplied = LiveState.UnapplyBasisFrame(sheared, basisInv, p);
+                Assert.True(r48.AsSpan().SequenceEqual(unapplied));
+            }
+        }
+
+        // Verify a genuine 36-error R46 F7 CleanBest champion that saturates 0/8 on single-axis ShearPanel8
+        // still exposes > 0 oblique block defects on SecondaryPlaneCutPanel12.
+        const string r46F7ZeroShearCleanBase64 =
+            "AAEAAAYBAAAAAAABBQAGAQEAAAABAQAAAAABAAAAAQEBBgAAAAEAAAAAAQYAAAABAAEAAAABAAAAAAABBQAAAQEAAAABAAAA" +
+            "AAABAAAAAQAAAQAAAAYAAAAAAAEAAAAGAAAAAAEGAAAAAAAAAgABBgAAAAABAQAAAAAAAAAAAQEBBgAAAAAAAAAAAQYAAAAA" +
+            "AQYAAAEGAAAAAAAGAgABBgEAAAAAAAAAAAABAAAAAAABAAAAAAAAAAAAAQAAAAAAAAEAAAAAAAAAAAABAAAAAAAAAAAAAQAA" +
+            "AAAAAAAAAAEGAQAAAQYAAAAABgEAAAAGAAAAAAEAAAAAAAAAAAABAAEBAAABAQAAAAABAQAAAQEAAAAAAAEAAAAAAAAAAAAB" +
+            "AAAAAAAAAAAAAAAAAgYABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAABAAAAAQAABgEAAAAGAgABBgAAAAAAAAAA" +
+            "AQABAAEBAQEBBgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQMAAAEAAAAFAAAAAAAAAAAAAAAAAAABAAAAAAAAAAYAAAAA" +
+            "AAAAAAAAAQYAAAAABQAGAQAAAAAAAAAAAAAAAAEBAQEBBgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAQAB" +
+            "AAAAAAAAAAAAAAEAAAAAAAAABgAAAAYAAAAAAQAAAAEAAAAGAgAABgAAAAAAAAAAAQABAAEAAQAAAQAAAAYAAAAAAAAAAAAA" +
+            "AAAAAAAAAAAAAQMAAAAAAAAAAAAAAAABAAAABQAAAAAAAAAAAAAAAAAAAAAAAAEAAAABBgAAAQYAAAYBBQAGAQAAAAAAAAAA" +
+            "AQABAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAQABAAAAAAAAAAAAAAYAAAABAAAAAAEAAAEG" +
+            "AAAAAAAAAQAAAAAAAAAGAAAAAAAAAAAAAQEBAQEBAQEAAAAAAAEAAAAAAAAAAAAAAQAAAAAAAAAAAAAABgAGAAABAAAAAAAA" +
+            "AAAAAAAAAAAAAAAAAQAABgAAAAAAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAABAAEGAQAAAQYAAAAAAAAAAAAA" +
+            "AAEAAAYBAAAAAAAAAAAAAAAAAQAAAAEBAAAGAAAABgYAAAAAAAAAAAEGAQYAAQABAAEAAAABAAAAAAAAAAAAAAAAAQAAAAEA" +
+            "AAAGAAAABgAAAAAAAAAAAAABAAEABgAGAAAAAAEGAAAAAAAAAAAAAAAAAAAAAAEBAAAAAAAABgYAAAAAAAAAAAEGAQYAAAAA" +
+            "AAABAAAAAAAGAAAAAAAAAAEBAAIAAAAAAAMABQAAAAAAAAMAAgAAAAAAAAAGAAQAAQYAAAEGAAAAAAYAAAAAAAAAAQAAAAAA" +
+            "AAAGAAAAAAAAAAAAAAAAAAEAAQAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAYAAAAAAAAAAAYBBgEBBgAG" +
+            "AAAAAAEAAAAAAAAAAAAAAAAAAQEAAAEBAAAGBgAABgYAAAAAAAAAAAAAAAAAAQABAAAAAAAAAAAAAAABBQAGAQAAAAABAQAA" +
+            "BgAAAAYGAAAGAQYBAAYABgAAAAAAAAAAAAAAAAAAAAAAAAABBQAAAQAAAAABAAAABgAAAAYAAAAABgAGAAEAAQAAAAAAAAAA" +
+            "AAAAAAAAAAAAAAAAAgABBgAAAAABAQAAAAAAAAYGAAAGAQYBAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAICAAEAAAAA" +
+            "AAYAAwAAAAAAAAYABAAAAAAAAAAFAAEAAAAAAAAAAAAAAAEGAgABBgAAAAAAAAAAAQAAAAAAAAABAAEAAAAAAAAAAAAAAAAA" +
+            "AAAAAAAAAAAAAAABAAAAAAAAAAAAAQAAAAAAAAAGAAABBgEGBgEGAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAABAAABAQAA" +
+            "BgYAAAYGAAAAAAAAAAYABgAAAAAAAAAAAAEAAQYBBgEAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQEGAQAAAAYAAAEGAAAAAQAA" +
+            "AAAAAAEGAAAAAQAABgEAAAEAAQABAQEBAAAAAAAAAAAAAAAAAAAAAAAAAQYAAAABAAEAAQABAAEAAAAAAAAAAAAAAAAAAAAA" +
+            "AAABAAAAAQAABgAAAAEAAAABAAAABgAAAAAAAAEGAAAAAAAABgEAAAAAAAABAQEBAAAAAAAAAAAAAAAAAAAAAAAABgEAAAAA" +
+            "AAADAAAAAAAAAAAAAAAAAAEBAAIAAAAAAAYABQAAAAAAAAYABAAAAAAAAAAGAAEAAQABAAAAAAACAAAAAAAAAQAAAAEAAAAA" +
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEGAQYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQEGAQAAAAAAAAEGAAAAAAAA" +
+            "AAAAAAABAAAABgAAAAYAAAEAAQABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAYAAAABAQYBBgEGAQYAAAYAAAAAAAAAAAAAAAAA" +
+            "AAABAAAAAAAGAAAAAAAAAAEAAAAAAAAAAQAAAAEGAAAGAQYABgEAAAEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAA" +
+            "AAEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEBBgAABgEAAAYBAAABBgAAAAAAAAEAAAAAAAAABgAAAAEBAQEBAQEB" +
+            "AAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAGAAAAAAEAAQAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAQEAAAAAAAYAAAAAAAAAAQAA" +
+            "AAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAA";
+        const int sampleRank = 46;
+        const int sampleP = 7;
+        int[] baseClean = Array.ConvertAll(Convert.FromBase64String(r46F7ZeroShearCleanBase64), static b => (int)b);
+        Assert.Equal(36, CountFieldErrors(baseClean, sampleP));
+        Assert.Equal(0, LiveState.EvaluateShearPanel8(baseClean, sampleP, out _));
+        int samplePlaneFail = LiveState.EvaluateSecondaryPlaneCutPanel12(baseClean, sampleP, out int firstPc);
+        Assert.True(samplePlaneFail > 0);
+        Assert.InRange(firstPc, 0, LiveState.SecondaryPlaneCutPanel12.Length - 1);
+
+        // Verify UpdateProtectedCleanArchive breaks 0/8-shear ties in favor of lower PlaneCutFailures.
+        int[] altGauge = baseClean.ToArray();
+        altGauge[0] = altGauge[0] * 2 % sampleP;
+        for (int c = 1; c < 16; c++)
+            altGauge[c] = altGauge[c] * 2 % sampleP;
+        int inv2 = Reciprocal(2, sampleP);
+        for (int c = 0; c < 16; c++)
+            altGauge[16 + c] = altGauge[16 + c] * inv2 % sampleP;
+
+        int[] cRes = FieldResidual(baseClean, sampleP);
+        int cErr = cRes.Length - cRes.AsSpan().Count(0);
+        var cSub = LiveState.Evaluate216(baseClean, sampleP, null, cRes);
+        var cov = LiveState.ComputeNonlinearSupportCover(baseClean, sampleP, cRes);
+        int nlCov = cov.TwoLegCoverSize + cov.ColdErrors;
+        int holes = LiveState.CountTargetHoles(cRes);
+        int maxRk = LiveState.ComputeResidualMaxModeRank(cRes, sampleP, out _);
+
+        var lane = new LiveState.PrimeLane
+        {
+            Rank = sampleRank,
+            P = sampleP,
+            Origin = "test/planecut",
+            Best = baseClean,
+            Current = baseClean,
+            Errors = cErr,
+        };
+        var worseInfo = new LiveState.PrecomputedCleanInfo(
+            cov.InvisibleErrors, nlCov, holes, maxRk,
+            ShearFailures: 0, FirstFailingShear: -1, NormalWeight: 10,
+            PlaneCutFailures: Math.Max(2, samplePlaneFail), FirstFailingPlaneCut: 0);
+        var betterInfo = new LiveState.PrecomputedCleanInfo(
+            cov.InvisibleErrors, nlCov, holes, maxRk,
+            ShearFailures: 0, FirstFailingShear: -1, NormalWeight: 10,
+            PlaneCutFailures: Math.Max(0, samplePlaneFail - 1), FirstFailingPlaneCut: 0);
+
+        LiveState.UpdateProtectedCleanArchive(lane, baseClean, cErr, cRes, in cSub, isRefresh: false,
+            out bool rec1, allowCrossPrimeTransfer: false, precomputedClean: worseInfo);
+        Assert.True(rec1);
+        Assert.Equal(worseInfo.PlaneCutFailures, lane.CleanBestPlaneCutFailures);
+
+        LiveState.UpdateProtectedCleanArchive(lane, altGauge, cErr, cRes, in cSub, isRefresh: false,
+            out bool rec2, allowCrossPrimeTransfer: false, precomputedClean: betterInfo);
+        Assert.True(rec2);
+        Assert.True(lane.CleanBest.AsSpan().SequenceEqual(altGauge));
+        Assert.Equal(betterInfo.PlaneCutFailures, lane.CleanBestPlaneCutFailures);
+    }
 }

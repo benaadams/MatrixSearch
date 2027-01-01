@@ -28,6 +28,7 @@ internal static partial class RankGpu
                         inv[v] = Reciprocal(v, p);
                     int[] shearedX = new int[sourceX.Length];
                     int startSh = ((seed >> 1) & int.MaxValue) % ShearPanel8.Length;
+                    bool foundSingleShearDefect = false;
                     for (int si = 0; si < ShearPanel8.Length; si++)
                     {
                         var sh = ShearPanel8[(startSh + si) % ShearPanel8.Length];
@@ -43,6 +44,7 @@ internal static partial class RankGpu
                         }
                         if (badShearBlock < 0)
                             continue;
+                        foundSingleShearDefect = true;
 
                         int[] shearedBasis = ComposeShearBasisInv48(null, p, sh.Axis, sh.I, sh.J, sh.Sign);
                         if (TryOpenPairedAndRankSumDeficits(shearedX, p, shearedBasis, [], includeRankSums: true,
@@ -82,6 +84,70 @@ internal static partial class RankGpu
                             }
                         }
                         break;
+                    }
+
+                    // When all eight single-axis shears pass (0/8 saturation on ShearPanel8), probe the 12-cut
+                    // coupled two-shear SL_4(F_p)^3 panel SecondaryPlaneCutPanel12 to expose oblique two-mode
+                    // <2, 2, 2> block deficits and repair them under the composed inverse frame.
+                    if (!foundSingleShearDefect)
+                    {
+                        int[] scratchX = new int[sourceX.Length];
+                        int startPc = ((seed >> 4) & int.MaxValue) % SecondaryPlaneCutPanel12.Length;
+                        for (int ci = 0; ci < SecondaryPlaneCutPanel12.Length; ci++)
+                        {
+                            ref readonly var cut = ref SecondaryPlaneCutPanel12[(startPc + ci) % SecondaryPlaneCutPanel12.Length];
+                            ApplyCompoundPlaneCutShear(sourceX, shearedX, scratchX, p, in cut);
+                            int badCutBlock = -1;
+                            for (int b = 0; b < 216; b++)
+                            {
+                                if (!IsBlockClean4Law(shearedX, p, b, inv))
+                                {
+                                    badCutBlock = b;
+                                    break;
+                                }
+                            }
+                            if (badCutBlock < 0)
+                                continue;
+
+                            int[] cutBasis = ComposeCompoundPlaneCutBasisInv48(null, p, in cut);
+                            if (TryOpenPairedAndRankSumDeficits(shearedX, p, cutBasis, [], includeRankSums: true,
+                                maxOpenSteps: 14, maxPolishSteps: 24, rng, out int[] fixedCut, out ulong cutEdited))
+                            {
+                                int[] restored = new int[sourceX.Length];
+                                InvertCompoundPlaneCutShear(fixedCut, restored, scratchX, p, in cut);
+                                bool workingStillClean = FullFeasible(restored, p);
+                                for (int b = 0; workingStillClean && b < 216; b++)
+                                    if (!IsBlockClean4Law(restored, p, b, inv))
+                                        workingStillClean = false;
+                                if (workingStillClean)
+                                {
+                                    if (TryCompensatedCleanSwapPolish(restored, p, null, maxSteps: 16, rng, out int[] cutPolished))
+                                        restored = cutPolished;
+                                    int nPc = restored.Length / Width;
+                                    int wPc = Math.Min(24, nPc);
+                                    int[] pcRes = FieldResidual(restored, p);
+                                    int[] pcQuot = SelectQuotientWindow(restored, pcRes, p, wPc, rng, out _);
+                                    var pcWin = new HashSet<int>(wPc);
+                                    for (ulong bm = cutEdited; bm != 0 && pcWin.Count < Math.Min(12, wPc); bm &= bm - 1)
+                                        pcWin.Add(BitOperations.TrailingZeroCount(bm));
+                                    foreach (int t in pcQuot)
+                                    {
+                                        if (pcWin.Count >= wPc)
+                                            break;
+                                        pcWin.Add(t);
+                                    }
+                                    for (int t = 0; t < nPc && pcWin.Count < wPc; t++)
+                                        pcWin.Add(t);
+                                    workX = restored;
+                                    blockId = badCutBlock;
+                                    unappliedFrame = false;
+                                    recruitedBlockMask = 0;
+                                    windowIds = [.. pcWin];
+                                    return windowIds.Length > 0;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
 

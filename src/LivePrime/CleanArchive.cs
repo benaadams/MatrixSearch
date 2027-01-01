@@ -22,7 +22,9 @@ internal static partial class RankGpu
             int MaxResidualModeRank = -1,
             int? ShearFailures = null,
             int FirstFailingShear = -1,
-            int NormalWeight = -1);
+            int NormalWeight = -1,
+            int? PlaneCutFailures = null,
+            int FirstFailingPlaneCut = -1);
 
         // Exact GL_16(F_p)^3-invariant mode-flattening ranks r_a(E) = rk_{16x256}((T_4 - P)_{(a)}) in [0, 16]:
         // invariant under arbitrary invertible basis transformations (including ShearPanel8), with max_a r_a(E) <= R(T_4 - P).
@@ -160,6 +162,7 @@ internal static partial class RankGpu
             bool couldBeatMainStruct = holes < lane.CleanBestTargetHoles ||
                 sub216.ExactBlocks > lane.CleanBestExactBlocks ||
                 lane.CleanBestShearFailures > 0 ||
+                lane.CleanBestPlaneCutFailures > 0 ||
                 lane.CleanBestMaxResidualRank > 1;
             if (!couldBeatMainStruct)
                 return false;
@@ -181,7 +184,12 @@ internal static partial class RankGpu
             if (MayNeedCleanShearPanel(lane, errors, targetHoles, sub216.ExactBlocks, maxResRank))
             {
                 int shearFail = EvaluateShearPanel8(y, p, out int firstFail);
-                return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank, shearFail, firstFail, normWeight);
+                int firstPlaneFail = -1;
+                int planeFail = shearFail == 0
+                    ? EvaluateSecondaryPlaneCutPanel12(y, p, out firstPlaneFail)
+                    : 12;
+                return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank,
+                    shearFail, firstFail, normWeight, planeFail, firstPlaneFail);
             }
             return new(cover.InvisibleErrors, nlCover, targetHoles, maxResRank, NormalWeight: normWeight);
         }
@@ -230,6 +238,12 @@ internal static partial class RankGpu
                 : MayNeedCleanShearPanel(lane, errors, targetHoles, exactBlocks, maxResRank)
                     ? EvaluateShearPanel8(y, lane.P, out firstFailIdx)
                     : 8;
+            int firstPlaneFailIdx = precomputedClean?.FirstFailingPlaneCut ?? -1;
+            int planeCutFail = shearFail > 0
+                ? 12
+                : precomputedClean?.PlaneCutFailures is { } pcPre
+                    ? pcPre
+                    : EvaluateSecondaryPlaneCutPanel12(y, lane.P, out firstPlaneFailIdx);
             bool hadAboveCeil = lane.CleanBest.Length == w && lane.CleanBestErrors > blockCeil;
             double reward = 0;
 
@@ -238,6 +252,7 @@ internal static partial class RankGpu
                 nlCover == lane.CleanBestNonlinearCover &&
                 invErrors == lane.CleanBestInvisibleErrors &&
                 shearFail == lane.CleanBestShearFailures &&
+                planeCutFail == lane.CleanBestPlaneCutFailures &&
                 maxResRank == lane.CleanBestMaxResidualRank &&
                 exactBlocks == lane.CleanBestExactBlocks &&
                 targetHoles == lane.CleanBestTargetHoles;
@@ -247,9 +262,10 @@ internal static partial class RankGpu
                 (errors == lane.CleanBestErrors && (nlCover < lane.CleanBestNonlinearCover ||
                     (nlCover == lane.CleanBestNonlinearCover && (invErrors < lane.CleanBestInvisibleErrors ||
                         (invErrors == lane.CleanBestInvisibleErrors && (shearFail < lane.CleanBestShearFailures ||
-                            (shearFail == lane.CleanBestShearFailures && (maxResRank < lane.CleanBestMaxResidualRank ||
-                                (maxResRank == lane.CleanBestMaxResidualRank && (exactBlocks > lane.CleanBestExactBlocks ||
-                                    (exactBlocks == lane.CleanBestExactBlocks && targetHoles < lane.CleanBestTargetHoles))))))))))) ||
+                            (shearFail == lane.CleanBestShearFailures && (planeCutFail < lane.CleanBestPlaneCutFailures ||
+                                (planeCutFail == lane.CleanBestPlaneCutFailures && (maxResRank < lane.CleanBestMaxResidualRank ||
+                                    (maxResRank == lane.CleanBestMaxResidualRank && (exactBlocks > lane.CleanBestExactBlocks ||
+                                        (exactBlocks == lane.CleanBestExactBlocks && targetHoles < lane.CleanBestTargetHoles))))))))))))) ||
                 (primaryTied && !lane.CleanBest.AsSpan().SequenceEqual(y) &&
                     ComputeBalancedFactorHeight(y, lane.P) < ComputeBalancedFactorHeight(lane.CleanBest, lane.P));
 
@@ -263,12 +279,14 @@ internal static partial class RankGpu
                 int prevExact = lane.CleanBestExactBlocks;
                 int prevNlCov = lane.CleanBestNonlinearCover;
                 int prevShear = lane.CleanBestShearFailures;
+                int prevPlane = lane.CleanBestPlaneCutFailures;
                 int prevNormW = lane.CleanBestNormalWeight;
                 int prevMaxResRk = lane.CleanBestMaxResidualRank;
                 int prevStructErr = lane.CleanStructErrors;
                 int prevStructHoles = lane.CleanStructTargetHoles;
                 int prevStructExact = lane.CleanStructExactBlocks;
                 int prevStructShear = lane.CleanStructShearFailures;
+                int prevStructPlane = lane.CleanStructPlaneCutFailures;
                 int prevStructMaxRk = lane.CleanStructMaxResidualRank;
                 int prevAltErr = lane.CleanAltErrors;
                 int prevAltExact = lane.CleanAltExactBlocks;
@@ -278,6 +296,7 @@ internal static partial class RankGpu
                     errors < lane.CleanBestErrors ||
                     nlCover < lane.CleanBestNonlinearCover ||
                     shearFail < lane.CleanBestShearFailures ||
+                    planeCutFail < lane.CleanBestPlaneCutFailures ||
                     maxResRank < lane.CleanBestMaxResidualRank ||
                     exactBlocks > lane.CleanBestExactBlocks;
 
@@ -297,6 +316,8 @@ internal static partial class RankGpu
                 lane.CleanBestMaxResidualRank = maxResRank;
                 lane.CleanBestShearFailures = shearFail;
                 lane.CleanFirstFailingShear = firstFailIdx;
+                lane.CleanBestPlaneCutFailures = planeCutFail;
+                lane.CleanFirstFailingPlaneCut = firstPlaneFailIdx;
 
                 if (!isRefresh)
                 {
@@ -311,6 +332,8 @@ internal static partial class RankGpu
                         reward = 0.5;
                     if (prevShear <= 8 && shearFail < prevShear)
                         reward += 0.12 * (prevShear - shearFail);
+                    if (shearFail == 0 && prevPlane <= 12 && planeCutFail < prevPlane)
+                        reward += 0.05 * (prevPlane - planeCutFail);
                     if (prevMaxResRk <= 16 && maxResRank < prevMaxResRk)
                         reward += 0.08 * (prevMaxResRk - maxResRank);
                     if (prevNormW < 4097 && normWeight > 0 && normWeight < prevNormW)
@@ -318,8 +341,8 @@ internal static partial class RankGpu
                 }
 
                 RevalidateCleanStructBestOnPromotion(lane,
-                    prevClean, prevErr, prevHoles, prevExact, prevShear, prevMaxResRk,
-                    prevStruct, prevStructErr, prevStructHoles, prevStructExact, prevStructShear, prevStructMaxRk);
+                    prevClean, prevErr, prevHoles, prevExact, prevShear, prevPlane, prevMaxResRk,
+                    prevStruct, prevStructErr, prevStructHoles, prevStructExact, prevStructShear, prevStructPlane, prevStructMaxRk);
                 RevalidateCleanAltOnPromotion(lane,
                     prevClean, prevErr, prevNlCov, prevExact,
                     prevAlt, prevAltErr, prevAltNlCov, prevAltExact,
@@ -328,7 +351,11 @@ internal static partial class RankGpu
                 {
                     lane.OwnerState?.EnqueueCleanCpuPolish(lane, y, errors);
                     bool improvedTransferableStructure = errors == prevErr &&
-                        (shearFail < prevShear || targetHoles < prevHoles || nlCover < prevNlCov || maxResRank < prevMaxResRk);
+                        (shearFail < prevShear ||
+                         (shearFail == 0 && planeCutFail < prevPlane) ||
+                         targetHoles < prevHoles ||
+                         nlCover < prevNlCov ||
+                         maxResRank < prevMaxResRk);
                     if (allowCrossPrimeTransfer && (prevErr == 4097 || errors < prevErr || improvedTransferableStructure))
                         lane.OwnerState?.ScheduleOrRunCrossPrimeCleanTransfer(lane, y);
                 }
@@ -338,7 +365,7 @@ internal static partial class RankGpu
             }
 
             if (!lane.CleanBest.AsSpan().SequenceEqual(y) &&
-                TryConsiderCleanStructCandidate(lane, y, errors, targetHoles, exactBlocks, shearFail, maxResRank))
+                TryConsiderCleanStructCandidate(lane, y, errors, targetHoles, exactBlocks, shearFail, planeCutFail, maxResRank))
             {
                 if (!isRefresh)
                 {
@@ -460,13 +487,14 @@ internal static partial class RankGpu
         // it strictly improves wrong-target holes, 8-shear panel invariance, basis-invariant
         // residual mode-flattening rank, or exact <2, 2, 2> blocks over CleanBest.
         private static bool TryConsiderCleanStructCandidate(PrimeLane lane, int[] cand, int errors,
-            int targetHoles, int exactBlocks, int shearFailures, int maxResRank)
+            int targetHoles, int exactBlocks, int shearFailures, int planeCutFailures, int maxResRank)
         {
             int w = lane.Rank * Width;
             if (lane.CleanBest.Length != w || cand.Length != w || errors <= 0 || errors > CleanErrorCeiling(lane.Rank))
                 return false;
             bool beatsMainOnStructure = targetHoles < lane.CleanBestTargetHoles ||
                 shearFailures < lane.CleanBestShearFailures ||
+                (shearFailures == 0 && planeCutFailures < lane.CleanBestPlaneCutFailures) ||
                 maxResRank < lane.CleanBestMaxResidualRank ||
                 exactBlocks > lane.CleanBestExactBlocks;
             if (!beatsMainOnStructure)
@@ -475,9 +503,10 @@ internal static partial class RankGpu
             bool betterStruct = lane.CleanStructBest.Length != w ||
                 targetHoles < lane.CleanStructTargetHoles ||
                 (targetHoles == lane.CleanStructTargetHoles && (shearFailures < lane.CleanStructShearFailures ||
-                    (shearFailures == lane.CleanStructShearFailures && (maxResRank < lane.CleanStructMaxResidualRank ||
-                        (maxResRank == lane.CleanStructMaxResidualRank && (exactBlocks > lane.CleanStructExactBlocks ||
-                            (exactBlocks == lane.CleanStructExactBlocks && errors < lane.CleanStructErrors)))))));
+                    (shearFailures == lane.CleanStructShearFailures && (planeCutFailures < lane.CleanStructPlaneCutFailures ||
+                        (planeCutFailures == lane.CleanStructPlaneCutFailures && (maxResRank < lane.CleanStructMaxResidualRank ||
+                            (maxResRank == lane.CleanStructMaxResidualRank && (exactBlocks > lane.CleanStructExactBlocks ||
+                                (exactBlocks == lane.CleanStructExactBlocks && errors < lane.CleanStructErrors)))))))));
             if (!betterStruct)
                 return false;
 
@@ -487,6 +516,7 @@ internal static partial class RankGpu
             lane.CleanStructExactBlocks = exactBlocks;
             lane.CleanStructMaxResidualRank = maxResRank;
             lane.CleanStructShearFailures = shearFailures;
+            lane.CleanStructPlaneCutFailures = planeCutFailures;
             return true;
         }
 
@@ -500,6 +530,7 @@ internal static partial class RankGpu
             lane.CleanStructExactBlocks = 0;
             lane.CleanStructMaxResidualRank = 17;
             lane.CleanStructShearFailures = 9;
+            lane.CleanStructPlaneCutFailures = 13;
             if (lane.CleanBest.Length != w)
                 return;
 
@@ -522,7 +553,8 @@ internal static partial class RankGpu
                 int holes = CountTargetHoles(cRes);
                 int maxRk = ComputeResidualMaxModeRank(cRes, p, out _);
                 int shear = EvaluateShearPanel8(cand, p, out _);
-                TryConsiderCleanStructCandidate(lane, cand, cErr, holes, cSub.ExactBlocks, shear, maxRk);
+                int plane = shear == 0 ? EvaluateSecondaryPlaneCutPanel12(cand, p, out _) : 12;
+                TryConsiderCleanStructCandidate(lane, cand, cErr, holes, cSub.ExactBlocks, shear, plane, maxRk);
             }
 
             Consider(prevStruct);
@@ -536,8 +568,8 @@ internal static partial class RankGpu
         // Fast-path promotion revalidation reusing already-verified metrics of outgoing CleanBest, CleanStructBest, and CleanAlt
         // without repeating 8-frame shear panels or nonlinear support covers on unchanged arrays.
         private static void RevalidateCleanStructBestOnPromotion(PrimeLane lane,
-            int[] prevClean, int prevErr, int prevHoles, int prevExact, int prevShear, int prevMaxRk,
-            int[] prevStruct, int prevStructErr, int prevStructHoles, int prevStructExact, int prevStructShear, int prevStructMaxRk)
+            int[] prevClean, int prevErr, int prevHoles, int prevExact, int prevShear, int prevPlane, int prevMaxRk,
+            int[] prevStruct, int prevStructErr, int prevStructHoles, int prevStructExact, int prevStructShear, int prevStructPlane, int prevStructMaxRk)
         {
             int w = lane.Rank * Width;
             lane.CleanStructBest = [];
@@ -546,18 +578,23 @@ internal static partial class RankGpu
             lane.CleanStructExactBlocks = 0;
             lane.CleanStructMaxResidualRank = 17;
             lane.CleanStructShearFailures = 9;
+            lane.CleanStructPlaneCutFailures = 13;
             if (lane.CleanBest.Length != w)
                 return;
 
             if (prevStruct.Length == w && prevStructErr > 0 && prevStructShear <= 8 && prevStructMaxRk <= 16 &&
                 !prevStruct.AsSpan().SequenceEqual(lane.CleanBest))
             {
-                TryConsiderCleanStructCandidate(lane, prevStruct, prevStructErr, prevStructHoles, prevStructExact, prevStructShear, prevStructMaxRk);
+                TryConsiderCleanStructCandidate(
+                    lane, prevStruct, prevStructErr, prevStructHoles, prevStructExact,
+                    prevStructShear, prevStructShear == 0 && prevStructPlane <= 12 ? prevStructPlane : 12, prevStructMaxRk);
             }
             if (prevClean.Length == w && prevErr > 0 && prevShear <= 8 && prevMaxRk <= 16 &&
                 !prevClean.AsSpan().SequenceEqual(lane.CleanBest))
             {
-                TryConsiderCleanStructCandidate(lane, prevClean, prevErr, prevHoles, prevExact, prevShear, prevMaxRk);
+                TryConsiderCleanStructCandidate(
+                    lane, prevClean, prevErr, prevHoles, prevExact,
+                    prevShear, prevShear == 0 && prevPlane <= 12 ? prevPlane : 12, prevMaxRk);
             }
         }
 

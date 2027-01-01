@@ -148,11 +148,14 @@ internal static partial class RankGpu
             lane.CleanBestNormalWeight = 4097;
             lane.CleanBestShearFailures = 9;
             lane.CleanFirstFailingShear = -1;
+            lane.CleanBestPlaneCutFailures = 13;
+            lane.CleanFirstFailingPlaneCut = -1;
             lane.CleanStructBest = [];
             lane.CleanStructErrors = 4097;
             lane.CleanStructTargetHoles = 64;
             lane.CleanStructExactBlocks = 0;
             lane.CleanStructShearFailures = 9;
+            lane.CleanStructPlaneCutFailures = 13;
             lane.CleanAlt = [];
             lane.CleanAltErrors = 4097;
             lane.CleanAltExactBlocks = 0;
