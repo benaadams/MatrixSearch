@@ -16,6 +16,7 @@ internal static partial class RankGpu
 
         public sealed record PendingCertificate(string Json, string? BorderLabel = null);
         public List<PendingCertificate> PendingCertificates { get; set; } = [];
+        public List<PendingCertificate> RejectedCertificates { get; set; } = [];
         private bool deferCertificateFlush;
 
         public long[] DegreeVisits { get; set; } = new long[2];
@@ -29,6 +30,7 @@ internal static partial class RankGpu
             BinaryVariants,
             ReconstructionTrials,
             Certificates,
+            RejectedCertificates = RejectedCertificates.Count,
             BorderTrials,
             BorderProofs,
             border = Border.Select(f => f == null ? null : LiveBorder.Summary(f))
@@ -182,19 +184,27 @@ internal static partial class RankGpu
             while (PendingCertificates.Count > 0)
             {
                 var entry = PendingCertificates[0];
+                string? extractedJson = null;
+                int rank = 0;
+                bool rational = false;
+                string tag = "";
+                try
+                {
+                    if (entry.BorderLabel != null)
+                        extractedJson = LiveReconstruction.ValidateBorderCertificateJson(entry.Json, entry.BorderLabel);
+                    else
+                        LiveReconstruction.ValidateCertificateJson(entry.Json, out rank, out rational, out tag);
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException or ArgumentNullException)
+                {
+                    RejectedCertificates.Add(entry);
+                    PendingCertificates.RemoveAt(0);
+                    throw new InvalidDataException("Rejected invalid pending certificate before publication.", ex);
+                }
+
+                // Publication failures leave the validated entry queued for the next drain.
                 if (entry.BorderLabel is { } label)
                 {
-                    string? extractedJson;
-                    try
-                    {
-                        LiveReconstruction.ValidateBorderCertificateJson(entry.Json, out extractedJson);
-                    }
-                    catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException)
-                    {
-                        PendingCertificates.RemoveAt(0);
-                        throw new InvalidDataException($"Rejected invalid pending border certificate '{label}'.", ex);
-                    }
-
                     string folder = Path.Combine(directory, "certificates", "formal");
                     Directory.CreateDirectory(folder);
                     string path = Path.Combine(folder, label + ".json");
@@ -206,24 +216,11 @@ internal static partial class RankGpu
                         PendingCertificates[0] = new(extractedJson, null);
                         continue;
                     }
-                    PendingCertificates.RemoveAt(0);
-                    continue;
                 }
-
-                int rank;
-                bool rational;
-                string tag;
-                try
+                else
                 {
-                    LiveReconstruction.ValidateCertificateJson(entry.Json, out rank, out rational, out tag);
+                    PublishValidatedCertificate(entry.Json, rank, rational, tag);
                 }
-                catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException)
-                {
-                    PendingCertificates.RemoveAt(0);
-                    throw new InvalidDataException("Rejected invalid pending certificate before publication.", ex);
-                }
-
-                PublishValidatedCertificate(entry.Json, rank, rational, tag);
                 PendingCertificates.RemoveAt(0);
             }
         }
@@ -236,9 +233,10 @@ internal static partial class RankGpu
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, $"improvement-{rank}.json");
             File.WriteAllText(path + ".tmp", json);
-            File.Move(path + ".tmp", path, true);
             if (rational)
-                DyadicGpuSearch.Verify(folder);
+                IndependentVerifier.VerifyAndPublishRational(path);
+            else
+                File.Move(path + ".tmp", path, true);
             Certificates[tag] = rank;
             Console.WriteLine($"Verified {tag} formula of rank {rank} saved in {path}");
         }

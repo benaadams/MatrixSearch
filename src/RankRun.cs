@@ -120,6 +120,7 @@ internal static partial class RankGpu
             started = DateTime.UtcNow;
             trial = request.SymmetrySeconds > 0 && verifiedRank == null ? new(started, request.SymmetrySeconds) : null;
             minutes = request.DeadlineUtc is DateTime until ? Math.Max(0, (until - started).TotalMinutes) : request.Minutes;
+            int rejectedAtStart = live?.RejectedCertificates.Count ?? 0;
 
             try
             {
@@ -211,7 +212,9 @@ internal static partial class RankGpu
                     {
                         // Preserve the primary round exception below after persisting any verified proofs.
                     }
-                    if (promotedOnFault || verifiedRank != beforeVerified || live.PendingWorkerHits.Count > 0 || live.PendingCertificates.Count > 0 || live.Walk.Pending.Count > 0)
+                    // Persist quarantine even when rejecting the last entry emptied the retry queue.
+                    if (promotedOnFault || verifiedRank != beforeVerified || live.RejectedCertificates.Count != rejectedAtStart ||
+                        live.PendingWorkerHits.Count > 0 || live.PendingCertificates.Count > 0 || live.Walk.Pending.Count > 0)
                     {
                         try
                         {

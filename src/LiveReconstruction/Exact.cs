@@ -46,41 +46,22 @@ internal static partial class LiveReconstruction
     internal static double[] ReadIdentity(byte[] bytes, int rank)
     {
         using var file = JsonDocument.Parse(bytes);
-        var root = file.RootElement;
-        var terms = root.GetProperty("Terms");
-        if (root.GetProperty("Side").GetInt32() != 4 || terms.GetArrayLength() != rank ||
-            root.TryGetProperty("Radicand", out _) || root.TryGetProperty("Kind", out _) ||
-            root.TryGetProperty("Field", out var field) && field.GetString() != "Q")
+        var factors = ParseCertificate(file.RootElement, out int actualRank, out bool rational, out _);
+        if (!rational || actualRank != rank)
             throw new InvalidDataException("Expected an ordinary rational 4x4 identity");
-        var factors = new Number[rank * 48];
-        int pos = 0;
-        foreach (var term in terms.EnumerateArray())
-            foreach (string name in new[] { "U", "V", "W" })
-            {
-                var vector = term.GetProperty(name);
-                if (vector.GetArrayLength() != 16)
-                    throw new InvalidDataException("Invalid formula vector");
-                foreach (var entry in vector.EnumerateArray())
-                {
-                    string[] parts = entry.GetString()!.Split('/');
-                    BigInteger d = 1;
-                    if (parts.Length > 2 || !BigInteger.TryParse(parts[0], CultureInfo.InvariantCulture, out var n) ||
-                        parts.Length == 2 && !BigInteger.TryParse(parts[1], CultureInfo.InvariantCulture, out d) || d.Sign <= 0)
-                        throw new InvalidDataException("Invalid rational coefficient");
-                    factors[pos++] = Number.Create(n, 0, d);
-                }
-            }
-        if (!Exact(factors, 0))
-            throw new InvalidDataException("Invalid exact identity");
         return Array.ConvertAll(factors, x => (double)x.Value.A / (double)x.Den);
     }
 
     internal static void ValidateCertificateJson(string json, out int rank, out bool rational, out string tag)
     {
         using var file = JsonDocument.Parse(json);
-        var root = file.RootElement;
+        ParseCertificate(file.RootElement, out rank, out rational, out tag);
+    }
+
+    private static Number[] ParseCertificate(JsonElement root, out int rank, out bool rational, out string tag)
+    {
         if (root.ValueKind != JsonValueKind.Object || root.GetProperty("Side").GetInt32() != 4 ||
-            root.TryGetProperty("Kind", out _))
+            root.TryGetProperty("Kind", out _) || root.TryGetProperty("Grid", out _))
         {
             throw new InvalidDataException("Invalid 4x4 certificate header");
         }
@@ -142,45 +123,48 @@ internal static partial class LiveReconstruction
         }
         if (!Exact(factors, d))
             throw new InvalidDataException($"Invalid exact {tag} certificate identity");
-
-        static (BigInteger Num, BigInteger Den) ParseFractionElement(JsonElement element)
-        {
-            if (element.ValueKind == JsonValueKind.Number)
-            {
-                if (!BigInteger.TryParse(element.GetRawText(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var intVal))
-                    throw new InvalidDataException("Invalid integer certificate coefficient");
-                return (intVal, BigInteger.One);
-            }
-            if (element.ValueKind != JsonValueKind.String)
-                throw new InvalidDataException("Invalid certificate coefficient token");
-            string[] parts = (element.GetString() ?? throw new InvalidDataException("Null coefficient")).Split('/');
-            BigInteger den = BigInteger.One;
-            if (parts.Length is < 1 or > 2 ||
-                !BigInteger.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var num) ||
-                (parts.Length == 2 && !BigInteger.TryParse(parts[1], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out den)) ||
-                den.Sign <= 0)
-            {
-                throw new InvalidDataException("Invalid rational certificate coefficient");
-            }
-            return (num, den);
-        }
+        return factors;
     }
 
-    internal static void ValidateBorderCertificateJson(string json, out string? extractedJson)
+    internal static (BigInteger Num, BigInteger Den) ParseFractionElement(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Number)
+        {
+            if (!BigInteger.TryParse(element.GetRawText(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var intVal))
+                throw new InvalidDataException("Invalid integer certificate coefficient");
+            return (intVal, BigInteger.One);
+        }
+        if (element.ValueKind != JsonValueKind.String)
+            throw new InvalidDataException("Invalid certificate coefficient token");
+        string[] parts = (element.GetString() ?? throw new InvalidDataException("Null coefficient")).Split('/');
+        BigInteger den = BigInteger.One;
+        if (parts.Length is < 1 or > 2 ||
+            !BigInteger.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var num) ||
+            (parts.Length == 2 && !BigInteger.TryParse(parts[1], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out den)) ||
+            den.Sign <= 0)
+        {
+            throw new InvalidDataException("Invalid rational certificate coefficient");
+        }
+        return (num, den);
+    }
+
+    internal static string? ValidateBorderCertificateJson(string json, string label)
     {
         using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("Extraction", out var exact))
-            throw new InvalidDataException("Invalid formal border certificate");
-        if (exact.ValueKind == JsonValueKind.Object)
-        {
-            string raw = exact.GetRawText();
-            ValidateCertificateJson(raw, out _, out _, out _);
-            extractedJson = raw;
-        }
-        else
-        {
-            extractedJson = null;
-        }
+        var root = doc.RootElement;
+        var (rank, degree) = LiveBorder.ValidateCertificateJson(root);
+        int separator = label.IndexOf('-');
+        if (separator < 0 || label[..separator] is not ("border" or "family" or "expansion" or "track" or "poles") ||
+            label[separator..] != FormattableString.Invariant($"-{rank}-{degree}"))
+            throw new InvalidDataException("Formal certificate label does not match the rank and degree");
+
+        var exact = root.GetProperty("Extraction");
+        if (exact.ValueKind == JsonValueKind.Null)
+            return null;
+        ParseCertificate(exact, out int extractedRank, out bool rational, out _);
+        if (!rational || extractedRank > rank)
+            throw new InvalidDataException("Invalid ordinary extraction from a formal certificate");
+        return exact.GetRawText();
     }
 
     // Clear denominators one product at a time, then lift each product to

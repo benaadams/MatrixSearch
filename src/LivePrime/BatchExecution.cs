@@ -378,7 +378,9 @@ internal static partial class RankGpu
             if ((PrimeDispatches & 63) < 16)
                 TryScheduleNeglectedCleanPolish();
             CollectTightLoopStep(finish: false);
-            if (PendingWorkerHits.Count == 0 && count >= 16 && (PrimeDispatches & 127) < 16 && tightLoopWork == null)
+            // A deferred proof can remain queued for the rest of the lower-rank search.
+            if (count >= 16 && (PrimeDispatches & 127) < 16 && tightLoopWork == null &&
+                !HasEligibleWorkerHit(ceiling > 0 ? ceiling : liveLiftCeiling))
             {
                 var tightLane = PrimeLanes
                     .Where(l => l.Rank <= rank && (Skip47 || (rank - l.Rank) % 2 == 0) && l.P is 7 or 11 &&

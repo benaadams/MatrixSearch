@@ -214,38 +214,68 @@ internal static partial class RankGpu
 
         internal double SaveBeam(BeamResult result, Queue<LiveWalk.Hit> pending)
         {
-            long before = NewEndpoints;
-            var state = result.State;
+            // The worker result stays unchanged until the whole slice commits.
+            var state = result.State with { };
+            var exits = new (int[] Factors, int Id, bool Added)[result.Exits.Length];
             using var tx = db!.BeginTransaction();
-            foreach (var exit in result.Exits)
+            int firstNewNode = Nodes.Count;
+            long archived = Archived[47], reentries = Reentries;
+            try
             {
-                long to = ClassOf(exit.Terms, pending);
-                using var save = Query("INSERT OR IGNORE INTO beam_paths VALUES($p0,$p1,$p2,$p3)",
-                    state.Root, to, state.Depth, JsonSerializer.Serialize(exit.Steps));
-                int inserted = save.ExecuteNonQuery();
-                state.Witnesses += inserted;
-                if (exit.Pairs > 0)
-                    state.PairedWitnesses += inserted;
-                if (exit.Triples > 0)
-                    state.TripleWitnesses += inserted;
-                if (exit.Quads > 0)
-                    state.QuadWitnesses += inserted;
+                for (int i = 0; i < exits.Length; i++)
+                {
+                    var exit = result.Exits[i];
+                    // Resolve only appends nodes at rank 47, so rollback never needs to restore a recycled slot.
+                    if (exit.Terms.Length != 47)
+                        throw new InvalidDataException("Invalid beam exit rank");
+                    int[] factors = RankBinary.Expand(exit.Terms);
+                    int id = Resolve(factors, -1, out bool added);
+                    exits[i] = (factors, id, added);
+                    if (added)
+                        state.Endpoints++;
+                    using var save = Query("INSERT OR IGNORE INTO beam_paths VALUES($p0,$p1,$p2,$p3)",
+                        state.Root, Nodes[id].Key, state.Depth, JsonSerializer.Serialize(exit.Steps));
+                    int inserted = save.ExecuteNonQuery();
+                    state.Witnesses += inserted;
+                    if (exit.Pairs > 0)
+                        state.PairedWitnesses += inserted;
+                    if (exit.Triples > 0)
+                        state.TripleWitnesses += inserted;
+                    if (exit.Quads > 0)
+                        state.QuadWitnesses += inserted;
+                }
+                if (beam!.Depth == 0)
+                    CommitBeamStart(state);
+                else if (state.Selections > 0 && exits.Length > 0 && state.Destinations < 5)
+                    RefreshBeamRoot(state);
+                if (state.Depth == 32 || state.Frontier.Length == 0)
+                {
+                    state.Depth = 0;
+                    state.Frontier = [];
+                    state.Home = [];
+                }
+                WriteBeam(state);
+                tx.Commit();
             }
-            if (beam!.Depth == 0)
-                CommitBeamStart(state);
-            else if (state.Selections > 0 && result.Exits.Length > 0 && state.Destinations < 5)
-                RefreshBeamRoot(state);
-            state.Endpoints += NewEndpoints - before;
-            if (state.Depth == 32 || state.Frontier.Length == 0)
+            catch
             {
-                state.Depth = 0;
-                state.Frontier = [];
-                state.Home = [];
+                Archived[47] = archived;
+                Reentries = reentries;
+                // Drop cached keys for vertices that SQLite rolls back with the paths.
+                for (int i = Nodes.Count - 1; i >= firstNewNode; i--)
+                {
+                    Unindex(i);
+                    Nodes.RemoveAt(i);
+                }
+                throw;
             }
-            WriteBeam(state);
-            tx.Commit();
             beam = state;
-            return 2 * (NewEndpoints - before);
+            foreach (var exit in exits)
+            {
+                if (ObserveResolved(-1, exit.Id, exit.Added, true))
+                    pending.Enqueue(new(2, 1, exit.Factors));
+            }
+            return 2 * (state.Endpoints - result.State.Endpoints);
         }
 
         private void WriteBeam(BeamState state)
@@ -265,8 +295,19 @@ internal static partial class RankGpu
             double reward = 0;
             if (beamTask is { } task)
             {
+                BeamResult result;
+                try
+                {
+                    result = task.GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    beamTask = null;
+                    throw;
+                }
+                // A failed write leaves the completed task available for the shutdown drain.
+                reward = SaveBeam(result, pending);
                 beamTask = null;
-                reward = SaveBeam(task.GetAwaiter().GetResult(), pending);
             }
             if (!finish && round >= nextBeam)
             {

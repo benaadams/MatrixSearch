@@ -646,7 +646,7 @@ internal static partial class RankGpu
         internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunPrimeBatch(int slot, int rank, int seed,
             int batchCount = 16, int trials = 2048, Action? beforeLaunch = null, int ceiling = 0)
         {
-            CollectPrimeWorkers(finish: false);
+            CollectPrimeWorkers(finish: false, ceiling: ceiling);
             // Under --skip-47 all field dispatches use slot 1; keep a 3-deep lane-disjoint post-processing
             // pipeline so consecutive Prime rounds overlap CPU ProcessPrimeSlots with the next CUDA kernel.
             // Keep earned batch rewards parked in pendingPrimeReward until a normal return so a Lift I/O fault
@@ -811,7 +811,7 @@ internal static partial class RankGpu
             return true;
         }
 
-        private void FinishPendingPrime()
+        private void FinishPendingPrime(int ceiling)
         {
             List<Exception>? batchErrors = null;
             for (int slot = 0; slot < 2; slot++)
@@ -820,7 +820,7 @@ internal static partial class RankGpu
                 {
                     try
                     {
-                        _ = FinishPrimeBatch(pending, retainAllInQueue: true);
+                        _ = FinishPrimeBatch(pending, retainAllInQueue: true, ceiling: ceiling);
                     }
                     catch (Exception ex)
                     {

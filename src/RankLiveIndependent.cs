@@ -630,7 +630,7 @@ internal static partial class RankGpu
             stagedSigned = Task.Run(() => BuildPreparedSignedBatch(plan));
         }
 
-        internal void CollectPendingSigned(bool finish)
+        internal void CollectPendingSigned(bool finish, int ceiling = 0)
         {
             if (pendingSigned is not { } pending || (!finish && !pending.GpuWork.Work.IsCompleted))
                 return;
@@ -639,7 +639,7 @@ internal static partial class RankGpu
             if (pending.Workspaces != null)
                 Interlocked.Exchange(ref spareSignedWorkspaces, pending.Workspaces);
             Phases.Add(SignedEngine, Phases.Process, pending.GpuWork.ProcessMs);
-            _ = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results, retainAllInQueue: true);
+            _ = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results, retainAllInQueue: true, ceiling: ceiling);
         }
 
         private (int[]? Hit, double Reward) CommitSignedBatchResults(
@@ -721,7 +721,7 @@ internal static partial class RankGpu
         internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunSignedBatch(int seed, int pairs = 6,
             int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null, int ceiling = 0)
         {
-            CollectPendingSigned(finish: true);
+            CollectPendingSigned(finish: true, ceiling: ceiling);
             if (TakeWorkerProof(ceiling) is { } priorHit)
                 return (priorHit, 0, ClaimPendingSignedReward());
             if (stagedSigned is { } task)
@@ -743,7 +743,7 @@ internal static partial class RankGpu
         internal (int[]? Hit, double Ms, double Reward) SignedAndTiedBatchStep(int seed, int pairs = 4,
             int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null, bool asyncPostProcess = false, int ceiling = 0)
         {
-            CollectPendingSigned(finish: true);
+            CollectPendingSigned(finish: true, ceiling: ceiling);
             long syncStart = Phases.Mark();
             var plan = PlanSignedJobsReadOnly(seed, pairs, signedTrials, tiedTrials);
             var prepared = BuildPreparedSignedBatch(plan);

@@ -216,7 +216,14 @@ internal static class IndependentVerifier
         return (side, ParseTerms(schemeEl.GetProperty("Terms")));
     }
 
-    internal static void VerifyDyadicGpu(string directory)
+    internal static void VerifyDyadicGpu(string directory) => VerifyDyadicGpu(directory, null);
+
+    // Read the staged bytes under their final manifest name. Leave the prior
+    // identity untouched if any formula or the corruption check fails.
+    internal static void VerifyAndPublishRational(string path) =>
+        VerifyDyadicGpu(Path.GetDirectoryName(path)!, path);
+
+    private static void VerifyDyadicGpu(string directory, string? stagedIdentity)
     {
         long started = Stopwatch.GetTimestamp();
         var hashes = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -226,21 +233,25 @@ internal static class IndependentVerifier
         string[] paths = Directory.Exists(directory)
             ? Directory.GetFiles(directory, "*.json").Order(StringComparer.Ordinal).ToArray()
             : [];
+        if (stagedIdentity != null && !paths.Contains(stagedIdentity, StringComparer.Ordinal))
+            paths = [.. paths, stagedIdentity];
         foreach (string path in paths)
         {
             string name = Path.GetFileName(path);
-            if (name is not ("initial.json" or "best.json" or "audit.json" or "best-witness.json" or "seed-witness.json") &&
+            if (path != stagedIdentity && name is not ("initial.json" or "best.json" or "audit.json" or "best-witness.json" or "seed-witness.json") &&
                 !name.StartsWith("improvement-", StringComparison.Ordinal))
             {
                 continue;
             }
 
-            byte[] data = File.ReadAllBytes(path);
+            byte[] data = File.ReadAllBytes(path == stagedIdentity ? path + ".tmp" : path);
             hashes[name] = Convert.ToHexStringLower(SHA256.HashData(data));
             using var doc = JsonDocument.Parse(data);
             JsonElement root = doc.RootElement;
             if (root.TryGetProperty("Grid", out JsonElement gridEl))
             {
+                if (path == stagedIdentity)
+                    throw new InvalidDataException("Expected an ordinary rational formula.");
                 if (gridEl.GetInt32() != 512)
                     throw new InvalidDataException("Unsupported witness grid.");
                 JsonElement bounds = root.GetProperty("Bounds");
@@ -306,6 +317,8 @@ internal static class IndependentVerifier
         string target = Path.Combine(directory, "independent-verification.json");
         string temporary = target + ".tmp";
         File.WriteAllText(temporary, JsonSerializer.Serialize(result, Program.Json));
+        if (stagedIdentity != null)
+            File.Move(stagedIdentity + ".tmp", stagedIdentity, overwrite: true);
         File.Move(temporary, target, overwrite: true);
         Console.WriteLine($"Independent Fraction verification passed: {checkedCount} formulas; corrupted coefficient rejected");
 

@@ -177,39 +177,39 @@ internal static partial class RankGpu
             pendingSignedReward = 0;
         }
 
-        internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null)
+        internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null, int ceiling = 0)
         {
             bool drainCpu = drainBackgroundCpu ?? finish;
             List<Exception>? drainExceptions = null;
             // A batch still on the thread pool is committed before anything freezes the state.
             if (finish)
             {
-                DrainStep(this, static s =>
+                DrainStep((live: this, ceiling), static s =>
                 {
                     try
                     {
-                        s.FinishPendingPrime();
+                        s.live.FinishPendingPrime(s.ceiling);
                     }
                     finally
                     {
-                        s.FlushPendingPrimeReward();
+                        s.live.FlushPendingPrimeReward();
                     }
                 }, ref drainExceptions);
-                DrainStep(this, static s =>
+                DrainStep((live: this, ceiling), static s =>
                 {
                     try
                     {
-                        s.CollectPendingSigned(finish: true);
+                        s.live.CollectPendingSigned(finish: true, ceiling: s.ceiling);
                     }
                     finally
                     {
-                        s.FlushPendingSignedReward();
+                        s.live.FlushPendingSignedReward();
                     }
                 }, ref drainExceptions);
             }
             else
             {
-                DrainStep(this, static s => s.CollectPendingSigned(finish: false), ref drainExceptions);
+                DrainStep((live: this, ceiling), static s => s.live.CollectPendingSigned(finish: false, ceiling: s.ceiling), ref drainExceptions);
             }
             if (!drainCpu)
             {
@@ -247,7 +247,7 @@ internal static partial class RankGpu
             FlushPendingSignedReward();
             RethrowDrainExceptions(drainExceptions);
 
-            static void DrainStep(LiveState self, Action<LiveState> step, ref List<Exception>? errors)
+            static void DrainStep<T>(T self, Action<T> step, ref List<Exception>? errors)
             {
                 try
                 {
@@ -268,21 +268,21 @@ internal static partial class RankGpu
                     throw new AggregateException(errors);
             }
         }
+
+        private bool HasEligibleWorkerHit(int ceiling, bool rawOnly = false)
+        {
+            foreach (var hit in PendingWorkerHits)
+            {
+                if (hit.Factors.Length < ceiling * Width && (!rawOnly || hit.P != 0))
+                    return true;
+            }
+            return false;
+        }
+
         private int[]? ProcessPendingWorkerHits(int ceiling, bool popLowestVerified)
         {
-            if (PendingWorkerHits.Count == 0)
-                return null;
             int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
-            bool anyEligible = false;
-            foreach (var h in PendingWorkerHits)
-            {
-                if (h.Factors.Length < effCeiling * Width && (popLowestVerified || h.P != 0))
-                {
-                    anyEligible = true;
-                    break;
-                }
-            }
-            if (!anyEligible)
+            if (!HasEligibleWorkerHit(effCeiling, rawOnly: !popLowestVerified))
                 return null;
 
             var snapshot = new List<WorkerHit>(PendingWorkerHits.Count);
@@ -774,7 +774,7 @@ internal static partial class RankGpu
         internal int[]? Collect(int slot, int round, List<Candidate> candidates, bool finish, int ceiling = 0)
         {
             int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
-            CollectPrimeWorkers(finish);
+            CollectPrimeWorkers(finish, ceiling: effCeiling);
             if (TakeWorkerProof(effCeiling) is { } workerHit)
                 return workerHit;
             if (CollectLoops(finish, ceiling: effCeiling) is { } loopHit)
