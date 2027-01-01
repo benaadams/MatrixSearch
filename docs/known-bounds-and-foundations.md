@@ -100,7 +100,7 @@ $$
 
 Taking $r=s$ shows that the other two factors have rank **at least** $d_r$. If all three rank sums equal 64, summing the nonnegative differences forces equality term by term. We call this case *saturated*. The same equality follows in a [factored loop layout](theorems/partial-61-monomial-identities-and-signed-orbit-obstructions.md#3-orbit-block-decoupling-of-factored-saturated-loop-equations) that explicitly caps each factor rank at $d_r$.
 
-Even two tight rank sums leave the third free to exceed 64. See the [exact example with sums 64, 64 and 65](theorems/partial-saturation.md).
+Even two tight rank sums leave the third free to exceed 64. See the [exact example with sums 64, 64 and 65](theorems/partial-saturation.md). By classical rank-one matrix perturbation linear algebra, modifying $\Psi_a(P)$ by a rank-one update $\Delta \Psi_a = x y^T$ can strictly increase $\mathrm{rk}(\Psi_a(P))$ only when $\mathrm{supp}(x)$ intersects the left-nullspace row support $\mathrm{supp}\bigl(\ker \Psi_a(P)^T\bigr)$ and $\mathrm{supp}(y)$ intersects the right-nullspace column support $\mathrm{supp}\bigl(\ker \Psi_a(P)\bigr)$ simultaneously.
 
 ---
 

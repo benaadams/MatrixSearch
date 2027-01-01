@@ -257,4 +257,83 @@ public sealed class OpenAiTensorGeometrySearchTests
         Assert.NotEmpty(scaled.Lanes[4].Deleted);
         Assert.Equal(1L, scaled.Lanes[4].Admissions);
     }
+
+    /// <summary>
+    /// ComputeCrossFlatteningNullspaceMasks matches CrossFlatteningRanks, certifies that single-coordinate tensor
+    /// perturbations outside LeftRowMask x RightColMask cannot raise rk(Psi_a), and enables TryLiftCrossFlatteningFloor
+    /// to lift cross-flattening rank even when all 64 diagonal target monomials are already satisfied (zero target holes).
+    /// </summary>
+    [Fact]
+    public void CrossFlatteningNullspaceMasksCertifyRankOnePerturbationSupportAndLiftZeroHoleCandidate()
+    {
+        // Load R40 F11 frontier clean record, which reproduces all 64 target monomials (0 target holes)
+        // while still having min_a rk(Psi_a) == 60 < 64 due to off-target errors.
+        const int rank = 40;
+        const int p = 11;
+        int[] baseX = LoadFrontierCleanFixture(rank, p);
+        int[] baseRes = FieldResidual(baseX, p);
+        Assert.Equal(0, LiveState.CountTargetHoles(baseRes));
+
+        int[] expectedCf = LiveState.CrossFlatteningRanks(baseX, p, baseRes);
+        Span<int> ranks3 = stackalloc int[3];
+        Span<ulong> left3 = stackalloc ulong[3];
+        Span<ulong> right3 = stackalloc ulong[3];
+        LiveState.ComputeCrossFlatteningNullspaceMasks(baseX, p, baseRes, ranks3, left3, right3);
+        for (int a = 0; a < 3; a++)
+        {
+            Assert.Equal(expectedCf[a], ranks3[a]);
+            Assert.Equal(ranks3[a] == 64, left3[a] == 0UL);
+            Assert.Equal(ranks3[a] == 64, right3[a] == 0UL);
+        }
+
+        int minCf = Math.Min(ranks3[0], Math.Min(ranks3[1], ranks3[2]));
+        Assert.True(minCf < 64);
+        int defAxis = ranks3[0] == minCf ? 0 : (ranks3[1] == minCf ? 1 : 2);
+        ulong lMask = left3[defAxis], rMask = right3[defAxis];
+        Assert.NotEqual(0UL, lMask);
+        Assert.NotEqual(0UL, rMask);
+
+        // Verify CrossMap4096 and CrossInvMap4096 are exact mutual inverses and that NO single-cell residual
+        // perturbation outside lMask x rMask can increase rk(Psi_defAxis), whereas at least one inside lMask x rMask does!
+        var fwd = LiveState.CrossMap4096[defAxis];
+        var inv = LiveState.CrossInvMap4096[defAxis];
+        int[] testRes = baseRes.ToArray();
+        int outsideTested = 0, insideLifted = 0;
+        for (int u = 0; u < 4096; u++)
+        {
+            int flat = fwd[u];
+            Assert.Equal(u, inv[flat]);
+            int r64 = flat >> 6, c64 = flat & 63;
+            bool inNullRect = ((lMask >> r64) & 1UL) != 0 && ((rMask >> c64) & 1UL) != 0;
+            if (!inNullRect && (u % 17) != 0)
+                continue;
+
+            int saved = testRes[u];
+            testRes[u] = Mod(saved - 1, p); // corresponds to P_u += 1 (mod p)
+            int rkAfter = LiveState.CrossFlatteningRanks(baseX, p, testRes)[defAxis];
+            testRes[u] = saved;
+
+            if (!inNullRect)
+            {
+                outsideTested++;
+                Assert.True(rkAfter <= ranks3[defAxis]);
+            }
+            else if (rkAfter > ranks3[defAxis])
+            {
+                insideLifted++;
+            }
+        }
+        Assert.True(outsideTested > 100);
+        Assert.True(insideLifted > 0);
+
+        // Verify TryLiftCrossFlatteningFloor lifts min_a rk(Psi_a) on this 0-target-hole candidate
+        // (where missingCount == 0 previously returned false unconditionally!).
+        bool lifted = LiveState.TryLiftCrossFlatteningFloor(
+            baseX, p, minCf + 1, new Random(20270101),
+            out int[] liftedX, out int liftedErr, out int liftedMinRk);
+        Assert.True(lifted);
+        Assert.True(liftedMinRk >= minCf + 1);
+        Assert.True(LiveState.FullFeasible(liftedX, p));
+        Assert.Equal(CountFieldErrors(liftedX, p), liftedErr);
+    }
 }

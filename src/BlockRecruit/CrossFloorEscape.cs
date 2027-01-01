@@ -1,3 +1,5 @@
+using System.Numerics;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -8,11 +10,11 @@ internal static partial class RankGpu
             return Math.Min(cf[0], Math.Min(cf[1], cf[2]));
         }
 
-        // Escapes partial-monomial-identity cross-flattening traps (where ||T_4 - P||_0 == 64 - min_a rk(Psi_a(P))
-        // with zero off-target errors, so every single-leg or rank-1-fixed two-leg edit either stalls min_a rk(Psi_a)
-        // or adds collateral off-target terms that unguarded L_0 passes immediately collapse back).
-        // Applies 1-2 minimum-spill three-leg target-monomial lifts across all three modes simultaneously to force
-        // min_a rk(Psi_a) >= targetMinCrossRank, followed by cross-rank-guarded single-coordinate cleanup.
+        // Escapes partial-monomial-identity and zero-hole cross-flattening traps (where ||T_4 - P||_0 >= 64 - min_a rk(Psi_a(P)))
+        // by computing the exact 64x64 left/right nullspace support masks (ker(Psi_a^T), ker(Psi_a)) via full Gauss-Jordan RREF
+        // and prioritizing missing diagonal target monomials—or off-diagonal nullspace cells via CrossInvMap4096 when diagonal
+        // targets stall or all 64 target monomials are already satisfied—that lie directly inside LeftRowMask[a] x RightColMask[a]
+        // on bottleneck modes, followed by cross-rank-guarded single-coordinate cleanup.
         internal static bool TryLiftCrossFlatteningFloor(
             int[] baseX, int p, int targetMinCrossRank, Random rng,
             out int[] liftedX, out int liftedErrors, out int liftedMinCrossRank)
@@ -26,7 +28,11 @@ internal static partial class RankGpu
             int rank = baseX.Length / Width;
             int[] workRes = FieldResidual(baseX, p);
             int curErr = workRes.Length - workRes.AsSpan().Count(0);
-            int curMinCf = MinCrossFlatteningRank(baseX, p, workRes);
+            Span<int> cfRanks = stackalloc int[3];
+            Span<ulong> leftMasks = stackalloc ulong[3];
+            Span<ulong> rightMasks = stackalloc ulong[3];
+            ComputeCrossFlatteningNullspaceMasks(baseX, p, workRes, cfRanks, leftMasks, rightMasks);
+            int curMinCf = Math.Min(cfRanks[0], Math.Min(cfRanks[1], cfRanks[2]));
             if (curMinCf >= targetMinCrossRank)
             {
                 if (!FullFeasible(baseX, p))
@@ -37,22 +43,12 @@ internal static partial class RankGpu
                 return true;
             }
 
-            InlineBuf64<int> missingTargets = default;
-            int missingCount = 0;
+            InlineBuf64<int> diagTargets = default;
+            int diagCount = 0;
             for (int i = 0; i < 4; i++)
-            {
                 for (int j = 0; j < 4; j++)
-                {
                     for (int l = 0; l < 4; l++)
-                    {
-                        int tc = ((4 * i + j) << 8) | ((4 * j + l) << 4) | (4 * l + i);
-                        if (workRes[tc] != 0)
-                            missingTargets[missingCount++] = tc;
-                    }
-                }
-            }
-            if (missingCount == 0)
-                return false;
+                        diagTargets[diagCount++] = ((4 * i + j) << 8) | ((4 * j + l) << 4) | (4 * l + i);
 
             int[] inv = new int[p];
             for (int v = 1; v < p; v++)
@@ -61,20 +57,111 @@ internal static partial class RankGpu
             int[] workX = baseX.ToArray();
             InlineBuf4<int> liftedProds = default;
             int liftedProdCount = 0;
+            InlineBuf16<int> candidateCells = default;
 
             for (int step = 0; step < 3 && curMinCf < targetMinCrossRank; step++)
             {
+                if (step > 0)
+                {
+                    ComputeCrossFlatteningNullspaceMasks(workX, p, workRes, cfRanks, leftMasks, rightMasks);
+                    curMinCf = Math.Min(cfRanks[0], Math.Min(cfRanks[1], cfRanks[2]));
+                    if (curMinCf >= targetMinCrossRank)
+                        break;
+                }
+
+                // Collect missing diagonal target monomials that lie inside LeftRowMask[a] x RightColMask[a]
+                // on at least one bottleneck mode (cfRanks[a] == curMinCf), ranked by bottleneck hit count.
+                InlineBuf64<int> nullDiag = default;
+                InlineBuf64<int> nullDiagHits = default;
+                int nullDiagCount = 0;
+                int rotDiag = rng.Next(64);
+                for (int di = 0; di < 64; di++)
+                {
+                    int tc = diagTargets[(rotDiag + di) & 63];
+                    if (Mod(workRes[tc], p) == 0)
+                        continue;
+                    int bHits = 0;
+                    for (int a = 0; a < 3; a++)
+                    {
+                        if (cfRanks[a] != curMinCf)
+                            continue;
+                        int flat = CrossMap4096[a][tc];
+                        int r64 = flat >> 6, c64 = flat & 63;
+                        if (((leftMasks[a] >> r64) & 1UL) != 0 && ((rightMasks[a] >> c64) & 1UL) != 0)
+                            bHits += 4;
+                    }
+                    for (int a = 0; a < 3; a++)
+                    {
+                        if (cfRanks[a] <= curMinCf || cfRanks[a] >= targetMinCrossRank)
+                            continue;
+                        int flat = CrossMap4096[a][tc];
+                        int r64 = flat >> 6, c64 = flat & 63;
+                        if (((leftMasks[a] >> r64) & 1UL) != 0 && ((rightMasks[a] >> c64) & 1UL) != 0)
+                            bHits += 1;
+                    }
+                    if (bHits <= 0)
+                        continue;
+                    int ins = nullDiagCount++;
+                    while (ins > 0 && nullDiagHits[ins - 1] < bHits)
+                    {
+                        nullDiag[ins] = nullDiag[ins - 1];
+                        nullDiagHits[ins] = nullDiagHits[ins - 1];
+                        ins--;
+                    }
+                    nullDiag[ins] = tc;
+                    nullDiagHits[ins] = bHits;
+                }
+
+                int candCount = Math.Min(nullDiagCount, 8);
+                for (int i = 0; i < candCount; i++)
+                    candidateCells[i] = nullDiag[i];
+
+                // Supplement with off-diagonal cells directly inside LeftRowMask[bMode] x RightColMask[bMode]
+                // (preferring nonzero off-target error cells first so cancelling the error injects nullspace rank)
+                // whenever fewer than 8 diagonal targets hit the bottleneck nullspace or all 64 targets are already satisfied.
+                if (candCount < 12)
+                {
+                    int bMode = cfRanks[0] == curMinCf ? 0 : (cfRanks[1] == curMinCf ? 1 : 2);
+                    ulong lMask = leftMasks[bMode], rMask = rightMasks[bMode];
+                    var invMap = CrossInvMap4096[bMode];
+                    for (int pass = 0; pass < 2 && candCount < 12; pass++)
+                    {
+                        bool wantNzRes = pass == 0;
+                        for (ulong lb = lMask; lb != 0 && candCount < 12; lb &= lb - 1)
+                        {
+                            int r64 = BitOperations.TrailingZeroCount(lb);
+                            for (ulong rb = rMask; rb != 0 && candCount < 12; rb &= rb - 1)
+                            {
+                                int c64 = BitOperations.TrailingZeroCount(rb);
+                                int cell = invMap[(r64 << 6) | c64];
+                                bool isNz = Mod(workRes[cell], p) != 0;
+                                if (isNz != wantNzRes)
+                                    continue;
+                                bool dup = false;
+                                for (int q = 0; q < candCount; q++)
+                                    if (candidateCells[q] == cell)
+                                    {
+                                        dup = true;
+                                        break;
+                                    }
+                                if (!dup)
+                                    candidateCells[candCount++] = cell;
+                            }
+                        }
+                    }
+                }
+
+                if (candCount == 0)
+                    break;
+
                 int bestT = -1, bestAfterErr = int.MaxValue, bestAfterCf = curMinCf, bestScore = int.MaxValue;
                 int bestC0 = 0, bestC1 = 0, bestC2 = 0, bestN0 = 0, bestN1 = 0, bestN2 = 0;
 
-                int sampleTargets = Math.Min(missingCount, 8);
-                int startIdx = rng.Next(missingCount);
-                for (int ti = 0; ti < sampleTargets; ti++)
+                for (int ti = 0; ti < candCount; ti++)
                 {
-                    int tc = missingTargets[(startIdx + ti * 5) % missingCount];
+                    int tc = candidateCells[ti];
                     int rVal = Mod(workRes[tc], p);
-                    if (rVal == 0)
-                        continue;
+                    int targetDelta = rVal != 0 ? rVal : 1;
                     int c0 = tc >> 8, c1 = (tc >> 4) & 15, c2 = tc & 15;
 
                     int prodOffset = rng.Next(rank);
@@ -95,7 +182,7 @@ internal static partial class RankGpu
                         int o0 = workX[bt + c0], o1 = workX[bt + 16 + c1], o2 = workX[bt + 32 + c2];
                         int n0 = o0 != 0 ? o0 : 1 + ((t + ti) % (p - 1));
                         int n1 = o1 != 0 ? o1 : 1;
-                        int wantDelta2 = rVal * inv[n0 * n1 % p] % p;
+                        int wantDelta2 = targetDelta * inv[n0 * n1 % p] % p;
                         int base2 = o0 != 0 && o1 != 0 ? o2 : 0;
                         int n2 = (base2 + wantDelta2) % p;
 
