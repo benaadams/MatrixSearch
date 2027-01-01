@@ -379,9 +379,8 @@ internal static partial class RankGpu
             if (FactorHammingDistance(lane.CleanBest, y) >= 24)
             {
                 bool betterAlt = lane.CleanAlt.Length != w ||
-                    errors < lane.CleanAltErrors ||
-                    (errors == lane.CleanAltErrors && (nlCover < lane.CleanAltNonlinearCover ||
-                        (nlCover == lane.CleanAltNonlinearCover && exactBlocks > lane.CleanAltExactBlocks)));
+                    BetterCleanAltOrder(y, errors, nlCover, exactBlocks,
+                        lane.CleanAlt, lane.CleanAltErrors, lane.CleanAltNonlinearCover, lane.CleanAltExactBlocks, lane.P);
                 if (betterAlt)
                 {
                     bool renewAlt = lane.CleanAlt.Length != w ||
@@ -405,8 +404,27 @@ internal static partial class RankGpu
             return reward;
         }
 
+        private static bool BetterCleanAltOrder(
+            int[] cand, int cErr, int cCov, int cExact,
+            int[] incumbent, int incErr, int incCov, int incExact, int p)
+        {
+            if (cErr != incErr)
+                return cErr < incErr;
+            if (cCov != incCov)
+                return cCov < incCov;
+            if (cExact != incExact)
+                return cExact > incExact;
+            if (cand.AsSpan().SequenceEqual(incumbent))
+                return false;
+            long cHeight = ComputeBalancedFactorHeight(cand, p);
+            long incHeight = ComputeBalancedFactorHeight(incumbent, p);
+            if (cHeight != incHeight)
+                return cHeight < incHeight;
+            return cand.AsSpan().SequenceCompareTo(incumbent) < 0;
+        }
+
         // Ensure CleanAlt always satisfies FactorHammingDistance(CleanBest, CleanAlt) >= 24 after CleanBest
-        // promotion or checkpoint restore, repopulating from old primary/alternative and retained lane champions.
+        // promotion or checkpoint restore, repopulating from old primary/alternative and all retained lane records.
         internal static void RevalidateCleanAlt(PrimeLane lane, int[]? extra1 = null, int[]? extra2 = null)
         {
             int w = lane.Rank * Width, p = lane.P;
@@ -442,11 +460,7 @@ internal static partial class RankGpu
                     return;
                 var cov = ComputeNonlinearSupportCover(cand, p, cRes);
                 int nlCov = cov.TwoLegCoverSize + cov.ColdErrors;
-                bool better = bestAlt == null ||
-                    cErr < bestErr ||
-                    (cErr == bestErr && (nlCov < bestCov ||
-                        (nlCov == bestCov && cSub.ExactBlocks > bestEx)));
-                if (better)
+                if (bestAlt == null || BetterCleanAltOrder(cand, cErr, nlCov, cSub.ExactBlocks, bestAlt, bestErr, bestCov, bestEx, p))
                 {
                     bestAlt = cand;
                     bestCov = nlCov;
@@ -459,9 +473,10 @@ internal static partial class RankGpu
             Consider(lane.CleanStructBest);
             Consider(extra1);
             Consider(extra2);
+            Consider(lane.FeasibleBest);
+            Consider(lane.FloorBest);
             Consider(lane.BlockBest);
             Consider(lane.ExactBlockBest);
-            Consider(lane.FeasibleBest);
             Consider(lane.CrossBest);
             Consider(lane.RepairBest);
             PrimeLane.ParetoPoint[] paretoSnap;
@@ -503,13 +518,47 @@ internal static partial class RankGpu
             if (!beatsMainOnStructure)
                 return false;
 
-            bool betterStruct = lane.CleanStructBest.Length != w ||
-                targetHoles < lane.CleanStructTargetHoles ||
-                (targetHoles == lane.CleanStructTargetHoles && (shearFailures < lane.CleanStructShearFailures ||
-                    (shearFailures == lane.CleanStructShearFailures && (planeCutFailures < lane.CleanStructPlaneCutFailures ||
-                        (planeCutFailures == lane.CleanStructPlaneCutFailures && (maxResRank < lane.CleanStructMaxResidualRank ||
-                            (maxResRank == lane.CleanStructMaxResidualRank && (exactBlocks > lane.CleanStructExactBlocks ||
-                                (exactBlocks == lane.CleanStructExactBlocks && errors < lane.CleanStructErrors)))))))));
+            bool betterStruct;
+            if (lane.CleanStructBest.Length != w)
+            {
+                betterStruct = true;
+            }
+            else if (targetHoles != lane.CleanStructTargetHoles)
+            {
+                betterStruct = targetHoles < lane.CleanStructTargetHoles;
+            }
+            else if (shearFailures != lane.CleanStructShearFailures)
+            {
+                betterStruct = shearFailures < lane.CleanStructShearFailures;
+            }
+            else if (planeCutFailures != lane.CleanStructPlaneCutFailures)
+            {
+                betterStruct = planeCutFailures < lane.CleanStructPlaneCutFailures;
+            }
+            else if (maxResRank != lane.CleanStructMaxResidualRank)
+            {
+                betterStruct = maxResRank < lane.CleanStructMaxResidualRank;
+            }
+            else if (exactBlocks != lane.CleanStructExactBlocks)
+            {
+                betterStruct = exactBlocks > lane.CleanStructExactBlocks;
+            }
+            else if (errors != lane.CleanStructErrors)
+            {
+                betterStruct = errors < lane.CleanStructErrors;
+            }
+            else if (cand.AsSpan().SequenceEqual(lane.CleanStructBest))
+            {
+                betterStruct = false;
+            }
+            else
+            {
+                long cHeight = ComputeBalancedFactorHeight(cand, lane.P);
+                long incHeight = ComputeBalancedFactorHeight(lane.CleanStructBest, lane.P);
+                betterStruct = cHeight != incHeight
+                    ? cHeight < incHeight
+                    : cand.AsSpan().SequenceCompareTo(lane.CleanStructBest) < 0;
+            }
             if (!betterStruct)
                 return false;
 
@@ -546,7 +595,7 @@ internal static partial class RankGpu
                 if (dFast != 0 || sFast != 0 || !FullFeasible(cand, p))
                     return;
                 int[] cRes = FieldResidual(cand, p);
-                int cErr = cRes.Count(v => v != 0);
+                int cErr = cRes.Length - cRes.AsSpan().Count(0);
                 if (cErr <= 0 || cErr > cleanCeil)
                     return;
                 var cSub = Evaluate216(cand, p, lane.BasisInv, cRes);
@@ -564,8 +613,17 @@ internal static partial class RankGpu
             Consider(extra1);
             Consider(extra2);
             Consider(lane.CleanAlt);
-            Consider(lane.ExactBlockBest);
+            Consider(lane.FeasibleBest);
+            Consider(lane.FloorBest);
             Consider(lane.BlockBest);
+            Consider(lane.ExactBlockBest);
+            Consider(lane.CrossBest);
+            Consider(lane.RepairBest);
+            PrimeLane.ParetoPoint[] paretoSnap;
+            lock (lane.windowGate)
+                paretoSnap = [.. lane.ParetoFrontier];
+            for (int i = 0; i < paretoSnap.Length; i++)
+                Consider(paretoSnap[i].Factors);
         }
 
         // Fast-path promotion revalidation reusing already-verified metrics of outgoing CleanBest, CleanStructBest, and CleanAlt
@@ -603,7 +661,7 @@ internal static partial class RankGpu
             int p = lane.P, cleanCeil = CleanErrorCeiling(lane.Rank);
             void ConsiderOther(int[] cand, int knownErr)
             {
-                if (cand.Length != w || knownErr <= 0 || knownErr > cleanCeil ||
+                if (cand.Length != w || (knownErr is > 0 and < 4097 && knownErr > cleanCeil) ||
                     cand.AsSpan().SequenceEqual(lane.CleanBest) ||
                     cand.AsSpan().SequenceEqual(prevStruct) ||
                     cand.AsSpan().SequenceEqual(prevClean))
@@ -631,8 +689,17 @@ internal static partial class RankGpu
             }
 
             ConsiderOther(lane.CleanAlt, lane.CleanAltErrors);
-            ConsiderOther(lane.ExactBlockBest, lane.ExactBlockBestErrors);
+            ConsiderOther(lane.FeasibleBest, lane.FeasibleErrors);
+            ConsiderOther(lane.FloorBest, lane.FloorBestErrors);
             ConsiderOther(lane.BlockBest, lane.BlockBestErrors);
+            ConsiderOther(lane.ExactBlockBest, lane.ExactBlockBestErrors);
+            ConsiderOther(lane.CrossBest, lane.CrossBestErrors);
+            ConsiderOther(lane.RepairBest, lane.RepairErrors);
+            PrimeLane.ParetoPoint[] paretoSnap;
+            lock (lane.windowGate)
+                paretoSnap = [.. lane.ParetoFrontier];
+            for (int i = 0; i < paretoSnap.Length; i++)
+                ConsiderOther(paretoSnap[i].Factors, paretoSnap[i].Errors);
         }
 
         private static void RevalidateCleanAltOnPromotion(PrimeLane lane,
@@ -660,8 +727,7 @@ internal static partial class RankGpu
                     return;
                 if (FactorHammingDistance(lane.CleanBest, cand) < 24)
                     return;
-                if (bestAlt == null || cErr < bestErr ||
-                    (cErr == bestErr && (nlCov < bestCov || (nlCov == bestCov && ex > bestEx))))
+                if (bestAlt == null || BetterCleanAltOrder(cand, cErr, nlCov, ex, bestAlt, bestErr, bestCov, bestEx, p))
                 {
                     bestAlt = cand;
                     bestErr = cErr;
@@ -672,7 +738,7 @@ internal static partial class RankGpu
 
             void ConsiderCandidate(int[] cand, int knownErr, bool preverifiedFourLaw)
             {
-                if (cand.Length != w || knownErr <= 0 || knownErr > cleanCeil || (bestAlt != null && knownErr > bestErr))
+                if (cand.Length != w || (knownErr is > 0 and < 4097 && (knownErr > cleanCeil || (bestAlt != null && knownErr > bestErr))))
                     return;
                 if (cand.AsSpan().SequenceEqual(prevAlt) || cand.AsSpan().SequenceEqual(prevClean))
                     return;
@@ -716,9 +782,10 @@ internal static partial class RankGpu
                 }
             }
 
+            ConsiderCandidate(lane.FeasibleBest, lane.FeasibleErrors, preverifiedFourLaw: false);
+            ConsiderCandidate(lane.FloorBest, lane.FloorBestErrors, preverifiedFourLaw: false);
             ConsiderCandidate(lane.BlockBest, lane.BlockBestErrors, preverifiedFourLaw: false);
             ConsiderCandidate(lane.ExactBlockBest, lane.ExactBlockBestErrors, preverifiedFourLaw: false);
-            ConsiderCandidate(lane.FeasibleBest, lane.FeasibleErrors, preverifiedFourLaw: false);
             ConsiderCandidate(lane.CrossBest, lane.CrossBestErrors, preverifiedFourLaw: false);
             ConsiderCandidate(lane.RepairBest, lane.RepairErrors, preverifiedFourLaw: false);
 
@@ -726,15 +793,7 @@ internal static partial class RankGpu
             lock (lane.windowGate)
                 paretoSnap = [.. lane.ParetoFrontier];
             for (int i = 0; i < paretoSnap.Length; i++)
-            {
-                var pt = paretoSnap[i];
-                if (pt.DeficientBlocks != 0 || pt.SpanDeficientBlocks != 0 ||
-                    pt.PairedDeficientBlocks != 0 || pt.LocalRankSumDeficientBlocks != 0)
-                {
-                    continue;
-                }
-                ConsiderCandidate(pt.Factors, pt.Errors, preverifiedFourLaw: false);
-            }
+                ConsiderCandidate(paretoSnap[i].Factors, paretoSnap[i].Errors, preverifiedFourLaw: false);
 
             if (bestAlt != null)
             {

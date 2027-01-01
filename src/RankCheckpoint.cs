@@ -79,15 +79,34 @@ internal static partial class RankGpu
             if (state.Live is { } live)
             {
                 // Commit any pending CUDA batch, harvest completed CPU polish/transfer items immediately,
-                // and wait for remaining background CPU queues only on final shutdown saves.
-                live.CollectPrimeWorkers(finish: true, drainBackgroundCpu: final);
+                // and wait for remaining background CPU queues only on final shutdown saves. If a background
+                // worker faulted, still persist the snapshot (including any verified proofs in PendingWorkerHits
+                // and committed Attempted keys) durably to disk before propagating the original exception.
+                Exception? workerFault = null;
+                try
+                {
+                    live.CollectPrimeWorkers(finish: true, drainBackgroundCpu: final);
+                }
+                catch (Exception ex)
+                {
+                    workerFault = ex;
+                }
                 var buffer = _liveSnapshot ??= new SnapshotBuffer();
                 buffer.Capture(state);
-                return Task.Run(() =>
+                var writeTask = Task.Run(() =>
                 {
                     Program.SaveCheckpoint(path, buffer.WriteTo, backup);
                     Volatile.Write(ref _saved, round);
                 });
+                if (workerFault != null)
+                {
+                    _pending = writeTask;
+                    _queued = state.Rounds;
+                    _lastTime = state.Seconds;
+                    writeTask.GetAwaiter().GetResult();
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(workerFault).Throw();
+                }
+                return writeTask;
             }
 
             // Non-live populations can share immutable factor arrays. Keep serialization

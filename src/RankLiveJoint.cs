@@ -262,6 +262,19 @@ internal static partial class RankGpu
             stagedJoint[slot].Add(new(seed, 1, 1, 0, 0, [lane], work));
         }
 
+        internal (long CutTurn, int Seed, bool MultiNonlinearApplied, ulong StrictNonlinearMask,
+            int[] Starts, int[] Axes, int[] X, (int Cell, int Weight)[][]? MultiBaseWitnesses, Func<int[], bool>? Accept)
+            InspectStagedJointWindowForTest(int slot, int batchIndex, int jobIndex)
+        {
+            var item = stagedJoint[slot][batchIndex];
+            var batch = item.Work.GetAwaiter().GetResult();
+            var job = batch.Jobs[jobIndex];
+            var state = batch.Progress[jobIndex];
+            var win = batch.ActiveStates[jobIndex];
+            return (job.CutTurn, job.Seed, state.MultiNonlinearApplied, state.StrictNonlinearMask,
+                win.Starts, win.Axes, win.X, state.MultiBaseWitnesses, win.Accept);
+        }
+
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
             int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
         {

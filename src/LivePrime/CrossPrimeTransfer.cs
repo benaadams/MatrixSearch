@@ -1178,7 +1178,7 @@ internal static partial class RankGpu
             if (batch.ExactRationalProof is { } proof && HasProducts(proof) && Exact(proof))
             {
                 MultiPrimeCrtLifts++;
-                PendingWorkerHits.Enqueue(new(0, proof));
+                QueueVerifiedProof(proof);
             }
             for (int i = 0; i < batch.ScaledCandidates.Count; i++)
             {

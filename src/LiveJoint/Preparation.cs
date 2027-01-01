@@ -460,7 +460,7 @@ internal static partial class RankGpu
 
         internal static (bool Alive, bool Perturb, bool ExactSeededFirstPassViable, ulong StrictNonlinearMask,
             int[] Starts, int[] Axes, int[] X, (int Cell, int Weight)[][]? MultiBaseWitnesses, Func<int[], bool>? Accept)
-            ProbeStrictNonlinearJointWindowForTest(LiveState.PrimeLane lane, int seed, long cutTurn)
+            ProbeStrictNonlinearJointWindowForTest(LiveState.PrimeLane lane, int seed, long cutTurn, int slotIndex = 0)
         {
             var (_, _, parent) = lane.SelectFeasibleParentEntry(cutTurn);
             int widthIdx = (int)(((cutTurn / 6) + cutTurn) & 3);
@@ -481,7 +481,7 @@ internal static partial class RankGpu
                 PrimeLane: lane,
                 Seed: seed);
             JointProgress state = default;
-            bool alive = TryPrepareJointJob(job, 0, ref state, out var win);
+            bool alive = TryPrepareJointJob(job, slotIndex, ref state, out var win);
             return (alive, perturb, state.ExactSeededFirstPassViable, state.StrictNonlinearMask,
                 alive ? win.Starts : [], alive ? win.Axes : [], alive ? win.X : [], state.MultiBaseWitnesses,
                 alive ? win.Accept : null);
@@ -526,13 +526,13 @@ internal static partial class RankGpu
                 if (LiveState.TryMultiProductNonlinearRepair(x, p, lane.BasisInv, [], rng,
                     out int[] multiNlX, out ulong nonlinearMask, out int[] helperIds, out int[] helperAxes,
                     out int beforeHelperCleared, out int witCleared, out bool stillObs,
-                    out var baseWits, out var nlOutcome, out var nlCov,
+                    out var baseWits, out var nlOutcome, out var nlCov, out bool enforcedSingleLeg,
                     strictSingleLegHelpers: strict, allowPartialCover: true))
                 {
                     x = multiNlX;
                     state.WitnessEscaped = true;
                     state.MultiNonlinearApplied = true;
-                    state.StrictNonlinearMask = strict ? nonlinearMask : 0;
+                    state.StrictNonlinearMask = enforcedSingleLeg ? nonlinearMask : 0;
                     state.MultiNonlinearStrictCovered = nlOutcome == LiveState.NonlinearRepairOutcome.StrictFullCover;
                     state.MultiNonlinearStillObstructed = stillObs;
                     state.MultiCoverage = nlCov;

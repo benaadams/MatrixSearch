@@ -151,6 +151,34 @@ internal static partial class RankGpu
             }
             catch (Exception exception)
             {
+                if (live != null)
+                {
+                    try
+                    {
+                        live.CollectPrimeWorkers(finish: true);
+                    }
+                    catch
+                    {
+                        // Preserve the primary round exception below after persisting any verified proofs.
+                    }
+                    bool promotedOnFault = false;
+                    while (live.TakeWorkerProof() is { } emergencyProof)
+                    {
+                        PromoteLive(emergencyProof);
+                        promotedOnFault = true;
+                    }
+                    if (promotedOnFault || live.PendingWorkerHits.Count > 0)
+                    {
+                        try
+                        {
+                            SaveCheckpoint(writer, archive, final: true);
+                        }
+                        catch
+                        {
+                            // Keep the original round exception primary.
+                        }
+                    }
+                }
                 Status(writer, archive, "failed", exception.Message);
                 throw;
             }

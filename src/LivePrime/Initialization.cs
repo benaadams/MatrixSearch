@@ -222,10 +222,10 @@ internal static partial class RankGpu
             lane.EnsureSessionBaselines();
             bool bridged = name.StartsWith("loop/", StringComparison.Ordinal) || name.StartsWith("tied/", StringComparison.Ordinal);
             bool rawImproved = !(lane.Best.Length > 0 && FullStructure(lane.Best, p) && !FullStructure(x, p)) && errors < lane.Errors;
-            bool attachedFrame = false;
+            bool changedFrame = false;
             if (basisInv is { Length: 48 } && !IsIdentityFrame48(basisInv) && (rawImproved || lane.BasisInv.Length != 48))
             {
-                attachedFrame = lane.BasisInv.Length != 48 && !rawImproved;
+                changedFrame = !lane.BasisInv.AsSpan().SequenceEqual(basisInv);
                 lane.BasisInv = basisInv;
             }
             if (rawImproved)
@@ -237,7 +237,7 @@ internal static partial class RankGpu
                 if (bridged)
                     lane.PendingBurst = 6;
             }
-            if (attachedFrame)
+            if (changedFrame)
                 RefreshLaneDualFrameMetrics(lane);
             UpdateFeasibleChampions(lane, x, errors, out bool feasRecord);
             if (feasRecord && bridged)
@@ -246,6 +246,9 @@ internal static partial class RankGpu
                 lane.PendingBurst = 6;
             }
         }
+
+        internal void AddPrimeForTest(int p, string name, int[] x, int errors, int[]? basisInv = null) =>
+            AddPrime(p, name, x, errors, basisInv);
 
         private void ImportCleanLowerSeeds()
         {

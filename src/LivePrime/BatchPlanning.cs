@@ -234,7 +234,8 @@ internal static partial class RankGpu
                 if (Skip47)
                 {
                     lane = ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseRankSessionVisits,
-                        ref simDispatches, simRankOffsets, wave, issued, stagedVisits, stagedBursts);
+                        ref simDispatches, simRankOffsets, wave, issued, stagedVisits, stagedBursts,
+                        hasSlotPipeline ? inFlightMask : default);
                     int lIdx = lane.CachedLaneIndex;
                     if ((uint)lIdx < (uint)totalLanes)
                     {
@@ -245,7 +246,7 @@ internal static partial class RankGpu
                 else
                 {
                     lane = ChoosePrimeAt(rank, picked, ref simDispatches, excludeInFlight, simRankOffsets, wave, issued,
-                        stagedVisits, stagedBursts);
+                        stagedVisits, stagedBursts, hasSlotPipeline);
                     picked?.Add(lane);
                 }
                 int r = lane.Rank;
@@ -673,6 +674,8 @@ internal static partial class RankGpu
                 Phases.Add(PrimeEngine, Phases.Stage, waitStart);
                 if (prepared.Plan.Rank == rank && prepared.Plan.Trials == trials)
                 {
+                    if (DrainUncommittedBurstPredecessors(slot, prepared.Plan.Slots, ref reward) is { } predHit)
+                        return (predHit, 0, reward);
                     long refreshStart = System.Diagnostics.Stopwatch.GetTimestamp();
                     prepared = ValidateOrRefreshPrefetchedContinuations(prepared);
                     PrimePrepWaitMs += System.Diagnostics.Stopwatch.GetElapsedTime(refreshStart).TotalMilliseconds;
@@ -680,9 +683,20 @@ internal static partial class RankGpu
                     return Launch(prepared);
                 }
             }
+            if ((uint)slot < 2 && pendingPrime[slot].Count > 0 && AllEligibleLanesAreUncommittedBursts(slot, rank))
+            {
+                var prior = pendingPrime[slot].Dequeue();
+                var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
+                reward += priorReward;
+                if (priorHit is not null)
+                    return (priorHit, 0, reward);
+            }
             long syncStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var syncPlan = PlanPrimeJobsReadOnly(rank, seed, batchCount, trials, slot);
+            if ((uint)slot < 2 && DrainUncommittedBurstPredecessors(slot, syncPlan.Slots, ref reward) is { } syncPredHit)
+                return (syncPredHit, 0, reward);
             var syncPrepared = BuildPreparedPrimeBatch(syncPlan);
+            syncPrepared = ValidateOrRefreshPrefetchedContinuations(syncPrepared);
             PrimePrepWaitMs += System.Diagnostics.Stopwatch.GetElapsedTime(syncStart).TotalMilliseconds;
             Phases.Add(PrimeEngine, Phases.Rebuild, syncStart);
             return Launch(syncPrepared);
@@ -720,16 +734,95 @@ internal static partial class RankGpu
         // PendingWorkerHits with P = 0, and earned rewards accumulate into pendingPrimeReward.
         private double pendingPrimeReward;
 
+        private int[]? DrainUncommittedBurstPredecessors(int slot, ReadOnlySpan<PrimeSlotPlan> nextSlots, ref double reward)
+        {
+            if ((uint)slot >= 2 || pendingPrime[slot].Count == 0)
+                return null;
+            var q = pendingPrime[slot];
+            while (q.Count > 0 && BatchTouchesPendingBurstLane(q.Peek().Batch.Plan.Slots, nextSlots))
+            {
+                var prior = q.Dequeue();
+                var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
+                reward += priorReward;
+                if (priorHit is not null)
+                    return priorHit;
+            }
+            // If an uncommitted burst predecessor sits behind an older batch in FIFO order, drain up through it.
+            while (q.Count > 0)
+            {
+                bool anyRemainingMatch = false;
+                foreach (var pend in q)
+                {
+                    if (BatchTouchesPendingBurstLane(pend.Batch.Plan.Slots, nextSlots))
+                    {
+                        anyRemainingMatch = true;
+                        break;
+                    }
+                }
+                if (!anyRemainingMatch)
+                    break;
+                var prior = q.Dequeue();
+                var (priorHit, _, priorReward) = FinishPrimeBatch(prior);
+                reward += priorReward;
+                if (priorHit is not null)
+                    return priorHit;
+            }
+            return null;
+
+            static bool BatchTouchesPendingBurstLane(ReadOnlySpan<PrimeSlotPlan> pendingSlots, ReadOnlySpan<PrimeSlotPlan> upcoming)
+            {
+                for (int i = 0; i < upcoming.Length; i++)
+                {
+                    var lane = upcoming[i].Lane;
+                    if (!upcoming[i].Burst && lane.PendingBurst <= 0)
+                        continue;
+                    for (int j = 0; j < pendingSlots.Length; j++)
+                        if (ReferenceEquals(pendingSlots[j].Lane, lane))
+                            return true;
+                }
+                return false;
+            }
+        }
+
+        private bool AllEligibleLanesAreUncommittedBursts(int slot, int maxRank)
+        {
+            if ((uint)slot >= 2 || pendingPrime[slot].Count == 0 || PrimeLanes.Count == 0)
+                return false;
+            for (int i = 0; i < PrimeLanes.Count; i++)
+            {
+                var lane = PrimeLanes[i];
+                if (Skip47 ? lane.Rank > Math.Min(maxRank, 46) || lane.Rank < 40 : (lane.Rank > maxRank || (maxRank - lane.Rank) % 2 != 0))
+                    continue;
+                if (lane.PendingBurst <= 0)
+                    return false;
+                bool inPending = false;
+                foreach (var pend in pendingPrime[slot])
+                {
+                    foreach (var sl in pend.Batch.Plan.Slots)
+                    {
+                        if (ReferenceEquals(sl.Lane, lane))
+                        {
+                            inPending = true;
+                            break;
+                        }
+                    }
+                    if (inPending)
+                        break;
+                }
+                if (!inPending)
+                    return false;
+            }
+            return true;
+        }
+
         private void FinishPendingPrime()
         {
             for (int slot = 0; slot < 2; slot++)
             {
                 while (pendingPrime[slot].TryDequeue(out var pending))
                 {
-                    var (proof, _, reward) = FinishPrimeBatch(pending);
+                    var (_, _, reward) = FinishPrimeBatch(pending, retainAllInQueue: true);
                     pendingPrimeReward += reward;
-                    if (proof is not null)
-                        PendingWorkerHits.Enqueue(new(0, proof));
                 }
             }
         }
@@ -786,10 +879,15 @@ internal static partial class RankGpu
         }
 
         internal (PrimeLane Lane, bool Burst, bool FinishBurst, long Visit, int[] Input)[]
-            DequeueAndValidateStagedPrimeForTest(int slot)
+            DequeueAndValidateStagedPrimeForTest(int slot, bool drainUncommittedBurstPredecessors = false)
         {
             var staged = stagedPrime[slot].Dequeue();
             var prepared = staged.Work.GetAwaiter().GetResult();
+            if (drainUncommittedBurstPredecessors)
+            {
+                double rew = 0;
+                _ = DrainUncommittedBurstPredecessors(slot, prepared.Plan.Slots, ref rew);
+            }
             prepared = ValidateOrRefreshPrefetchedContinuations(prepared);
             var slots = prepared.Plan.Slots;
             var res = new (PrimeLane Lane, bool Burst, bool FinishBurst, long Visit, int[] Input)[slots.Length];
@@ -799,6 +897,27 @@ internal static partial class RankGpu
                 res[i] = (sl.Lane, sl.Burst, sl.FinishBurst, sl.Visit, prepared.Inputs[i]);
             }
             return res;
+        }
+
+        internal void EnqueueUncommittedStagedPrimeForTest(int slot, (PrimeLane Lane, int[] OutputY, int Errors)[] outputs, Task work)
+        {
+            var staged = stagedPrime[slot].Dequeue();
+            var prepared = staged.Work.GetAwaiter().GetResult();
+            for (int s = 0; s < prepared.Plan.Slots.Length; s++)
+            {
+                var sl = prepared.Plan.Slots[s];
+                sl.Lane.Visits++;
+                if (sl.Burst && sl.Lane.PendingBurst > 0)
+                    sl.Lane.PendingBurst--;
+            }
+            var buf = RentPrimeBuffers();
+            var pending = new PrimePending(prepared, buf, batchMs: 1.0f)
+            {
+                Results = outputs.Select(o =>
+                    (o.OutputY, (int[]?)null, o.Errors, 0, false, false, (int[]?)null, (int?)null, 0, (SubproblemSummary?)null, (PrecomputedCleanInfo?)null)).ToArray(),
+                Work = work,
+            };
+            pendingPrime[slot].Enqueue(pending);
         }
     }
 }

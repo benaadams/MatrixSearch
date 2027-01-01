@@ -159,8 +159,9 @@ internal static partial class RankGpu
                             int rStart = rng.Next(rowCount), cStart = rng.Next(colCount);
                             for (int s = 0; s < totalPairs && candCount < 12; s++)
                             {
-                                int r64 = rowBits[(rStart + s) % rowCount];
-                                int c64 = colBits[(cStart + (s / rowCount) + (s % rowCount) * 7) % colCount];
+                                var (rowSlot, colSlot) = CrossNullspacePairIndices(s, rowCount, colCount, rStart, cStart);
+                                int r64 = rowBits[rowSlot];
+                                int c64 = colBits[colSlot];
                                 int cell = invMap[(r64 << 6) | c64];
                                 bool isNz = Mod(workRes[cell], p) != 0;
                                 if (isNz != wantNzRes)
@@ -371,5 +372,10 @@ internal static partial class RankGpu
             liftedMinCrossRank = finalCf;
             return true;
         }
+
+        internal static (int RowSlot, int ColSlot) CrossNullspacePairIndices(
+            int step, int rowCount, int colCount, int rowStart = 0, int colStart = 0) =>
+            ((rowStart + step) % rowCount,
+             (colStart + (step / rowCount) + (step % rowCount) * 7) % colCount);
     }
 }

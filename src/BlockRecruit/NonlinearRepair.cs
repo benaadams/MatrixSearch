@@ -24,7 +24,8 @@ internal static partial class RankGpu
             bool ProjectedCompatible = false,
             int ProjectedReselections = 0,
             bool AlternatingCokernelTried = false,
-            bool AlternatingCokernelQuiet = false);
+            bool AlternatingCokernelQuiet = false,
+            bool EnforcedSingleLegHelpers = false);
 
         private readonly record struct NonlinearScore(int Errors, int Invisible, int Cold, int Cleared,
             bool FullCover, int Covered, int Exact, HomogeneousCheck Check)
@@ -109,7 +110,20 @@ internal static partial class RankGpu
             out int[] escapedX, out ulong nonlinearMask, out int[] helperWindowIds, out int[] helperAxes,
             out int beforeHelperWitnessesCleared, out int witnessesCleared, out bool stillObstructed,
             out (int Cell, int Weight)[][] baseWitnesses, out NonlinearRepairOutcome outcome,
-            out NonlinearCoverageMetrics coverageMetrics, bool strictSingleLegHelpers = true, bool allowPartialCover = false)
+            out NonlinearCoverageMetrics coverageMetrics, bool strictSingleLegHelpers = true, bool allowPartialCover = false) =>
+            TryMultiProductNonlinearRepair(baseX, p, evalBasis, lockedExactBlocks, rng,
+                out escapedX, out nonlinearMask, out helperWindowIds, out helperAxes,
+                out beforeHelperWitnessesCleared, out witnessesCleared, out stillObstructed,
+                out baseWitnesses, out outcome, out coverageMetrics, out _,
+                strictSingleLegHelpers, allowPartialCover);
+
+        internal static bool TryMultiProductNonlinearRepair(
+            int[] baseX, int p, int[]? evalBasis, ReadOnlySpan<int> lockedExactBlocks, Random rng,
+            out int[] escapedX, out ulong nonlinearMask, out int[] helperWindowIds, out int[] helperAxes,
+            out int beforeHelperWitnessesCleared, out int witnessesCleared, out bool stillObstructed,
+            out (int Cell, int Weight)[][] baseWitnesses, out NonlinearRepairOutcome outcome,
+            out NonlinearCoverageMetrics coverageMetrics, out bool enforcedSingleLegHelpers,
+            bool strictSingleLegHelpers = true, bool allowPartialCover = false)
         {
             escapedX = baseX;
             nonlinearMask = 0;
@@ -118,6 +132,7 @@ internal static partial class RankGpu
             beforeHelperWitnessesCleared = 0;
             witnessesCleared = 0;
             stillObstructed = true;
+            enforcedSingleLegHelpers = false;
             baseWitnesses = [];
             outcome = NonlinearRepairOutcome.Failed;
             coverageMetrics = default;
@@ -390,6 +405,7 @@ internal static partial class RankGpu
             beforeHelperWitnessesCleared = Math.Max(0, best.Cleared);
 
             bool enforceSingleLegHelpers = strictSingleLegHelpers || best.Check.LinearCompatible || best.Check.Violations <= 8;
+            enforcedSingleLegHelpers = enforceSingleLegHelpers;
             int[] lockedHelperAxis = ProjectLinearHelpers(bestCand, bestRes, p, evalBasis, best.Errors, nonlinearMask,
                 lockedCol48, initSub, initClean, checkFullSub, enforceSingleLegHelpers, rng, out helperWindowIds);
 
@@ -405,7 +421,8 @@ internal static partial class RankGpu
                 finalActualContrib, finalExactCleared, finalHomQuiet, finalFullCheck, adaptiveTried, adaptiveKept,
                 support.ProjectedTested, support.InitialProjectedCompatible, support.FinalProjectedCompatible,
                 support.ProjectedReselections, altCokernelTried,
-                bestFromAlt && (bestAltQuietBeforeHelpers || finalFullCheck.Quiet));
+                bestFromAlt && (bestAltQuietBeforeHelpers || finalFullCheck.Quiet),
+                enforceSingleLegHelpers);
             if (!allowPartialCover && !finalComplete)
             {
                 escapedX = baseX;
@@ -414,6 +431,7 @@ internal static partial class RankGpu
                 helperAxes = [];
                 beforeHelperWitnessesCleared = 0;
                 witnessesCleared = 0;
+                enforcedSingleLegHelpers = false;
                 outcome = NonlinearRepairOutcome.Failed;
                 return false;
             }

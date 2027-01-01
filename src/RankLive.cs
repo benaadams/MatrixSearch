@@ -77,6 +77,27 @@ internal static partial class RankGpu
                 throw new InvalidDataException("Bad prime worker endpoint");
             PendingWorkerHits.Enqueue(new(p, hit));
         }
+
+        private void QueueVerifiedProof(int[]? proof)
+        {
+            if (proof == null)
+                return;
+            if (!Exact(proof))
+                throw new InvalidDataException("Invalid exact live identity");
+            if (PendingWorkerHits.Count == 0)
+            {
+                PendingWorkerHits.Enqueue(new(0, proof));
+                return;
+            }
+            var items = new List<WorkerHit>(PendingWorkerHits.Count + 1);
+            while (PendingWorkerHits.TryDequeue(out var existing))
+                items.Add(existing);
+            items.Add(new(0, proof));
+            // Keep verified proofs (P == 0) ahead of unverified raw hits and ordered by ascending rank
+            // so both checkpoint serialization and TakeWorkerProof deliver the lowest rank first.
+            foreach (var item in items.OrderBy(static h => h.P == 0 ? 0 : 1).ThenBy(static h => h.Factors.Length))
+                PendingWorkerHits.Enqueue(item);
+        }
         private bool suppressNewBackgroundCpu;
 
         internal bool HasPendingBackgroundCpuWork()
@@ -125,24 +146,32 @@ internal static partial class RankGpu
         internal void CollectPrimeWorkers(bool finish, bool? drainBackgroundCpu = null)
         {
             bool drainCpu = drainBackgroundCpu ?? finish;
+            List<Exception>? drainExceptions = null;
             // A batch still on the thread pool is committed before anything freezes the state.
             if (finish)
             {
-                FinishPendingPrime();
-                FlushPendingPrimeReward();
-                CollectPendingSigned(finish: true);
-                FlushPendingSignedReward();
+                DrainStep(this, static s =>
+                {
+                    s.FinishPendingPrime();
+                    s.FlushPendingPrimeReward();
+                }, ref drainExceptions);
+                DrainStep(this, static s =>
+                {
+                    s.CollectPendingSigned(finish: true);
+                    s.FlushPendingSignedReward();
+                }, ref drainExceptions);
             }
             else
             {
-                CollectPendingSigned(finish: false);
+                DrainStep(this, static s => s.CollectPendingSigned(finish: false), ref drainExceptions);
             }
             if (!drainCpu)
             {
-                CollectTightLoopStep(false);
-                CollectCleanCpuPolish(false);
-                CollectCrossPrimeTransfers(false);
-                CollectExactFlats(false);
+                DrainStep(this, static s => s.CollectTightLoopStep(false), ref drainExceptions);
+                DrainStep(this, static s => s.CollectCleanCpuPolish(false), ref drainExceptions);
+                DrainStep(this, static s => s.CollectCrossPrimeTransfers(false), ref drainExceptions);
+                DrainStep(this, static s => s.CollectExactFlats(false), ref drainExceptions);
+                RethrowDrainExceptions(drainExceptions);
                 return;
             }
 
@@ -150,7 +179,6 @@ internal static partial class RankGpu
             // background work; drain iteratively until all worker tasks and completion queues are idle,
             // capturing any worker fault so sibling background tasks still finish draining before rethrow.
             bool prevSuppress = suppressNewBackgroundCpu;
-            List<Exception>? drainExceptions = null;
             try
             {
                 for (int pass = 0; pass < 16; pass++)
@@ -171,10 +199,7 @@ internal static partial class RankGpu
             }
             FlushPendingPrimeReward();
             FlushPendingSignedReward();
-            if (drainExceptions is { Count: 1 })
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(drainExceptions[0]).Throw();
-            if (drainExceptions is { Count: > 1 })
-                throw new AggregateException(drainExceptions);
+            RethrowDrainExceptions(drainExceptions);
 
             static void DrainStep(LiveState self, Action<LiveState> step, ref List<Exception>? errors)
             {
@@ -188,13 +213,50 @@ internal static partial class RankGpu
                     errors.Add(ex);
                 }
             }
+
+            static void RethrowDrainExceptions(List<Exception>? errors)
+            {
+                if (errors is { Count: 1 })
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+                if (errors is { Count: > 1 })
+                    throw new AggregateException(errors);
+            }
         }
-        internal int[]? TakeWorkerProof(int ceiling = 48)
+        internal int[]? TakeWorkerProof(int ceiling = 0)
         {
-            while (PendingWorkerHits.TryDequeue(out var hit))
-                if (Lift(hit.Factors, hit.P, ceiling) is { } proof)
-                    return proof;
-            return null;
+            if (PendingWorkerHits.Count == 0)
+                return null;
+            int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
+            var snapshot = new List<WorkerHit>(PendingWorkerHits.Count);
+            while (PendingWorkerHits.TryDequeue(out var item))
+                snapshot.Add(item);
+
+            var verified = new List<int[]>();
+            var deferred = new List<WorkerHit>();
+            foreach (var hit in snapshot.OrderBy(static h => h.Factors.Length))
+            {
+                if (hit.P == 0)
+                {
+                    if (!Exact(hit.Factors))
+                        throw new InvalidDataException("Invalid exact live identity");
+                    if (hit.Factors.Length < effCeiling * Width)
+                        verified.Add(hit.Factors);
+                    else
+                        deferred.Add(hit);
+                }
+                else if (Lift(hit.Factors, hit.P, effCeiling) is { } proof)
+                {
+                    verified.Add(proof);
+                }
+            }
+
+            verified.Sort(static (a, b) => a.Length.CompareTo(b.Length));
+            int[]? best = verified.Count > 0 ? verified[0] : null;
+            for (int i = 1; i < verified.Count; i++)
+                PendingWorkerHits.Enqueue(new(0, verified[i]));
+            foreach (var item in deferred)
+                PendingWorkerHits.Enqueue(item);
+            return best;
         }
         public LiveState Freeze()
         {
