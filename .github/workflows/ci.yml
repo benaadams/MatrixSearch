@@ -85,6 +85,8 @@ jobs:
         run: dotnet run --file tools/CheckMath.cs
       - name: Verify local restrictions
         run: dotnet run --file tools/Rank47/Corrections/Subproblems216.cs
+      - name: Verify the F11 Split core retention bounds
+        run: dotnet run --file tools/Rank47/SplitCoreCheck.cs
       - name: Verify rank certificates
         run: >-
           dotnet run --project tools/Rank47/Certificate --

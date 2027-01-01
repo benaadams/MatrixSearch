@@ -98,6 +98,16 @@ internal static partial class RankGpu
                     }
 
                     RetainPassResult(ref st, ref state, result.X, result.Errors);
+                    if (st.Residual?.ChangedTie is { } tie)
+                    {
+                        JointUnchangedRecruitStarts++;
+                        JointChangedTieTried += tie.Tried;
+                        if (tie.Candidate is { } alternative)
+                        {
+                            JointChangedTieOffered++;
+                            OfferJointCandidate(ref st, ref state, alternative, result.Errors, fromGpuPass: true, changedTie: true);
+                        }
+                    }
                     for (int axis = 0; axis < st.Axes.Length; axis++)
                         st.Axes[axis] = (st.Axes[axis] + 1) % 3;
                 }

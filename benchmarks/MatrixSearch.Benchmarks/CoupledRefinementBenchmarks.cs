@@ -8,7 +8,9 @@ namespace MatrixSearch.Benchmarks;
 [MemoryDiagnoser]
 public class CoupledRefinementBenchmarks
 {
-    private const int Prime = 7;
+    /// <summary>Use the F7 single-product case and the F11 two-product case.</summary>
+    [Params(7, 11)]
+    public int Prime { get; set; }
     private int[] _parent = null!;
 
     /// <summary>Use the same parent, random draws and helper window in both methods.</summary>
@@ -34,10 +36,12 @@ public class CoupledRefinementBenchmarks
 
     private int Repair(bool target)
     {
-        if (!TryMultiProductNonlinearRepair(_parent, Prime, null, [], new Random(6),
+        if (!TryMultiProductNonlinearRepair(_parent, Prime, null, [], new Random(Prime == 7 ? 6 : 1),
             out _, out _, out _, out _, out _, out _, out _, out _, out _, out var metrics, out _,
-            strictSingleLegHelpers: true, allowPartialCover: true, targetCoupled: target))
+            strictSingleLegHelpers: Prime == 7, allowPartialCover: true, targetCoupled: target))
             throw new InvalidDataException("Missing repair candidate.");
+        if (target && (!metrics.CoupledKept || metrics.CoupledPairKept != (Prime == 11)))
+            throw new InvalidDataException("Unexpected coupled refinement.");
         return metrics.CoupledEvaluated;
     }
 }

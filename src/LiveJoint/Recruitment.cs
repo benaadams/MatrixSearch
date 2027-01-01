@@ -21,7 +21,7 @@ internal static partial class RankGpu
                 if (targets.Length >= 2 && TargetsPass(proposed, p, targets, requireSpan: true))
                 {
                     state.MultiBlockRecruitMode = true;
-                    state.GroupedRecruitMode = grouped;
+                    state.GroupedRecruitWidth = grouped ? slots.Length : 0;
                     state.MultiBlockTargets = targets;
                     state.MultiBlockProtected = protectedBlocks;
                     window = BuildRecruitWindow(job, lane, rng, proposed, slots, mask, targets, protectedBlocks,
@@ -41,7 +41,7 @@ internal static partial class RankGpu
                     (single, _, _) = LiveState.AbsorbAndRefill(single, p);
                 if (LiveState.ActiveProductsOnBlock(single, target) >= 7)
                 {
-                    state.GroupedRecruitMode = singleGrouped;
+                    state.GroupedRecruitWidth = singleGrouped ? singleSlots.Length : 0;
                     window = BuildRecruitWindow(job, lane, rng, single, singleSlots, singleMask, [target], [],
                         singleUnapplied, LiveState.BlockHasFullLocalSpan(single, p, target), ref state);
                     return true;

@@ -111,6 +111,7 @@ internal static partial class RankGpu
         private readonly byte[] rhs = GC.AllocateUninitializedArray<byte>(4096);
         private int[]? rhsFactors, residualFactors, residual;
         internal (int Tried, bool Accepted) ShortlistTail;
+        internal (int Tried, int[]? Candidate)? ChangedTie;
 
         internal int[]? For(int[] x, int modulus) =>
             modulus == p && ReferenceEquals(x, residualFactors) ? residual : null;
@@ -129,6 +130,7 @@ internal static partial class RankGpu
         {
             ArgumentOutOfRangeException.ThrowIfNotEqual(modulus, p);
             ShortlistTail = default;
+            ChangedTie = null;
             if (ReferenceEquals(x, rhsFactors))
                 return rhs;
             if (For(x, p) is { } verified)
@@ -157,7 +159,8 @@ internal static partial class RankGpu
 
     internal sealed record JointPrepared(int[] X, int P, int[] Starts, int[] Axes, int[][]? Images,
         int[]?[][]? Blocks, int Cols, int Trials, uint Seed, int[] Offsets, int[] Terms, byte[] Rhs,
-        Func<int[], bool>? Accept, int MaxDistinct = DefaultJointMaxDistinct, int ScoreCeiling = int.MaxValue, JointResidual? Residual = null)
+        Func<int[], bool>? Accept, int MaxDistinct = DefaultJointMaxDistinct, int ScoreCeiling = int.MaxValue, JointResidual? Residual = null,
+        bool CollectChangedTie = false)
     {
         internal int ReplayLimit => Math.Clamp(MaxDistinct, 1, 256);
 
@@ -174,7 +177,7 @@ internal static partial class RankGpu
     internal static JointPrepared PrepareJoint(int[] x, int p, int[] starts, int[] axes, int[][]? images,
         int seed, int trials, int[]?[][]? blocks = null, Func<int[], bool>? accept = null, int maxDistinct = DefaultJointMaxDistinct,
         int[]? knownSparseSupport = null, int scoreCeiling = int.MaxValue, TiedColumnWorkspace? workspace = null,
-        JointResidual? residual = null)
+        JointResidual? residual = null, bool collectChangedTie = false)
     {
         int n = 16 * starts.Length;
         int[] offsets = workspace is not null ? workspace.EnsureOffsets(n + 1) : GC.AllocateUninitializedArray<int>(n + 1);
@@ -195,7 +198,7 @@ internal static partial class RankGpu
         int[] terms = TryGetEditableColumns(axes, images, blocks, editable)
             ? BuildJointColumns(x, p, starts, axes, editable, offsets, inverse)
             : BuildTiedColumns(x, p, starts, axes, images, blocks, offsets, inverse, workspace);
-        return new(x, p, starts, axes, images, blocks, n, trials, (uint)seed, offsets, terms, rhs, accept, maxDistinct, scoreCeiling, residual);
+        return new(x, p, starts, axes, images, blocks, n, trials, (uint)seed, offsets, terms, rhs, accept, maxDistinct, scoreCeiling, residual, collectChangedTie);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

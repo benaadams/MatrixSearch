@@ -67,11 +67,12 @@ The short job measured these per-operation costs on a Ryzen 9 9950X running .NET
 | Prepare 16 fibres | 2.67 µs | 0.09 µs | 6,712 B |
 | Absorb and refill a dependent column | 35.7 µs | 1.52 µs | 8,856 B |
 | Open three paired-rank repair steps at rank 44 | 65.54 ms | 0.374 ms | 200.7 KiB |
-| Prepare, replay and score three rotated Joint passes at rank 44 | 7.57 µs | 0.20 µs | 75.75 KiB |
+| Prepare, replay and score three rotated Joint passes at rank 44 | 9.25 µs | 0.66 µs | 75.8 KiB |
 | Build rank-46 Jacobian witnesses without retaining a reduction | 2.16 ms | 0.10 ms | 39.82 KiB |
-| Repair a rank-46 parent modulo 7 with coupled refinement and cached Jacobian profiles | 13.84 ms | 0.18 ms | 274.2 KiB |
+| Repair a rank-46 parent modulo 7 with a single coupled edit and cached Jacobian profiles | 15.54 ms | 1.08 ms | 297.21 KiB |
+| Repair a rank-46 parent modulo 11 with a two-product edit and cached Jacobian profiles | 21.54 ms | 0.53 ms | 327.24 KiB |
 
-Run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*JointReplayBenchmarks*' '*JacobianBenchmarks*' '*CoupledRefinementBenchmarks*' --job short` to reproduce the final three rows. Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
+Run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*JointReplayBenchmarks*' '*JacobianBenchmarks*' '*CoupledRefinementBenchmarks*' --job short` to reproduce the final four rows. Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
 
 The [paired-rank benchmark](../benchmarks/MatrixSearch.Benchmarks/PairedDeficitBenchmarks.cs) starts with a rank-44 formula modulo 7, clears three coordinates and checks that all 216 blocks still pass activity and span. It measures three opening steps without polishing. To reproduce that row, run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*PairedDeficitBenchmarks*' --job short`.
 
@@ -162,7 +163,11 @@ For `--live --skip-47`, the worker reads these trial multipliers at startup and 
 
 `MATRIX_LOWER_TRIAL_SCALE` supplies a shared multiplier for either engine without an explicit setting. For example, setting it to `2` and setting `MATRIX_LOWER_PRIME_TRIAL_SCALE=1` gives 2,048 and 8,192 trials. Runs including rank 47 use 2,048 and 4,096. Signed orbit batches have separate fixed budgets.
 
-For ordinary Joint passes, `JointShortlistTailSystems` counts systems that needed more than 24 guarded replays. `JointShortlistTailTried` counts the extra proposals and `JointShortlistTailAccepted` counts passes recovered from that group. See the [Joint search description](rank-search.md) for the separate checks on grouped replacements and coupled edits.
+The Prime trial totals include stationary even trials whose score and zero delta the kernel can write directly. After a CUDA build on Windows, run `dotnet run --file tools/CheckPrimeStationarity.cs -- bin/matrix_field.dll` to compare those trials with padded controls and check the raw scores and compacted results. On Linux pass `bin/libmatrix_field.so`.
+
+For ordinary Joint passes, `JointShortlistTailSystems` counts systems that needed more than 24 guarded replays to select the continuation. `JointShortlistTailTried` counts the extra proposals and `JointShortlistTailAccepted` counts passes recovered from that group. For first-pass recruitment, `JointUnchangedRecruitStarts` counts accepted inputs, `JointChangedTieTried` counts additional tied finalists checked and `JointChangedTieOffered` counts changed alternatives submitted to the archive. `JointChangedTieRetained` counts offers that set a record. These extra checks share the 48-proposal limit and leave the continuation counters unchanged.
+
+`JointEightDonorTried` and `JointEightDonorGains` count 12-slot grouped windows and those that update an archive. `JointNineDonorTried` and `JointNineDonorGains` give the corresponding counts for 13 slots. For two-product edits, compare `JointMultiCoupledPairKept` before CUDA with `JointMultiCoupledPairUnobstructed` after refreshing the Jacobian and `JointMultiCoupledPairRetained` after archive selection. The [Joint search description](rank-search.md) explains the projection and guard checks.
 
 In `status.json`, `live.scheduler.fieldTrials` reports `primePerFibre`, `jointPerSystem` and the worker totals `primeTrialsRun` and `jointTrialsRun`. Each Prime lane has 16 fibres. Joint skips systems with no terms. Divide the totals by `live.usage.elapsedSeconds` for trial rates. These counters reset on worker startup. Multiple trials can yield the same proposal, so compare retained improvements per hour and parent jobs per second as well.
 

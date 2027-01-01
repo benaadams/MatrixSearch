@@ -128,6 +128,95 @@ public sealed class JointShortlistTests
         Assert.Equal(25, calls);
     }
 
+    /// <summary>Keep an unchanged continuation while offering the first changed, verified tie.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChangedTiePreservesContinuation(bool compact)
+    {
+        int[] x = Parent();
+        x[1] = 1;
+        int calls = 0;
+        var cache = new JointResidual(7);
+        var prep = PrepareJoint(x, 7, [0], [0], null, 1, 5, accept: y =>
+        {
+            calls++;
+            return y[1] != 2;
+        }, residual: cache, collectChangedTie: true);
+        byte[] delta = [.. new byte[16], .. TiedDeltas(3)];
+        var result = compact
+            ? ReplayJointTop(prep, delta, [64, 64, 64, 64], 4)
+            : ReplayJoint(prep, [.. new byte[16], .. delta], [64, 64, 64, 64, 64]);
+        Assert.Equal(3, calls);
+        Assert.Equal(x, result.X);
+        Assert.Equal(1, result.X[1]);
+        Assert.Equal(64, result.Errors);
+        Assert.Equal((0, false), cache.ShortlistTail);
+        Assert.Equal(2, cache.ChangedTie?.Tried);
+        int[] tie = Assert.IsType<int[]>(cache.ChangedTie?.Candidate);
+        Assert.Equal(3, tie[1]);
+        Assert.Equal(FieldResidual(tie, 7), cache.For(tie, 7));
+        Assert.Null(cache.For(result.X, 7));
+        Assert.Equal(prep.Rhs.ToArray(), cache.PrepareRhs(result.X, 7, null));
+        Assert.Null(cache.ChangedTie);
+    }
+
+    /// <summary>Extra guard checks share the original limit and stop before a higher score.</summary>
+    [Theory]
+    [InlineData(false, 3, 64, 1)]
+    [InlineData(true, 1, 64, 1)]
+    [InlineData(true, 3, 65, 2)]
+    [InlineData(true, 2, 64, 2)]
+    public void ChangedTieHonorsGuardBudget(bool enabled, int limit, int lastScore, int expectedCalls)
+    {
+        int[] x = Parent();
+        x[1] = 1;
+        int calls = 0;
+        var cache = new JointResidual(7);
+        var prep = PrepareJoint(x, 7, [0], [0], null, 1, 3, accept: _ => ++calls != 2,
+            maxDistinct: limit, residual: cache, collectChangedTie: enabled);
+        byte[] delta = [.. new byte[16], .. TiedDeltas(2)];
+        var result = ReplayJointTop(prep, delta, [64, 64, lastScore], 3);
+        Assert.Equal(x, result.X);
+        Assert.Equal(expectedCalls, calls);
+        Assert.Equal(enabled, cache.ChangedTie.HasValue);
+        Assert.Null(cache.ChangedTie?.Candidate);
+    }
+
+    /// <summary>Only an unchanged guarded winner with an archive destination starts a tie search.</summary>
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void TieSearchRequiresAnEligibleWinner(bool guard, bool destination, bool unchanged)
+    {
+        int[] x = Parent();
+        x[1] = 1;
+        int calls = 0;
+        var cache = new JointResidual(7);
+        var prep = PrepareJoint(x, 7, [0], [0], null, 1, 2,
+            accept: guard ? _ => ++calls > 0 : null, residual: destination ? cache : null, collectChangedTie: true);
+        // Trial two has a deliberately bad score and must never be replayed.
+        byte[] delta = new byte[32];
+        if (!unchanged)
+            delta[1] = 1;
+        delta[17] = 6;
+        var result = ReplayJointTop(prep, delta, [64, 64], 2);
+        Assert.Equal(unchanged ? 1 : 2, result.X[1]);
+        Assert.Equal(guard ? 1 : 0, calls);
+        Assert.Null(cache.ChangedTie);
+    }
+
+    /// <summary>Recompute the residual of a changed tie before offering it.</summary>
+    [Fact]
+    public void ChangedTieRejectsInvalidScore()
+    {
+        var prep = PrepareJoint(Parent(), 7, [0], [0], null, 1, 2,
+            accept: _ => true, residual: new(7), collectChangedTie: true);
+        byte[] delta = [.. new byte[16], .. TiedDeltas(1)];
+        Assert.Throws<InvalidDataException>(() => ReplayJointTop(prep, delta, [63, 63], 2));
+    }
+
     // This product covers one of 64 target entries. Each delta adds a single
     // off-target entry without touching the covered one, so all trials tie at 64.
     private static int[] Parent()

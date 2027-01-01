@@ -19,11 +19,11 @@ public sealed class GroupedDonorTests
         [33, 35, 37, 39, 43, 45]
     ];
 
-    /// <summary>Every outside product belongs to exactly one of the seven passing teams.</summary>
+    /// <summary>Exercise both eight-donor shapes and the nine-donor deletion screen.</summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void EveryAnchorFindsItsTeamRegardlessOfProductOrder(bool reverse)
+    public void EveryAnchorGrowsBothWindowSizesRegardlessOfProductOrder(bool reverse)
     {
         int[] original = Parent();
         int Map(int t) => reverse ? 45 - t : t;
@@ -40,24 +40,40 @@ public sealed class GroupedDonorTests
             if ((sub.WorstActiveMask & (1UL << anchor)) != 0)
                 continue;
             int[] team = Teams.Single(group => group.Contains(Map(anchor)));
-            ulong donors = LiveState.FindDonorGroup(x, P, residual, sub, 2 * draw++ + 1);
-            Assert.Equal(Mask(team.Select(Map)), donors);
+            int seed = 2 * draw++ + 1;
+            ulong donors = LiveState.FindDonorGroup(x, P, residual, sub, seed);
+            Assert.Equal(Mask(team.Select(Map)), donors & Mask(team.Select(Map)));
+            CheckProjectedRanks(x, donors, sub.WorstBlock);
+
+            ulong transversal = LiveState.FindDonorGroup(x, P, residual, sub, seed + 2 * 42);
+            Assert.NotEqual(0UL, transversal & (1UL << anchor));
+            foreach (int[] group in Teams)
+                Assert.NotEqual(0UL, transversal & Mask(group.Select(Map)));
+            CheckProjectedRanks(x, transversal, sub.WorstBlock);
+
+            ulong nine = LiveState.FindDonorGroup(x, P, residual, sub, seed + 4 * 42);
+            Assert.NotEqual(0UL, nine & (1UL << anchor));
+            CheckProjectedRanks(x, nine, sub.WorstBlock, 9);
         }
     }
 
     /// <summary>Check the editable window, locked subset and every fixed factor.</summary>
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void GroupedRecruitmentKeepsAllOtherProductsFixed(bool multi, bool strassenMode)
+    [InlineData(false, false, 8)]
+    [InlineData(false, true, 8)]
+    [InlineData(true, true, 8)]
+    [InlineData(false, false, 9)]
+    [InlineData(false, true, 9)]
+    [InlineData(true, true, 9)]
+    public void GroupedRecruitmentKeepsAllOtherProductsFixed(bool multi, bool strassenMode, int donorCount)
     {
         int[] x = Parent();
         int[] before = (int[])x.Clone();
         ulong active = Mask([22, 29, 40, 41]);
         int groupedCount = 0;
-        for (int seed = 1; seed < 16; seed += 2)
+        for (int draw = 1; draw < 16; draw += 2)
         {
+            int seed = donorCount == 9 ? draw + 4 * 42 : draw;
             int[] proposal, targets, slots;
             ulong locked;
             bool grouped;
@@ -81,9 +97,11 @@ public sealed class GroupedDonorTests
             }
             groupedCount++;
             Assert.Equal(169, targets[0]);
-            Assert.Equal(10, slots.Length);
+            Assert.Equal(4 + donorCount, slots.Length);
             ulong window = Mask(slots);
-            Assert.Contains(Teams, team => (Mask(team) | active) == window);
+            if (donorCount == 8)
+                Assert.Contains(Teams, team => (Mask(team) & window) == Mask(team));
+            CheckProjectedRanks(x, window & ~active, targets[0], donorCount);
             Assert.Equal(active, locked & active);
             Assert.Equal(0UL, locked & ~window);
             Assert.True(LiveState.FullFeasible(proposal, P));
@@ -98,6 +116,49 @@ public sealed class GroupedDonorTests
         }
         Assert.True(groupedCount > 0);
         Assert.Equal(before, x);
+    }
+
+    // Recompute on the original parent with scalar elimination, independently
+    // of the incremental byte bases used by the window selector.
+    private static void CheckProjectedRanks(int[] x, ulong donors, int block, int count = 8)
+    {
+        int[] ids = Enumerable.Range(0, 46).Where(t => (donors & (1UL << t)) != 0).ToArray();
+        Assert.Equal(count, ids.Length);
+        int[] ranks = [Rank(0), Rank(1), Rank(2)];
+        foreach (int r in ranks)
+            Assert.InRange(r, 4, 4 + count - 7);
+        if (count == 9)
+        {
+            foreach (int omitted in ids)
+            {
+                int drops = 0;
+                for (int a = 0; a < 3; a++)
+                    if (Rank(a, omitted) < ranks[a])
+                        drops++;
+                Assert.InRange(drops, 0, 1);
+            }
+        }
+
+        int Rank(int a, int omit = -1)
+        {
+            var rows = ids.Where(t => t != omit).Select(t => x.AsSpan(t * Width + 16 * a, 16).ToArray()).ToArray();
+            int rank = 0;
+            foreach (int c in Enumerable.Range(0, 16).Except(LiveState.BlockCoords216[block][a]))
+            {
+                int pivot = Array.FindIndex(rows, rank, row => row[c] != 0);
+                if (pivot < 0)
+                    continue;
+                (rows[pivot], rows[rank]) = (rows[rank], rows[pivot]);
+                for (int i = rank + 1; i < rows.Length; i++)
+                {
+                    int f = rows[i][c];
+                    for (int j = 0; j < 16; j++)
+                        rows[i][j] = (rows[i][j] * rows[rank][c] - f * rows[rank][j]) % P;
+                }
+                rank++;
+            }
+            return rank;
+        }
     }
 
     /// <summary>Reject an external error, an active leg spilling outside, and a two-leg outsider.</summary>
