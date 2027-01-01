@@ -40,6 +40,7 @@ internal static partial class RankGpu
         private readonly Dictionary<string, List<int>> buckets = [];
         private readonly Dictionary<int, LiveEquivalence> descriptors = [];
         private bool ready;
+        internal bool IsReady => ready;
 
         public object Summary() => new
         {
@@ -81,6 +82,15 @@ internal static partial class RankGpu
                 buckets.Add(eq.Signature, ids = []);
             ids.Add(id);
             descriptors.Add(id, eq);
+        }
+
+        private void Unindex(int id)
+        {
+            string key = descriptors[id].Signature;
+            buckets[key].Remove(id);
+            if (buckets[key].Count == 0)
+                buckets.Remove(key);
+            descriptors.Remove(id);
         }
 
         internal static void Verify(int[] x)
@@ -165,11 +175,7 @@ internal static partial class RankGpu
                 // removing all incident edges before their index is reused.
                 target = Enumerable.Range(0, Nodes.Count).Where(i => i != source && Nodes[i].Rank > 47)
                     .MinBy(i => Nodes[i].LastUse + 4 * Math.Min(16, Nodes[i].Reward));
-                var key = descriptors[target].Signature;
-                buckets[key].Remove(target);
-                if (buckets[key].Count == 0)
-                    buckets.Remove(key);
-                descriptors.Remove(target);
+                Unindex(target);
                 foreach (var node in Nodes)
                     node.Next.Remove(target);
                 Replacements++;
@@ -191,8 +197,13 @@ internal static partial class RankGpu
                 throw new ArgumentOutOfRangeException(nameof(source));
             if (factors.Length > 54 * Width && !endpoint)
                 return false;
-            Observations++;
             int id = Resolve(factors, source, out bool added);
+            return ObserveResolved(source, id, added, endpoint);
+        }
+
+        private bool ObserveResolved(int source, int id, bool added, bool endpoint)
+        {
+            Observations++;
             Node child = Nodes[id];
             resolved = child.Key;
             child.Arrivals++;

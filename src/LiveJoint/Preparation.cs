@@ -415,19 +415,7 @@ internal static partial class RankGpu
                         starts = Array.ConvertAll(coreMergedIds, static t => t * Width);
                         knownFlatVerdict = coreMergedVerdict;
                         int[] coreAxes = LiveState.SelectBlockAwareJointAxes(x, p, coreMergedIds, null, rng);
-                        if (state.StrictNonlinearMask != 0)
-                        {
-                            for (int i = 0; i < coreMergedIds.Length; i++)
-                            {
-                                int t = coreMergedIds[i];
-                                if (((state.StrictNonlinearMask >> t) & 1UL) == 0)
-                                    continue;
-                                int prevIdx = Array.IndexOf(curIds, t);
-                                if (prevIdx >= 0 && prevIdx < axes.Length)
-                                    coreAxes[i] = axes[prevIdx];
-                            }
-                        }
-                        axes = coreAxes;
+                        axes = PreserveStrictHelperAxesOnExchange(curIds, axes, coreMergedIds, coreAxes, state.StrictNonlinearMask);
                     }
                 }
 
@@ -470,6 +458,53 @@ internal static partial class RankGpu
                 alive ? win.Starts.Length : 0);
         }
 
+        internal static (bool Alive, bool Perturb, bool ExactSeededFirstPassViable, ulong StrictNonlinearMask,
+            int[] Starts, int[] Axes, int[] X, (int Cell, int Weight)[][]? MultiBaseWitnesses, Func<int[], bool>? Accept)
+            ProbeStrictNonlinearJointWindowForTest(LiveState.PrimeLane lane, int seed, long cutTurn, int slotIndex = 0)
+        {
+            var (_, _, parent) = lane.SelectFeasibleParentEntry(cutTurn);
+            int widthIdx = (int)(((cutTurn / 6) + cutTurn) & 3);
+            bool perturb = (((cutTurn / 12) + cutTurn) & 1) == 1;
+            var job = new PlannedJointJob(
+                SourceKind: 1,
+                Target: -1,
+                P: lane.P,
+                ParentRank: lane.Rank,
+                WidthIdx: widthIdx,
+                Perturb: perturb,
+                UseQuotient: true,
+                Exploratory: false,
+                BlockRecruit: false,
+                MultiBlockRecruit: false,
+                CutTurn: cutTurn,
+                Parent: parent,
+                PrimeLane: lane,
+                Seed: seed);
+            JointProgress state = default;
+            bool alive = TryPrepareJointJob(job, slotIndex, ref state, out var win);
+            return (alive, perturb, state.ExactSeededFirstPassViable, state.StrictNonlinearMask,
+                alive ? win.Starts : [], alive ? win.Axes : [], alive ? win.X : [], state.MultiBaseWitnesses,
+                alive ? win.Accept : null);
+        }
+
+        internal static int[] PreserveStrictHelperAxesOnExchange(
+            ReadOnlySpan<int> prevIds,
+            ReadOnlySpan<int> prevAxes,
+            ReadOnlySpan<int> nextIds,
+            int[] candidateAxes,
+            ulong strictNonlinearMask)
+        {
+            if (strictNonlinearMask == 0)
+                return candidateAxes;
+            for (int i = 0; i < nextIds.Length; i++)
+            {
+                int prevIdx = prevIds.IndexOf(nextIds[i]);
+                if (prevIdx >= 0 && prevIdx < prevAxes.Length)
+                    candidateAxes[i] = prevAxes[prevIdx];
+            }
+            return candidateAxes;
+        }
+
         internal static bool SameParentFactors(int[] x, byte[] parent)
         {
             if (x.Length != parent.Length)
@@ -491,13 +526,13 @@ internal static partial class RankGpu
                 if (LiveState.TryMultiProductNonlinearRepair(x, p, lane.BasisInv, [], rng,
                     out int[] multiNlX, out ulong nonlinearMask, out int[] helperIds, out int[] helperAxes,
                     out int beforeHelperCleared, out int witCleared, out bool stillObs,
-                    out var baseWits, out var nlOutcome, out var nlCov,
+                    out var baseWits, out var nlOutcome, out var nlCov, out bool enforcedSingleLeg,
                     strictSingleLegHelpers: strict, allowPartialCover: true))
                 {
                     x = multiNlX;
                     state.WitnessEscaped = true;
                     state.MultiNonlinearApplied = true;
-                    state.StrictNonlinearMask = strict ? nonlinearMask : 0;
+                    state.StrictNonlinearMask = enforcedSingleLeg ? nonlinearMask : 0;
                     state.MultiNonlinearStrictCovered = nlOutcome == LiveState.NonlinearRepairOutcome.StrictFullCover;
                     state.MultiNonlinearStillObstructed = stillObs;
                     state.MultiCoverage = nlCov;

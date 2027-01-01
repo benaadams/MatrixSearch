@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 
 internal static partial class RankGpu
 {
@@ -28,8 +29,10 @@ internal static partial class RankGpu
 
         internal readonly Queue<(PrimeLane Lane, int[] SnapshotX, int[] BasisSnap, int Seed)> cleanPolishPending = new();
         private readonly ConcurrentQueue<CleanPolishOutcome> cleanPolishDone = new();
+        private readonly Queue<Task> cleanPolishFaulted = new();
         private readonly object cleanPolishGate = new();
         internal Task? cleanPolishWorker;
+        internal Action<int, string>? beforeCleanPolishItemForTest;
         private int cleanPolishSeedCounter = 413;
 
         private static ulong HashFactors64(ReadOnlySpan<int> f)
@@ -120,6 +123,7 @@ internal static partial class RankGpu
                         }
                     }
 
+                    beforeCleanPolishItemForTest?.Invoke(item.Lane.P, item.Lane.Origin);
                     var (bestX, bestErr, structX, structErr, attempts) = RunMultiAttemptCleanPolish(
                         item.SnapshotX, item.Lane.P, item.BasisSnap, item.Seed);
                     int p = item.Lane.P, w = item.Lane.Rank * Width;
@@ -173,6 +177,8 @@ internal static partial class RankGpu
                 {
                     lock (cleanPolishGate)
                     {
+                        if (cleanPolishWorker != null)
+                            cleanPolishFaulted.Enqueue(cleanPolishWorker);
                         cleanPolishWorker = cleanPolishPending.Count > 0
                             ? Task.Run(RunCleanCpuPolishLoop)
                             : null;
@@ -317,16 +323,68 @@ internal static partial class RankGpu
                 hA < hB || (hA == hB && (exA > exB || (exA == exB && (shA < shB || (shA == shB && (pcA < pcB || (pcA == pcB && errA < errB)))))));
         }
 
+        private static void SurfaceFaultedWorkerTasks(Queue<Task> faultedQueue, object gate)
+        {
+            List<Task>? drained = null;
+            lock (gate)
+            {
+                // Tasks enter faultedQueue only from their loop's finally block on an unhandled exception,
+                // so awaiting them immediately closes the tiny window before the CLR marks Task.IsCompleted.
+                while (faultedQueue.Count > 0)
+                {
+                    drained ??= new List<Task>(faultedQueue.Count);
+                    drained.Add(faultedQueue.Dequeue());
+                }
+            }
+            if (drained == null)
+                return;
+            if (drained.Count == 1)
+            {
+                drained[0].GetAwaiter().GetResult();
+                return;
+            }
+            List<Exception>? exceptions = null;
+            for (int i = 0; i < drained.Count; i++)
+            {
+                try
+                {
+                    drained[i].GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    exceptions ??= new List<Exception>(drained.Count);
+                    exceptions.Add(ex);
+                }
+            }
+            if (exceptions is { Count: 1 })
+                ExceptionDispatchInfo.Capture(exceptions[0]).Throw();
+            if (exceptions is { Count: > 1 })
+                throw new AggregateException(exceptions);
+        }
+
         internal void CollectCleanCpuPolish(bool finish)
         {
             if (finish)
             {
-                Task? worker;
-                lock (cleanPolishGate)
-                    worker = cleanPolishWorker;
-                if (worker != null)
+                while (true)
                 {
-                    worker.GetAwaiter().GetResult();
+                    Task? worker;
+                    lock (cleanPolishGate)
+                        worker = cleanPolishWorker;
+                    if (worker == null)
+                        break;
+                    try
+                    {
+                        worker.GetAwaiter().GetResult();
+                    }
+                    catch
+                    {
+                        lock (cleanPolishGate)
+                        {
+                            if (!cleanPolishFaulted.Contains(worker))
+                                cleanPolishFaulted.Enqueue(worker);
+                        }
+                    }
                     lock (cleanPolishGate)
                     {
                         if (ReferenceEquals(cleanPolishWorker, worker) && cleanPolishPending.Count == 0)
@@ -346,7 +404,8 @@ internal static partial class RankGpu
                 }
 
                 bool anyGain = false;
-                bool sameBasis = done.BasisSnap.AsSpan().SequenceEqual(done.Lane.BasisInv);
+                bool sameBasis = (IsIdentityFrame48(done.BasisSnap) && IsIdentityFrame48(done.Lane.BasisInv)) ||
+                    done.BasisSnap.AsSpan().SequenceEqual(done.Lane.BasisInv);
                 if (done.BestErrors > 0 && done.BestErrorX.Length == done.Lane.Rank * Width)
                 {
                     done.Lane.LastCleanPolishedHash = HashFactors64(done.BestErrorX);
@@ -367,6 +426,7 @@ internal static partial class RankGpu
                 if (anyGain)
                     CleanCpuPolishGains++;
             }
+            SurfaceFaultedWorkerTasks(cleanPolishFaulted, cleanPolishGate);
         }
 
         internal void EnqueueCleanPolishOutcomeForTest(

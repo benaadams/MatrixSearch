@@ -40,10 +40,23 @@ internal static partial class RankGpu
                     {
                         field = value;
                         CurrentGeneration++;
+                        ExternalCurrentGeneration++;
                     }
                 }
             } = [];
             public int Errors { get; set; }
+
+            // Ordered FIFO Prime commits advance CurrentGeneration (so prefetched continuations refresh)
+            // without incrementing ExternalCurrentGeneration (so overlapping anchored Prime commits are not suppressed).
+            internal void CommitOrderedPrimeCurrent(int[] next)
+            {
+                if (!ReferenceEquals(Current, next))
+                {
+                    long extGen = ExternalCurrentGeneration;
+                    Current = next;
+                    ExternalCurrentGeneration = extGen;
+                }
+            }
 
             [JsonIgnore]
             internal LiveState? OwnerState;
@@ -51,6 +64,8 @@ internal static partial class RankGpu
             internal int CachedLaneIndex = -1;
             [JsonIgnore]
             internal long CurrentGeneration;
+            [JsonIgnore]
+            internal long ExternalCurrentGeneration;
             [JsonIgnore]
             internal long BaselinePrimeVisits = -1;
             [JsonIgnore]
@@ -284,14 +299,14 @@ internal static partial class RankGpu
                 }
                 if (mod == 2)
                 {
-                    if (HasActiveFloorEscape && (IsPinnedAtCrossFloor || ((turn / 6) & 1) == 1))
+                    if (HasActiveFloorEscape && ((!DisablePrimeFloorGuard && IsPinnedAtCrossFloor) || ((turn / 6) & 1) == 1))
                         return (16, FloorBest, FloorBestErrors);
                     if (CrossBest.Length == width)
                         return (2, CrossBest, CrossBestErrors);
                 }
                 if (mod == 3)
                 {
-                    if (IsPinnedAtCrossFloor && HasActiveFloorEscape && ((turn / 6) & 1) == 1)
+                    if (!DisablePrimeFloorGuard && IsPinnedAtCrossFloor && HasActiveFloorEscape && ((turn / 6) & 1) == 1)
                         return (16, FloorBest, FloorBestErrors);
                     if (RepairBest.Length == width)
                         return (3, RepairBest, RepairErrors);

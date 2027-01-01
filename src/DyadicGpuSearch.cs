@@ -173,7 +173,7 @@ internal static partial class DyadicGpuSearch
         string[] sources =
         [
             "native/dyadic.cu", "src/DyadicGpu.cs", "src/DyadicGpuSearch.cs", "src/DyadicRules.cs",
-            "dyadic_gpu_verify.py", Path.Combine(AppContext.BaseDirectory, dyadicLibrary),
+            "src/IndependentVerifier.cs", Path.Combine(AppContext.BaseDirectory, dyadicLibrary),
             Path.Combine(AppContext.BaseDirectory, "MatrixSearch.dll")
         ];
         Program.Save(Path.Combine(directory, "settings.json"), new
@@ -301,9 +301,6 @@ internal static partial class DyadicGpuSearch
 
     private static string PolicyName(int policy) => policy switch { 0 => "explore", 1 => "guided", 2 => "mixed", 3 => "bridge", 4 => "bridge-tabu", _ => "portfolio" };
 
-    internal static void Verify(string directory)
-    {
-        string bundledVerifier = Path.Combine(AppContext.BaseDirectory, "dyadic_gpu_verify.py");
-        IndependentVerifier.Run(File.Exists(bundledVerifier) ? bundledVerifier : "dyadic_gpu_verify.py", directory);
-    }
+    internal static void Verify(string directory) =>
+        IndependentVerifier.VerifyDyadicGpu(directory);
 }

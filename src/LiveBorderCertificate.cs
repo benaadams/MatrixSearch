@@ -43,6 +43,74 @@ internal static partial class LiveBorder
         return null;
     }
 
+    internal static (int Rank, int Degree) ValidateCertificateJson(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || ReadInt("Side") != 4 ||
+            !HasText("Kind", "FormalBorder") || !HasText("Field", "Q") ||
+            root.TryGetProperty("Radicand", out _) || root.TryGetProperty("Grid", out _))
+            throw new InvalidDataException("Expected a rational 4x4 formal border certificate.");
+        int d = ReadInt("Degree");
+        if (d is < 1 or > 3 || ReadInt("TargetOrder") != d)
+            throw new InvalidDataException("Invalid formal border degree or target order.");
+        if (!root.TryGetProperty("Terms", out var terms) || terms.ValueKind != JsonValueKind.Array ||
+            terms.GetArrayLength() is < 1 or > 64)
+            throw new InvalidDataException("Invalid formal border terms.");
+
+        int rank = terms.GetArrayLength();
+        var f = new RationalFactors(new BigInteger[rank * 48 * (d + 1)], new BigInteger[rank * 3]);
+        var coefficients = new (BigInteger Num, BigInteger Den)[16 * (d + 1)];
+        int leg = 0;
+        foreach (var term in terms.EnumerateArray())
+        {
+            ReadLeg(term, "U");
+            ReadLeg(term, "V");
+            ReadLeg(term, "W");
+        }
+        if (!Verify(f, d, out _))
+            throw new InvalidDataException("Invalid formal border polynomial identity.");
+        return (rank, d);
+
+        int ReadInt(string name) =>
+            root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetInt32(out int number) ? number : throw new InvalidDataException($"Invalid formal border {name}.");
+
+        bool HasText(string name, string expected) =>
+            root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.ValueEquals(expected);
+
+        void ReadLeg(JsonElement term, string name)
+        {
+            if (term.ValueKind != JsonValueKind.Object || !term.TryGetProperty(name, out var powers) ||
+                powers.ValueKind != JsonValueKind.Array || powers.GetArrayLength() != d + 1)
+                throw new InvalidDataException($"Invalid formal border {name} polynomial.");
+            BigInteger common = 1;
+            int pos = 0;
+            bool nonzero = false;
+            foreach (var vector in powers.EnumerateArray())
+            {
+                if (vector.ValueKind != JsonValueKind.Array || vector.GetArrayLength() != 16)
+                    throw new InvalidDataException($"Invalid formal border {name} vector.");
+                foreach (var entry in vector.EnumerateArray())
+                {
+                    var coefficient = LiveReconstruction.ParseFractionElement(entry);
+                    coefficients[pos++] = coefficient;
+                    common = Lcm(common, coefficient.Den);
+                    nonzero |= !coefficient.Num.IsZero;
+                }
+            }
+            if (!nonzero)
+                throw new InvalidDataException($"Zero formal border {name} polynomial.");
+
+            int first = Offset(leg, d);
+            f.Den[leg++] = common;
+            for (int k = 0; k <= d; k++)
+                for (int j = 0; j < 16; j++)
+                {
+                    var (num, den) = coefficients[16 * k + j];
+                    f.X[first + 48 * k + j] = num * (common / den);
+                }
+        }
+    }
+
     // Remove arbitrary leg multipliers. Ratios of adjacent power pivots
     // can also undo an irrational dilation introduced by balancing.
     private static IEnumerable<double[]> Charts(double[] x, int d)

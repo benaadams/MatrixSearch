@@ -11,6 +11,8 @@
     <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
     <None Include="../../fixtures/partial.json" Link="fixtures/partial.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/rank48.json" Link="fixtures/rank48.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../fixtures/binary47.json" Link="fixtures/binary47.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../proofs/binary-circuit-3-4.json" Link="proofs/binary-circuit-3-4.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/field/clean_lower40_45.json" Link="clean_lower40_45.json"
           CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/field/**" Link="fixtures/field/%(RecursiveDir)%(Filename)%(Extension)"
@@ -18,6 +20,8 @@
     <None Include="../../fixtures/orbits/*" Link="fixtures/orbits/%(Filename)%(Extension)"
           CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../fixtures/checks/nonlinear-controls.json" Link="nonlinear-controls.json"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../tools/Rank47/Corrections/orbit-starts.json" Link="tools/Rank47/Corrections/orbit-starts.json"
           CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

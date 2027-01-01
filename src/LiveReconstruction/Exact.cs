@@ -46,33 +46,125 @@ internal static partial class LiveReconstruction
     internal static double[] ReadIdentity(byte[] bytes, int rank)
     {
         using var file = JsonDocument.Parse(bytes);
-        var root = file.RootElement;
-        var terms = root.GetProperty("Terms");
-        if (root.GetProperty("Side").GetInt32() != 4 || terms.GetArrayLength() != rank ||
-            root.TryGetProperty("Radicand", out _) || root.TryGetProperty("Kind", out _) ||
-            root.TryGetProperty("Field", out var field) && field.GetString() != "Q")
+        var factors = ParseCertificate(file.RootElement, out int actualRank, out bool rational, out _);
+        if (!rational || actualRank != rank)
             throw new InvalidDataException("Expected an ordinary rational 4x4 identity");
+        return Array.ConvertAll(factors, x => (double)x.Value.A / (double)x.Den);
+    }
+
+    internal static void ValidateCertificateJson(string json, out int rank, out bool rational, out string tag)
+    {
+        using var file = JsonDocument.Parse(json);
+        ParseCertificate(file.RootElement, out rank, out rational, out tag);
+    }
+
+    private static Number[] ParseCertificate(JsonElement root, out int rank, out bool rational, out string tag)
+    {
+        if (root.ValueKind != JsonValueKind.Object || root.GetProperty("Side").GetInt32() != 4 ||
+            root.TryGetProperty("Kind", out _) || root.TryGetProperty("Grid", out _))
+        {
+            throw new InvalidDataException("Invalid 4x4 certificate header");
+        }
+        rational = !root.TryGetProperty("Radicand", out var radEl);
+        int d = 0;
+        if (rational)
+        {
+            if (root.TryGetProperty("Field", out var fieldEl) && fieldEl.GetString() != "Q")
+                throw new InvalidDataException("Rational certificate declared non-Q field");
+            tag = "rational";
+        }
+        else
+        {
+            d = radEl.GetInt32();
+            if (d is 0 or 1)
+                throw new InvalidDataException("Invalid quadratic radicand");
+            if (d > 1)
+            {
+                int rt = (int)Math.Round(Math.Sqrt(d));
+                if ((long)rt * rt == d)
+                    throw new InvalidDataException("Square quadratic radicand");
+            }
+            string expectedField = d == -1 ? "Q(i)" : FormattableString.Invariant($"Q(sqrt({d}))");
+            if (root.TryGetProperty("Field", out var fieldEl) && fieldEl.GetString() != expectedField)
+                throw new InvalidDataException("Quadratic certificate field mismatch");
+            tag = "quadratic-" + d.ToString(CultureInfo.InvariantCulture);
+        }
+
+        var terms = root.GetProperty("Terms");
+        rank = terms.GetArrayLength();
+        if (rank is < 1 or > 256)
+            throw new InvalidDataException("Invalid certificate rank");
         var factors = new Number[rank * 48];
         int pos = 0;
         foreach (var term in terms.EnumerateArray())
+        {
             foreach (string name in new[] { "U", "V", "W" })
             {
                 var vector = term.GetProperty(name);
                 if (vector.GetArrayLength() != 16)
-                    throw new InvalidDataException("Invalid formula vector");
+                    throw new InvalidDataException("Invalid certificate leg length");
                 foreach (var entry in vector.EnumerateArray())
                 {
-                    string[] parts = entry.GetString()!.Split('/');
-                    BigInteger d = 1;
-                    if (parts.Length > 2 || !BigInteger.TryParse(parts[0], CultureInfo.InvariantCulture, out var n) ||
-                        parts.Length == 2 && !BigInteger.TryParse(parts[1], CultureInfo.InvariantCulture, out d) || d.Sign <= 0)
-                        throw new InvalidDataException("Invalid rational coefficient");
-                    factors[pos++] = Number.Create(n, 0, d);
+                    if (rational)
+                    {
+                        var (num, den) = ParseFractionElement(entry);
+                        factors[pos++] = Number.Create(num, 0, den);
+                    }
+                    else
+                    {
+                        if (entry.ValueKind != JsonValueKind.Array || entry.GetArrayLength() != 2)
+                            throw new InvalidDataException("Quadratic certificate coefficient must be a pair");
+                        var (na, da) = ParseFractionElement(entry[0]);
+                        var (nb, db) = ParseFractionElement(entry[1]);
+                        factors[pos++] = Number.Create(na * db, nb * da, da * db);
+                    }
                 }
             }
-        if (!Exact(factors, 0))
-            throw new InvalidDataException("Invalid exact identity");
-        return Array.ConvertAll(factors, x => (double)x.Value.A / (double)x.Den);
+        }
+        if (!Exact(factors, d))
+            throw new InvalidDataException($"Invalid exact {tag} certificate identity");
+        return factors;
+    }
+
+    internal static (BigInteger Num, BigInteger Den) ParseFractionElement(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Number)
+        {
+            if (!BigInteger.TryParse(element.GetRawText(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var intVal))
+                throw new InvalidDataException("Invalid integer certificate coefficient");
+            return (intVal, BigInteger.One);
+        }
+        if (element.ValueKind != JsonValueKind.String)
+            throw new InvalidDataException("Invalid certificate coefficient token");
+        string[] parts = (element.GetString() ?? throw new InvalidDataException("Null coefficient")).Split('/');
+        BigInteger den = BigInteger.One;
+        if (parts.Length is < 1 or > 2 ||
+            !BigInteger.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var num) ||
+            (parts.Length == 2 && !BigInteger.TryParse(parts[1], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out den)) ||
+            den.Sign <= 0)
+        {
+            throw new InvalidDataException("Invalid rational certificate coefficient");
+        }
+        return (num, den);
+    }
+
+    internal static string? ValidateBorderCertificateJson(string json, string label)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var (rank, degree) = LiveBorder.ValidateCertificateJson(root);
+        int separator = label.IndexOf('-');
+        if (separator < 0 || label[..separator] is not ("border" or "family" or "expansion" or "track" or "poles") ||
+            label[separator..] != FormattableString.Invariant($"-{rank}-{degree}"))
+            throw new InvalidDataException("Formal certificate label does not match the rank and degree");
+
+        var exact = root.GetProperty("Extraction");
+        if (exact.ValueKind == JsonValueKind.Null)
+            return null;
+        ParseCertificate(exact, out int extractedRank, out bool rational, out _);
+        if (!rational || extractedRank > rank)
+            throw new InvalidDataException("Invalid ordinary extraction from a formal certificate");
+        return exact.GetRawText();
     }
 
     // Clear denominators one product at a time, then lift each product to

@@ -99,7 +99,10 @@ internal static partial class RankGpu
             }
         }
 
-        internal void Execute(Checkpoint checkpoint, string checkpointPath)
+        internal void Execute(Checkpoint checkpoint, string checkpointPath) =>
+            ExecuteCore(checkpoint, checkpointPath, skipNativePrecheck: false);
+
+        internal void ExecuteCore(Checkpoint checkpoint, string checkpointPath, bool skipNativePrecheck)
         {
             using StartIndex? archive = settings.Explore ? new(directory, checkpoint.Archive, settings.Ranks, history) : null;
             RestoreRecords(checkpoint, checkpointPath, archive);
@@ -117,14 +120,20 @@ internal static partial class RankGpu
             started = DateTime.UtcNow;
             trial = request.SymmetrySeconds > 0 && verifiedRank == null ? new(started, request.SymmetrySeconds) : null;
             minutes = request.DeadlineUtc is DateTime until ? Math.Max(0, (until - started).TotalMinutes) : request.Minutes;
+            int rejectedAtStart = live?.RejectedCertificates.Count ?? 0;
 
             try
             {
                 var audits = new ReleaseWorker();
-                // Resume queued endpoints even if the restored rank or a stop file prevents another live round.
-                while (live?.TakeWorkerProof() is { } pendingProof)
-                    PromoteLive(pendingProof);
-                if (!Finished && completed - initialRounds < request.Rounds && timer.Elapsed.TotalMinutes < minutes &&
+                // Resume queued endpoints and pending certificates even if the restored rank or a stop file prevents another live round.
+                if (live != null)
+                {
+                    live.FlushPendingCertificates();
+                    while (live.TakeWorkerProof(verifiedRank ?? 48) is { } pendingProof)
+                        PromoteLiveOrRequeue(live, pendingProof);
+                    live.PromoteResearch(completed, population, history, ref verifiedRank, ref source);
+                }
+                if (!skipNativePrecheck && !Finished && completed - initialRounds < request.Rounds && timer.Elapsed.TotalMinutes < minutes &&
                     (request.DeadlineUtc == null || DateTime.UtcNow < request.DeadlineUtc) && !stop.IsRequested)
                 {
                     NativeArtifacts.EnsureForSearch(requireLiveSat: live != null);
@@ -138,8 +147,21 @@ internal static partial class RankGpu
 
                 if (live != null)
                 {
-                    foreach (var exact in live.Drain(population, history, completed))
-                        PromoteLive(exact);
+                    var drained = live.Drain(population, history, completed);
+                    for (int i = 0; i < drained.Count; i++)
+                    {
+                        try
+                        {
+                            if (!PromoteLive(drained[i]))
+                                live.QueueVerifiedProof(drained[i]);
+                        }
+                        catch
+                        {
+                            for (int j = i; j < drained.Count; j++)
+                                live.QueueVerifiedProof(drained[j]);
+                            throw;
+                        }
+                    }
                     live.PromoteResearch(completed, population, history, ref verifiedRank, ref source);
                 }
                 audits.Tick(history, settings.Ranks, verifiedRank ?? (skip47 ? 47 : 48), true);
@@ -151,6 +173,59 @@ internal static partial class RankGpu
             }
             catch (Exception exception)
             {
+                if (live != null)
+                {
+                    int? beforeVerified = verifiedRank;
+                    live.DrainIntoQueue(population, history, completed, out _);
+                    bool promotedOnFault = false;
+                    while (true)
+                    {
+                        int[]? emergencyProof;
+                        try
+                        {
+                            emergencyProof = live.TakeWorkerProof(verifiedRank ?? 48);
+                        }
+                        catch
+                        {
+                            break;
+                        }
+                        if (emergencyProof == null)
+                            break;
+                        try
+                        {
+                            if (PromoteLive(emergencyProof))
+                                promotedOnFault = true;
+                            else
+                                live.QueueVerifiedProof(emergencyProof);
+                        }
+                        catch
+                        {
+                            live.QueueVerifiedProof(emergencyProof);
+                            break;
+                        }
+                    }
+                    try
+                    {
+                        live.PromoteResearch(completed, population, history, ref verifiedRank, ref source);
+                    }
+                    catch
+                    {
+                        // Preserve the primary round exception below after persisting any verified proofs.
+                    }
+                    // Persist quarantine even when rejecting the last entry emptied the retry queue.
+                    if (promotedOnFault || verifiedRank != beforeVerified || live.RejectedCertificates.Count != rejectedAtStart ||
+                        live.PendingWorkerHits.Count > 0 || live.PendingCertificates.Count > 0 || live.Walk.Pending.Count > 0)
+                    {
+                        try
+                        {
+                            SaveCheckpoint(writer, archive, final: true);
+                        }
+                        catch
+                        {
+                            // Keep the original round exception primary.
+                        }
+                    }
+                }
                 Status(writer, archive, "failed", exception.Message);
                 throw;
             }
@@ -238,19 +313,33 @@ internal static partial class RankGpu
             long roundTotal = Phases.Mark();
             List<Candidate> additions = [];
             var result = scheduler.Round(slot, completed, settings, history[slot], population[slot], additions, verifiedRank);
-            long tPop = Phases.Mark();
-            if (additions.Count > 0)
+            bool proofPromoted = result.Proof == null;
+            try
             {
-                population[slot] = SelectPopulation(population[slot].Concat(additions), history[slot]);
-                records?.CaptureRank(rank, completed, population[slot], history[slot]);
+                long tPop = Phases.Mark();
+                if (additions.Count > 0)
+                {
+                    population[slot] = SelectPopulation(population[slot].Concat(additions), history[slot]);
+                    records?.CaptureRank(rank, completed, population[slot], history[slot]);
+                }
+                Phases.Named("run.population", tPop);
+                long tCommit = Phases.Mark();
+                archive?.Commit();
+                Phases.Named("run.archiveCommit", tCommit);
+                budget.Record(slot, skip47 || verifiedRank == 47 ? [0, 100, 0, 0, 0, 0] : [60, 40, 0, 0, 0, 0], result.DeviceMs);
+                if (result.Proof is { } proof)
+                {
+                    if (!PromoteLive(proof))
+                        scheduler.QueueVerifiedProof(proof);
+                    proofPromoted = true;
+                }
             }
-            Phases.Named("run.population", tPop);
-            long tCommit = Phases.Mark();
-            archive?.Commit();
-            Phases.Named("run.archiveCommit", tCommit);
-            budget.Record(slot, skip47 || verifiedRank == 47 ? [0, 100, 0, 0, 0, 0] : [60, 40, 0, 0, 0, 0], result.DeviceMs);
-            if (result.Proof is { } proof)
-                PromoteLive(proof);
+            catch
+            {
+                if (!proofPromoted && result.Proof != null)
+                    scheduler.QueueVerifiedProof(result.Proof);
+                throw;
+            }
             long tPromote = Phases.Mark();
             scheduler.PromoteResearch(completed, population, history, ref verifiedRank, ref source);
             Phases.Named("run.promoteResearch", tPromote);
@@ -258,15 +347,30 @@ internal static partial class RankGpu
             Phases.Named("run.roundTotal", roundTotal);
         }
 
-        private void PromoteLive(int[] proof)
+        private void PromoteLiveOrRequeue(LiveState scheduler, int[] proof)
+        {
+            try
+            {
+                if (!PromoteLive(proof))
+                    scheduler.QueueVerifiedProof(proof);
+            }
+            catch
+            {
+                scheduler.QueueVerifiedProof(proof);
+                throw;
+            }
+        }
+
+        private bool PromoteLive(int[] proof)
         {
             int rank = proof.Length / Width;
             if (rank >= (verifiedRank ?? 48))
-                return;
+                return false;
             SaveLiveSolution(directory, completed, proof);
             verifiedRank = rank;
             source = Promote(proof, completed, population, history, true);
             Console.WriteLine($"Verified rank {rank} at round {completed}");
+            return true;
         }
 
         private (CoreArm Arm, double? Loss) RunCoreSearch(int coreIndex)
@@ -299,5 +403,11 @@ internal static partial class RankGpu
             }
             return (arm, coreLoss);
         }
+    }
+
+    internal static void ExecuteSearchRunForTest(RunArguments request, Checkpoint checkpoint, string checkpointPath)
+    {
+        var run = new SearchRun(request, checkpoint, sourceCopy: "", fallback: false);
+        run.ExecuteCore(checkpoint, checkpointPath, skipNativePrecheck: true);
     }
 }

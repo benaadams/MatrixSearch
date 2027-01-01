@@ -609,8 +609,10 @@ internal static partial class RankGpu
 
         private readonly Queue<CrossPrimeTransferWorkItem> crossTransferPending = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<CrossPrimeTransferBatchResult> crossTransferDone = new();
+        private readonly Queue<Task> crossTransferFaulted = new();
         private readonly object crossTransferGate = new();
         internal Task? crossTransferWorker;
+        internal Action<int, string>? beforeCrossTransferItemForTest;
 
         private (int PAux, int[] AuxFactors, int[] AuxBasisInv)[] CollectSiblingCleanAux(
             int rank, int pSrc, string origin, string groupTag, bool cloneArrays)
@@ -718,6 +720,7 @@ internal static partial class RankGpu
                             return;
                         }
                     }
+                    beforeCrossTransferItemForTest?.Invoke(item.PSrc, item.Origin);
                     crossTransferDone.Enqueue(ExecuteCrossPrimeTransferWorkItem(item));
                 }
             }
@@ -727,6 +730,8 @@ internal static partial class RankGpu
                 {
                     lock (crossTransferGate)
                     {
+                        if (crossTransferWorker != null)
+                            crossTransferFaulted.Enqueue(crossTransferWorker);
                         crossTransferWorker = crossTransferPending.Count > 0
                             ? Task.Run(RunCrossPrimeTransferLoop)
                             : null;
@@ -1173,7 +1178,7 @@ internal static partial class RankGpu
             if (batch.ExactRationalProof is { } proof && HasProducts(proof) && Exact(proof))
             {
                 MultiPrimeCrtLifts++;
-                PendingWorkerHits.Enqueue(new(0, proof));
+                QueueVerifiedProof(proof);
             }
             for (int i = 0; i < batch.ScaledCandidates.Count; i++)
             {
@@ -1189,12 +1194,25 @@ internal static partial class RankGpu
         {
             if (finish)
             {
-                Task? worker;
-                lock (crossTransferGate)
-                    worker = crossTransferWorker;
-                if (worker != null)
+                while (true)
                 {
-                    worker.GetAwaiter().GetResult();
+                    Task? worker;
+                    lock (crossTransferGate)
+                        worker = crossTransferWorker;
+                    if (worker == null)
+                        break;
+                    try
+                    {
+                        worker.GetAwaiter().GetResult();
+                    }
+                    catch
+                    {
+                        lock (crossTransferGate)
+                        {
+                            if (!crossTransferFaulted.Contains(worker))
+                                crossTransferFaulted.Enqueue(worker);
+                        }
+                    }
                     lock (crossTransferGate)
                     {
                         if (ReferenceEquals(crossTransferWorker, worker) && crossTransferPending.Count == 0)
@@ -1204,6 +1222,7 @@ internal static partial class RankGpu
             }
             while (crossTransferDone.TryDequeue(out var batch))
                 ApplyCrossPrimeTransferBatchResult(in batch, isRefresh: false);
+            SurfaceFaultedWorkerTasks(crossTransferFaulted, crossTransferGate);
         }
 
         // Transfers a four-law (0/0/0/0) clean record from sourceLane to sibling prime lanes in {7, 11, 13},

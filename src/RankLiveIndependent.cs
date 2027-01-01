@@ -157,7 +157,9 @@ internal static partial class RankGpu
         //                    preventing two-deep pipeline reservation from flattening merit across small-lane ranks (R41..R45).
         private PrimeLane ChooseLowerPrimeFast(int maxRank, ReadOnlySpan<bool> pickedMask, ReadOnlySpan<bool> inFlightMask,
             ReadOnlySpan<long> baseRankSessionVisits, ref long simDispatches,
-            Span<int> simRankOffsets, Span<int> wave, ReadOnlySpan<int> issued)
+            Span<int> simRankOffsets, Span<int> wave, ReadOnlySpan<int> issued,
+            ReadOnlySpan<int> stagedVisits = default, ReadOnlySpan<int> stagedBursts = default,
+            ReadOnlySpan<bool> uncommittedPipelineMask = default)
         {
             var lower = cachedLowerPrimeLanes!;
             int maxIdx = Math.Clamp(Math.Min(maxRank, 46) - 40, 0, 6);
@@ -199,25 +201,37 @@ internal static partial class RankGpu
             rankSessionTurn += baseRankSessionVisits[rIdx];
             long mode = rankSessionTurn & 3;
 
-            PrimeLane? best = SelectBestInRankBucket(lower[rIdx], mode, pickedMask, inFlightMask);
-            if (best != null)
+            PrimeLane? best = SelectBestInRankBucket(lower[rIdx], mode, pickedMask, inFlightMask,
+                stagedVisits, stagedBursts, uncommittedPipelineMask, out bool bestDepBurst);
+            if (best != null && !bestDepBurst)
                 return best;
 
+            PrimeLane? fallback = best;
             for (int ri = maxIdx; ri >= 0; ri--)
             {
                 if (ri == rIdx)
                     continue;
-                var candidate = SelectBestInRankBucket(lower[ri], mode, pickedMask, inFlightMask);
+                var candidate = SelectBestInRankBucket(lower[ri], mode, pickedMask, inFlightMask,
+                    stagedVisits, stagedBursts, uncommittedPipelineMask, out bool candDepBurst);
                 if (candidate != null)
-                    return candidate;
+                {
+                    if (!candDepBurst)
+                        return candidate;
+                    fallback ??= candidate;
+                }
             }
+            if (fallback != null)
+                return fallback;
             throw new InvalidOperationException("No distinct lower-rank field lane");
 
             static PrimeLane? SelectBestInRankBucket(PrimeLane[] bucket, long turnMode,
-                ReadOnlySpan<bool> picked, ReadOnlySpan<bool> inFlight)
+                ReadOnlySpan<bool> picked, ReadOnlySpan<bool> inFlight,
+                ReadOnlySpan<int> stVisits, ReadOnlySpan<int> stBursts,
+                ReadOnlySpan<bool> uncommittedPipeline, out bool chosenDependentBurst)
             {
                 PrimeLane? chosen = null;
-                (int K0, int K1, int K2, long K3, int K4, int K5, long K6) bestKey = default;
+                chosenDependentBurst = false;
+                (int DepBurst, int K0, int K1, int K2, long K3, int K4, int K5, long K6) bestKey = default;
                 for (int i = 0; i < bucket.Length; i++)
                 {
                     var l = bucket[i];
@@ -225,20 +239,27 @@ internal static partial class RankGpu
                     if ((uint)idx < (uint)picked.Length && picked[idx])
                         continue;
                     int busy = (uint)idx < (uint)inFlight.Length && inFlight[idx] ? 1 : 0;
-                    int notBurst = l.PendingBurst > 0 ? 0 : 1;
-                    long sessVis = l.SessionPrimeVisits;
-                    int visitedFlag = l.Visits == 0 ? 0 : 1;
-                    (int K0, int K1, int K2, long K3, int K4, int K5, long K6) key;
+                    bool uncommitted = (uint)idx < (uint)uncommittedPipeline.Length && uncommittedPipeline[idx];
+                    int stVis = (uint)idx < (uint)stVisits.Length ? stVisits[idx] : 0;
+                    int stBurst = (uint)idx < (uint)stBursts.Length ? stBursts[idx] : 0;
+                    // Never prioritize or interleave a second sequential burst visit while an earlier pipeline
+                    // visit on that lane remains uncommitted; select an available idle lane instead.
+                    int depBurst = uncommitted && l.PendingBurst > 0 ? 1 : 0;
+                    int notBurst = depBurst == 0 && l.PendingBurst - stBurst > 0 ? 0 : 1;
+                    long sessVis = l.SessionPrimeVisits + stVis;
+                    long effVis = l.Visits + stVis;
+                    int visitedFlag = effVis == 0 ? 0 : 1;
+                    (int DepBurst, int K0, int K1, int K2, long K3, int K4, int K5, long K6) key;
 
                     if (turnMode == 0)
                     {
-                        key = (busy, notBurst, 0, sessVis, visitedFlag, l.FeasibleErrors, l.Visits);
+                        key = (depBurst, busy, notBurst, 0, sessVis, visitedFlag, l.FeasibleErrors, effVis);
                     }
                     else if (turnMode == 1)
                     {
                         int notClean = l.HasActiveProtectedClean ? 0 : 1;
                         int cleanScore = l.HasActiveProtectedClean ? l.CleanBestErrors : l.FeasibleErrors;
-                        key = (busy, notBurst, notClean, sessVis, 0, cleanScore, l.Visits);
+                        key = (depBurst, busy, notBurst, notClean, sessVis, 0, cleanScore, effVis);
                     }
                     else
                     {
@@ -255,13 +276,14 @@ internal static partial class RankGpu
                         // Soft virtual-visit penalty (+16 visits) prefers idle lanes when merit is close,
                         // without blocking high-weight frontier leaders behind two-deep pipeline reservation.
                         long meritRatio = unvisitedTurn ? 0L : (sessVis + (busy != 0 ? 16L : 0L)) / weight;
-                        key = (notBurst, tier, subBusy, meritRatio, visitedFlag, l.FeasibleErrors, unvisitedTurn ? l.Visits : sessVis);
+                        key = (depBurst, notBurst, tier, subBusy, meritRatio, visitedFlag, l.FeasibleErrors, unvisitedTurn ? effVis : sessVis);
                     }
 
                     if (chosen == null || key.CompareTo(bestKey) < 0)
                     {
                         chosen = l;
                         bestKey = key;
+                        chosenDependentBurst = depBurst != 0;
                     }
                 }
                 return chosen;
@@ -270,7 +292,9 @@ internal static partial class RankGpu
 
         private PrimeLane ChoosePrimeAt(int rank, HashSet<PrimeLane>? exclude, ref long simDispatches,
             HashSet<PrimeLane>? inFlightLanes = null, Span<int> simRankOffsets = default,
-            Span<int> wave = default, ReadOnlySpan<int> issued = default)
+            Span<int> wave = default, ReadOnlySpan<int> issued = default,
+            ReadOnlySpan<int> stagedVisits = default, ReadOnlySpan<int> stagedBursts = default,
+            bool hasUncommittedPipeline = false)
         {
             if (Skip47)
             {
@@ -300,13 +324,32 @@ internal static partial class RankGpu
                         s += arr[i].SessionPrimeVisits;
                     baseSums[ri] = s;
                 }
-                return ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseSums, ref simDispatches, simRankOffsets, wave, issued);
+                return ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseSums, ref simDispatches, simRankOffsets, wave, issued,
+                    stagedVisits, stagedBursts, hasUncommittedPipeline ? inFlightMask : default);
             }
-            var urgent = PrimeLanes.Where(l => (exclude == null || !exclude.Contains(l)) &&
-                l.PendingBurst > 0 && l.Rank <= rank && (rank - l.Rank) % 2 == 0)
-                .OrderBy(l => l.Errors).ThenBy(l => l.Visits).FirstOrDefault();
-            if (urgent != null)
-                return urgent;
+            PrimeLane? bestUrgent = null;
+            (int Errors, long Visits) bestUrgentKey = default;
+            for (int i = 0; i < PrimeLanes.Count; i++)
+            {
+                var l = PrimeLanes[i];
+                if ((exclude != null && exclude.Contains(l)) || l.Rank > rank || (rank - l.Rank) % 2 != 0)
+                    continue;
+                if (hasUncommittedPipeline && inFlightLanes != null && inFlightLanes.Contains(l))
+                    continue;
+                int lIdx = l.CachedLaneIndex;
+                int stBurst = (uint)lIdx < (uint)stagedBursts.Length ? stagedBursts[lIdx] : 0;
+                if (l.PendingBurst - stBurst <= 0)
+                    continue;
+                int stVis = (uint)lIdx < (uint)stagedVisits.Length ? stagedVisits[lIdx] : 0;
+                var uKey = (l.Errors, l.Visits + stVis);
+                if (bestUrgent == null || uKey.CompareTo(bestUrgentKey) < 0)
+                {
+                    bestUrgent = l;
+                    bestUrgentKey = uKey;
+                }
+            }
+            if (bestUrgent != null)
+                return bestUrgent;
             // Retire stagnant donors from the fast rotation. A periodic
             // revisit reseeds their trajectory without losing any record.
             long turn = simDispatches++;
@@ -394,17 +437,20 @@ internal static partial class RankGpu
             return (lane, lane.Current, images, terms, axes, floor);
         }
 
-        private (int[]? Hit, double Reward) CommitSignedResult(PrimeLane lane, int[] x, int errors, float ms)
+        private (int[]? Hit, double Reward) CommitSignedResult(PrimeLane lane, int[] x, int errors, float ms, bool queueHitsOnly = false)
         {
             int p = lane.P;
             lane.KernelMs += ms;
             if (errors == 0)
-                return (Lift(CompactHit(x), p, 48), 4);
+            {
+                QueueWorkerHit(x, p);
+                return (queueHitsOnly ? null : TakeWorkerProof(), 4);
+            }
             if (!HasProducts(x))
                 return (null, 0);
             lane.Current = x;
             double reward = UpdateFeasibleChampions(lane, x, errors, out bool feasRecord);
-            if (feasRecord && errors <= 128 && OfferOrbit(p, "orbit/" + lane.Origin, x, errors) is { } bridgedFeas)
+            if (feasRecord && errors <= 128 && OfferOrbit(p, "orbit/" + lane.Origin, x, errors, queueHitsOnly) is { } bridgedFeas)
                 return (bridgedFeas, 4);
             if (errors < lane.Errors)
             {
@@ -413,7 +459,7 @@ internal static partial class RankGpu
                 lane.Best = x;
                 lane.LastGain = lane.Visits;
                 lane.Gains++;
-                if (OfferOrbit(p, "orbit/" + lane.Origin, x, errors) is { } bridged)
+                if (OfferOrbit(p, "orbit/" + lane.Origin, x, errors, queueHitsOnly) is { } bridged)
                     return (bridged, 4);
             }
             return (null, reward);
@@ -584,7 +630,7 @@ internal static partial class RankGpu
             stagedSigned = Task.Run(() => BuildPreparedSignedBatch(plan));
         }
 
-        internal void CollectPendingSigned(bool finish)
+        internal void CollectPendingSigned(bool finish, int ceiling = 0)
         {
             if (pendingSigned is not { } pending || (!finish && !pending.GpuWork.Work.IsCompleted))
                 return;
@@ -593,18 +639,15 @@ internal static partial class RankGpu
             if (pending.Workspaces != null)
                 Interlocked.Exchange(ref spareSignedWorkspaces, pending.Workspaces);
             Phases.Add(SignedEngine, Phases.Process, pending.GpuWork.ProcessMs);
-            var (hit, reward) = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results);
-            pendingSignedReward += reward;
-            if (hit != null)
-                deferredProofs.Enqueue(hit);
+            _ = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results, retainAllInQueue: true, ceiling: ceiling);
         }
 
-        private (int[]? Hit, double Reward) CommitSignedBatchResults(SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] solved)
+        private (int[]? Hit, double Reward) CommitSignedBatchResults(
+            SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] solved, bool retainAllInQueue = false, int ceiling = 0)
         {
             long commitStart = Phases.Mark();
             int total = 2 * plan.Pairs;
             double totalReward = 0;
-            int[]? hit = null;
             for (int idx = 0; idx < total; idx++)
             {
                 var (x, errors, ms) = solved[idx];
@@ -616,9 +659,19 @@ internal static partial class RankGpu
                 }
                 if ((idx & 1) == 0)
                 {
-                    var (sHit, sRew) = CommitSignedResult(plan.Items[idx / 2].SignedLane, x, errors, ms);
+                    var sLane = plan.Items[idx / 2].SignedLane;
+                    if (errors == 0)
+                    {
+                        // Queue every zero-error Signed/Tied endpoint before lifting so an I/O fault on one slot
+                        // never drops sibling hits in the same batch.
+                        sLane.KernelMs += ms;
+                        QueueWorkerHit(x, sLane.P);
+                        totalReward += 4;
+                        continue;
+                    }
+                    var (sHit, sRew) = CommitSignedResult(sLane, x, errors, ms, queueHitsOnly: true);
                     totalReward += sRew;
-                    hit ??= sHit;
+                    QueueVerifiedProof(sHit);
                 }
                 else
                 {
@@ -626,15 +679,15 @@ internal static partial class RankGpu
                     lane.KernelMs += ms;
                     if (errors == 0)
                     {
-                        hit ??= Lift(CompactHit(x), lane.P, 48);
+                        QueueWorkerHit(x, lane.P);
                         totalReward += 4;
                         continue;
                     }
                     lane.Current = x;
                     double reward = UpdateFeasibleChampions(lane, x, errors, out bool feasRecord);
-                    if (feasRecord && errors <= 160 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors) is { } bridgedFeas)
+                    if (feasRecord && errors <= 160 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors, queueHitsOnly: true) is { } bridgedFeas)
                     {
-                        hit ??= bridgedFeas;
+                        QueueVerifiedProof(bridgedFeas);
                         totalReward += 4;
                         continue;
                     }
@@ -648,27 +701,29 @@ internal static partial class RankGpu
                     lane.Best = x;
                     lane.Gains++;
                     totalReward += reward;
-                    if (errors <= 256 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors) is { } bridged)
+                    if (errors <= 256 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors, queueHitsOnly: true) is { } bridged)
                     {
-                        hit ??= bridged;
+                        QueueVerifiedProof(bridged);
                         totalReward += 4;
                     }
                 }
             }
             Phases.Add(SignedEngine, Phases.Commit, commitStart);
-            return (hit, totalReward);
+            pendingSignedReward += totalReward;
+            if (retainAllInQueue)
+            {
+                LiftPendingRawWorkerHits(ceiling);
+                return (null, totalReward);
+            }
+            return (TakeWorkerProof(ceiling), totalReward);
         }
 
         internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunSignedBatch(int seed, int pairs = 6,
-            int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null)
+            int signedTrials = 4096, int tiedTrials = 4096, Action? beforeLaunch = null, int ceiling = 0)
         {
-            CollectPendingSigned(finish: true);
-            if (TakeWorkerProof() is { } priorHit)
-            {
-                double rew = pendingSignedReward;
-                pendingSignedReward = 0;
-                return (priorHit, 0, rew);
-            }
+            CollectPendingSigned(finish: true, ceiling: ceiling);
+            if (TakeWorkerProof(ceiling) is { } priorHit)
+                return (priorHit, 0, ClaimPendingSignedReward());
             if (stagedSigned is { } task)
             {
                 stagedSigned = null;
@@ -678,20 +733,22 @@ internal static partial class RankGpu
                 if (prepared.Plan.Pairs == Math.Clamp(pairs, 1, 6) &&
                     prepared.Plan.SignedTrials == signedTrials &&
                     prepared.Plan.TiedTrials == tiedTrials)
-                    return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess: directory.Length > 0);
+                {
+                    return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess: directory.Length > 0, ceiling: ceiling);
+                }
             }
-            return SignedAndTiedBatchStep(seed, pairs, signedTrials, tiedTrials, beforeLaunch, asyncPostProcess: directory.Length > 0);
+            return SignedAndTiedBatchStep(seed, pairs, signedTrials, tiedTrials, beforeLaunch, asyncPostProcess: directory.Length > 0, ceiling: ceiling);
         }
 
         internal (int[]? Hit, double Ms, double Reward) SignedAndTiedBatchStep(int seed, int pairs = 4,
-            int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null, bool asyncPostProcess = false)
+            int signedTrials = 2048, int tiedTrials = 2048, Action? beforeLaunch = null, bool asyncPostProcess = false, int ceiling = 0)
         {
-            CollectPendingSigned(finish: true);
+            CollectPendingSigned(finish: true, ceiling: ceiling);
             long syncStart = Phases.Mark();
             var plan = PlanSignedJobsReadOnly(seed, pairs, signedTrials, tiedTrials);
             var prepared = BuildPreparedSignedBatch(plan);
             Phases.Add(Phases.Rebuild, syncStart);
-            return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess);
+            return CommitAndExecuteSignedBatch(prepared, beforeLaunch, asyncPostProcess, ceiling);
         }
 
         internal void CommitSignedInputs(PreparedSignedBatch batch)
@@ -722,15 +779,13 @@ internal static partial class RankGpu
         }
 
         private (int[]? Hit, double Ms, double Reward) CommitAndExecuteSignedBatch(
-            PreparedSignedBatch batch, Action? beforeLaunch, bool asyncPostProcess = false)
+            PreparedSignedBatch batch, Action? beforeLaunch, bool asyncPostProcess = false, int ceiling = 0)
         {
             long inputStart = Phases.Mark();
             CommitSignedInputs(batch);
             Phases.Add(Phases.Commit, inputStart);
             var plan = batch.Plan;
             var preps = batch.Preps;
-            double carriedReward = pendingSignedReward;
-            pendingSignedReward = 0;
 
             if (asyncPostProcess)
             {
@@ -745,7 +800,8 @@ internal static partial class RankGpu
                     launchingSigned = false;
                 }
                 pendingSigned = new(plan, gpuPending, batch.Workspaces);
-                return (TakeWorkerProof(), gpuPending.BatchMs, carriedReward);
+                int[]? priorHit = TakeWorkerProof(ceiling);
+                return (priorHit, gpuPending.BatchMs, ClaimPendingSignedReward());
             }
 
             var solved = JointBatchStep(preps, beforeLaunch);
@@ -753,8 +809,8 @@ internal static partial class RankGpu
             double totalMs = 0;
             for (int idx = 0; idx < 2 * plan.Pairs; idx++)
                 totalMs += solved[idx].Ms;
-            var (hit, totalReward) = CommitSignedBatchResults(plan, solved);
-            return (hit, totalMs, carriedReward + totalReward);
+            var (hit, _) = CommitSignedBatchResults(plan, solved, ceiling: ceiling);
+            return (hit, totalMs, ClaimPendingSignedReward());
         }
     }
 }

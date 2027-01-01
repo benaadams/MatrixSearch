@@ -28,9 +28,18 @@ internal static partial class RankGpu
             internal readonly PreparedPrimeBatch Batch = batch;
             internal readonly PrimeTopBuffers Buffers = buffers;
             internal readonly float BatchMs = batchMs;
-            internal (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[] Results = [];
+            internal readonly long[] LaunchExternalGenerations = CaptureLaunchExternalGenerations(batch.Plan.Slots);
+            internal (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, bool SlotBasisCleanRejected, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[] Results = [];
             internal double ProcessMs;
             internal Task Work = Task.CompletedTask;
+
+            private static long[] CaptureLaunchExternalGenerations(PrimeSlotPlan[] slots)
+            {
+                var gens = new long[slots.Length];
+                for (int i = 0; i < slots.Length; i++)
+                    gens[i] = slots[i].Lane.ExternalCurrentGeneration;
+                return gens;
+            }
         }
 
         private readonly Queue<PrimePending>[] pendingPrime = [new(), new()];
@@ -147,7 +156,7 @@ internal static partial class RankGpu
 
             var pending = new PrimePending(batch, buf, batchMs)
             {
-                Results = new (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[count]
+                Results = new (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, bool SlotBasisCleanRejected, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[count]
             };
             pending.Work = Task.Run(() => ProcessPrimeSlots(pending));
             return pending;
@@ -186,14 +195,14 @@ internal static partial class RankGpu
                 }
                 if (err == 0)
                 {
-                    outputs[s] = (y, null, 0, abs, false, null, 0, 64, null, null);
+                    outputs[s] = (y, null, 0, abs, false, false, null, 0, 64, null, null);
                     return;
                 }
                 bool changedPerturbedAnchor = sl.PerturbAnchor && (sl.CleanGuard || sl.FloorGuard || sl.AtCrossFloor) &&
                     !y.AsSpan().SequenceEqual(sl.AnchorFactors);
                 if (abs == 0 && !changedPerturbedAnchor && (ReferenceEquals(y, inputs[s]) || y.AsSpan().SequenceEqual(inputs[s])))
                 {
-                    outputs[s] = (y, null, err, abs, false, null, null, 0, null, null);
+                    outputs[s] = (y, null, err, abs, false, false, null, null, 0, null, null);
                     return;
                 }
                 int maxCeil = Math.Max(BlockErrorCeiling(r), Math.Max(CrossErrorCeiling(r), Math.Max(RepairErrorCeiling(r), 48)));
@@ -201,45 +210,50 @@ internal static partial class RankGpu
                 bool mayUpdateFeas = lane.FeasibleBest.Length != r * Width || err <= lane.FeasibleErrors || err <= maxCeil;
                 if (!mayUpdateFeas)
                 {
-                    if (err <= cleanCeil)
+                    if (err <= cleanCeil && (preFeas || FullFeasible(y, p)))
                     {
                         Evaluate216FastGate(y, p, slotBasis, out int dFast, out int sFast);
-                        if (dFast == 0 && sFast == 0 && (preFeas || FullFeasible(y, p)))
+                        if (dFast == 0 && sFast == 0)
                         {
                             int[] cRes = buf.ComputeResidual(s, y, p);
                             var cSub = Evaluate216(y, p, slotBasis, cRes);
-                            if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0 &&
-                                MayEnterProtectedCleanArchive(lane, y, err, cRes, in cSub))
+                            if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0)
                             {
-                                var cInfo = BuildPrecomputedCleanInfo(lane, y, p, err, cRes, in cSub);
-                                outputs[s] = (y, cRes, err, abs, true, null, null, 0, cSub, cInfo);
+                                PrecomputedCleanInfo? cInfo = MayEnterProtectedCleanArchive(lane, y, err, cRes, in cSub)
+                                    ? BuildPrecomputedCleanInfo(lane, y, p, err, cRes, in cSub)
+                                    : null;
+                                outputs[s] = (y, cRes, err, abs, true, false, null, null, 0, cSub, cInfo);
                                 return;
                             }
+                            // FullFeasible candidate rejected only by 216-block checks in slotBasis; keep Feas = true
+                            // so FinishPrimeBatch re-evaluates it in the active frame if BasisInv changed in flight.
+                            outputs[s] = (y, cRes, err, abs, true, true, null, null, 0, null, null);
+                            return;
                         }
+                        outputs[s] = (y, null, err, abs, true, true, null, null, 0, null, null);
+                        return;
                     }
-                    outputs[s] = (y, null, err, abs, false, null, null, 0, null, null);
+                    outputs[s] = (y, null, err, abs, false, false, null, null, 0, null, null);
                     return;
                 }
                 if (!preFeas && !FullFeasible(y, p))
                 {
-                    outputs[s] = (y, null, err, abs, false, null, null, 0, null, null);
+                    outputs[s] = (y, null, err, abs, false, false, null, null, 0, null, null);
                     return;
                 }
                 int[] res = buf.ComputeResidual(s, y, p);
                 var sub216 = Evaluate216(y, p, slotBasis, res);
                 bool isFourLawClean = sub216.DeficientBlocks == 0 && sub216.SpanDeficientBlocks == 0 &&
-                    sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0 &&
-                    MayEnterProtectedCleanArchive(lane, y, err, res, in sub216);
-                PrecomputedCleanInfo? cleanInfo = isFourLawClean
+                    sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0;
+                PrecomputedCleanInfo? cleanInfo = isFourLawClean && MayEnterProtectedCleanArchive(lane, y, err, res, in sub216)
                     ? BuildPrecomputedCleanInfo(lane, y, p, err, res, in sub216)
                     : null;
                 if (!MayImproveAnyChampionOrPareto(lane, in sub216, err))
                 {
-                    // Protected Clean Archive updates need only sub216 and res; skip 64x64 cross-flattening
-                    // and 256x2R replacement-bound eliminations on non-champion clean plateau steps.
-                    outputs[s] = isFourLawClean
-                        ? (y, res, err, abs, true, null, null, 0, sub216, cleanInfo)
-                        : (y, null, err, abs, false, null, null, 0, null, null);
+                    // Skip background CrossFlatteningRanks, ReplacementBounds, and BuildPrecomputedCleanInfo
+                    // when currently gated out, while retaining (y, res, sub216) with feas = true so commit
+                    // reconsiders archive and champion eligibility if an intervening promotion moved the lane.
+                    outputs[s] = (y, res, err, abs, true, false, null, null, 0, sub216, cleanInfo);
                     return;
                 }
                 int[] cfRanks = CrossFlatteningRanks(y, p, res);
@@ -267,7 +281,7 @@ internal static partial class RankGpu
                         flatInlineBudgetMs: 0.75, screenMaxSets: screenCap);
                     repCheckedMax = maxUseful;
                 }
-                outputs[s] = (y, res, err, abs, true, cfRanks, rep, repCheckedMax, sub216, cleanInfo);
+                outputs[s] = (y, res, err, abs, true, false, cfRanks, rep, repCheckedMax, sub216, cleanInfo);
             }
             if (count == 1)
                 ProcessSlot(0);
@@ -276,7 +290,7 @@ internal static partial class RankGpu
             pending.ProcessMs = System.Diagnostics.Stopwatch.GetElapsedTime(postStart).TotalMilliseconds;
         }
 
-        private (int[]? Hit, double Ms, double Reward) FinishPrimeBatch(PrimePending pending)
+        private (int[]? Hit, double Ms, double Reward) FinishPrimeBatch(PrimePending pending, bool retainAllInQueue = false, int ceiling = 0)
         {
             pending.Work.GetAwaiter().GetResult();
             PrimePostProcessMs += pending.ProcessMs;
@@ -285,17 +299,21 @@ internal static partial class RankGpu
             var plan = pending.Batch.Plan;
             var slots = plan.Slots;
             var outputs = pending.Results;
+            var launchExtGens = pending.LaunchExternalGenerations;
             int count = slots.Length, rank = plan.Rank, seed = plan.Seed;
             double perMs = pending.BatchMs / count, totalReward = 0;
-            int[]? hit = null;
             for (int s = 0; s < count; s++)
             {
                 var lane = slots[s].Lane;
                 int p = lane.P, r = lane.Rank;
-                var (y, res, errors, absorbed, feas, cfRanks, repBound, repCheckedMax, sub216, cleanInfo) = outputs[s];
-                bool sameBasis = slots[s].BasisInv.AsSpan().SequenceEqual(lane.BasisInv);
+                var (y, res, errors, absorbed, feas, slotBasisCleanRejected, cfRanks, repBound, repCheckedMax, sub216, cleanInfo) = outputs[s];
+                bool sameBasis = (IsIdentityFrame48(slots[s].BasisInv) && IsIdentityFrame48(lane.BasisInv)) ||
+                    slots[s].BasisInv.AsSpan().SequenceEqual(lane.BasisInv);
+                bool noExternalReplacementSinceLaunch = (uint)s < (uint)launchExtGens.Length &&
+                    lane.ExternalCurrentGeneration == launchExtGens[s];
                 lane.Absorptions += absorbed;
-                lane.Current = y;
+                if (noExternalReplacementSinceLaunch)
+                    lane.CommitOrderedPrimeCurrent(y);
                 lane.KernelMs += perMs;
                 if (Skip47)
                 {
@@ -304,14 +322,20 @@ internal static partial class RankGpu
                 }
                 if (errors == 0)
                 {
-                    lane.Current = lane.Best;
-                    hit ??= Lift(CompactHit(y), p, 48);
+                    if (noExternalReplacementSinceLaunch)
+                        lane.CommitOrderedPrimeCurrent(lane.Best);
+                    // Enqueue every zero-error endpoint in the batch before attempting any Lift so an I/O
+                    // failure on one slot never discards sibling exact hits or batch rewards.
+                    QueueWorkerHit(y, p);
                     totalReward += 4;
                     continue;
                 }
 
+                int maxCeil = Math.Max(BlockErrorCeiling(r), Math.Max(CrossErrorCeiling(r), Math.Max(RepairErrorCeiling(r), 48)));
+                bool skipSlotBasisCleanReject = sameBasis && slotBasisCleanRejected &&
+                    lane.FeasibleBest.Length == r * Width && errors > lane.FeasibleErrors && errors > maxCeil;
                 bool feasRecord = false;
-                double stepReward = feas
+                double stepReward = feas && !skipSlotBasisCleanReject
                     ? UpdateFeasibleChampions(
                         lane, y, errors, out feasRecord, res, true, cfRanks,
                         sameBasis ? repBound : null,
@@ -349,11 +373,14 @@ internal static partial class RankGpu
             double commitMs = System.Diagnostics.Stopwatch.GetElapsedTime(commitStart).TotalMilliseconds;
             PrimeCommitMs += commitMs;
             Phases.Add(PrimeEngine, Phases.Commit, commitMs);
+            primeBuffers.Enqueue(pending.Buffers);
+            pendingPrimeReward += totalReward;
             if ((PrimeDispatches & 63) < 16)
                 TryScheduleNeglectedCleanPolish();
             CollectTightLoopStep(finish: false);
-            hit ??= TakeWorkerProof();
-            if (hit == null && count >= 16 && (PrimeDispatches & 127) < 16 && tightLoopWork == null)
+            // A deferred proof can remain queued for the rest of the lower-rank search.
+            if (count >= 16 && (PrimeDispatches & 127) < 16 && tightLoopWork == null &&
+                !HasEligibleWorkerHit(ceiling > 0 ? ceiling : liveLiftCeiling))
             {
                 var tightLane = PrimeLanes
                     .Where(l => l.Rank <= rank && (Skip47 || (rank - l.Rank) % 2 == 0) && l.P is 7 or 11 &&
@@ -389,15 +416,156 @@ internal static partial class RankGpu
                         if (loopImp)
                         {
                             if (loopErr == 0)
-                                hit ??= Lift(CompactHit(loopY), tightLane.P, 48);
+                                QueueWorkerHit(loopY, tightLane.P);
                             else
                                 AcceptJointFeasible(tightLane, loopY, loopErr, out _, precheckedFeasible: true);
                         }
                     }
                 }
             }
-            primeBuffers.Enqueue(pending.Buffers);
-            return (hit, pending.BatchMs, totalReward);
+            if (retainAllInQueue)
+            {
+                LiftPendingRawWorkerHits(ceiling);
+                return (null, pending.BatchMs, totalReward);
+            }
+            return (TakeWorkerProof(ceiling), pending.BatchMs, totalReward);
+        }
+
+        internal (int[]? DirectHit, double DirectMs, double DirectReward) EnqueueOrFinishSyntheticPrimeForTest(
+            int slot, PrimeLane lane, int[] candidate, int candidateErrors, bool enqueuePending)
+        {
+            var plan = PlanPrimeJobsReadOnly(lane.Rank, seed: 1, batchCount: 1, trials: 64, slot: slot);
+            var prepared = BuildPreparedPrimeBatch(plan);
+            var buf = RentPrimeBuffers();
+            var pending = new PrimePending(prepared, buf, batchMs: 1.0f)
+            {
+                Results = [(candidate, null, candidateErrors, 0, false, false, null, null, 0, null, null)],
+                Work = Task.CompletedTask,
+            };
+            if (enqueuePending)
+            {
+                pendingPrime[slot].Enqueue(pending);
+                return (null, 1.0, 0);
+            }
+            var (directHit, directMs, _) = FinishPrimeBatch(pending);
+            return (directHit, directMs, ClaimPendingPrimeReward());
+        }
+
+        internal (int[]? DirectHit, double DirectMs, double DirectReward) EnqueueOrFinishSyntheticMultiPrimeForTest(
+            int slot, (PrimeLane Lane, int[] Candidate, int Errors)[] items, bool enqueuePending)
+        {
+            int rank = items[0].Lane.Rank;
+            var slots = new PrimeSlotPlan[items.Length];
+            var inputs = new int[items.Length][];
+            var preps = new ModePrepared[items.Length];
+            int totalOff = 0, totalTerms = 0;
+            for (int i = 0; i < items.Length; i++)
+            {
+                var lane = items[i].Lane;
+                int[] startX = lane.Current.Length == lane.Rank * Width ? lane.Current : items[i].Candidate;
+                var prep = PrepareModeSystem(startX, lane.P, 0, 17 + i, 64, inputKnownFeasible: false);
+                slots[i] = new PrimeSlotPlan(
+                    lane, startX, startX, lane.BaselineSupport, lane.BasisInv,
+                    Axis: 0, StepSeed: 17 + i, Visit: lane.Visits,
+                    Burst: false, FinishBurst: false, FreshReseed: false, NextReseeds: lane.Reseeds,
+                    UseAnchor: false, PerturbAnchor: false, AnchorKnownFeasible: false,
+                    CleanGuard: false, FloorGuard: false, FloorGuardMinRank: 0,
+                    AtCrossFloor: false, CrossFloorTargetMinRank: 0, IsContinuation: true,
+                    ExpectedGeneration: lane.CurrentGeneration);
+                inputs[i] = startX;
+                preps[i] = prep;
+                totalOff += prep.Rank + 1;
+                totalTerms += prep.Terms.Length;
+            }
+            var plan = new PrimeBatchPlan(rank, 17, 64, PrimeDispatches, PrimeDispatches + items.Length, slots);
+            var prepared = new PreparedPrimeBatch(plan, inputs, preps, totalOff, totalTerms);
+            var buf = RentPrimeBuffers();
+            var pending = new PrimePending(prepared, buf, batchMs: 1.0f)
+            {
+                Results = items.Select(it =>
+                    (it.Candidate, (int[]?)null, it.Errors, 0, false, false, (int[]?)null, (int?)null, 0, (SubproblemSummary?)null, (PrecomputedCleanInfo?)null)).ToArray(),
+                Work = Task.CompletedTask,
+            };
+            if (enqueuePending)
+            {
+                pendingPrime[slot].Enqueue(pending);
+                return (null, 1.0, 0);
+            }
+            var (directHit, directMs, _) = FinishPrimeBatch(pending);
+            return (directHit, directMs, ClaimPendingPrimeReward());
+        }
+
+        internal bool ProbeBackgroundPrimeSlotThenCommitForTest(
+            PrimeLane lane, int[] startX, int[] candidateY, Action beforeCommit)
+        {
+            int rank = lane.Rank, p = lane.P, axis = 0;
+            var prep = PrepareModeSystem(startX, p, axis, seed: 17, trials: 64, inputKnownFeasible: true);
+            int keep = prep.Keep;
+            var sl = new PrimeSlotPlan(
+                lane, startX, startX, lane.BaselineSupport, lane.BasisInv,
+                Axis: axis, StepSeed: 17, Visit: lane.Visits,
+                Burst: false, FinishBurst: false, FreshReseed: false, NextReseeds: lane.Reseeds,
+                UseAnchor: true, PerturbAnchor: false, AnchorKnownFeasible: true,
+                CleanGuard: false, FloorGuard: false, FloorGuardMinRank: 0,
+                AtCrossFloor: false, CrossFloorTargetMinRank: 0, IsContinuation: false,
+                ExpectedGeneration: lane.CurrentGeneration);
+            var plan = new PrimeBatchPlan(rank, 17, 64, PrimeDispatches, PrimeDispatches + 1, [sl]);
+            var prepared = new PreparedPrimeBatch(plan, [startX], [prep], prep.Rank + 1, prep.Terms.Length);
+            var buf = RentPrimeBuffers();
+            PrimeTopBuffers.Ensure(ref buf.TopCounts, 16);
+            PrimeTopBuffers.Ensure(ref buf.TopScores, 16 * keep);
+            PrimeTopBuffers.Ensure(ref buf.TopDelta, 16 * keep * rank);
+            PrimeTopBuffers.Ensure(ref buf.DeltaStarts, 1);
+            buf.DeltaStarts[0] = 0;
+            Array.Fill(buf.TopScores, int.MaxValue, 0, 16 * keep);
+
+            int[] candScores = new int[16];
+            byte[] candRhs = new byte[4096];
+            FieldResidualBytesForAxis(candidateY, p, axis, candRhs, candScores);
+            for (int f = 0; f < 16; f++)
+            {
+                buf.TopCounts[f] = 1;
+                buf.TopScores[f * keep] = candScores[f];
+                int dOff = f * keep * rank;
+                for (int t = 0; t < rank; t++)
+                {
+                    int pos = Width * t + 16 * axis + f;
+                    buf.TopDelta[dOff + t] = (byte)Mod(candidateY[pos] - startX[pos], p);
+                }
+            }
+
+            var pending = new PrimePending(prepared, buf, batchMs: 1.0f)
+            {
+                Results = new (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, bool SlotBasisCleanRejected, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[1],
+            };
+            ProcessPrimeSlots(pending);
+            bool skippedBackgroundPrecompute = pending.Results[0].CleanInfo == null;
+            beforeCommit();
+            _ = FinishPrimeBatch(pending);
+            return skippedBackgroundPrecompute;
+        }
+
+        internal (PrimeLane Lane, int[] OutputY, int OutputErrors, int Guard)[]
+            SimulateZeroDeltaStagedPrimeOutputsForTest(int slot)
+        {
+            var results = new List<(PrimeLane, int[], int, int)>(stagedPrime[slot].Count);
+            foreach (var entry in stagedPrime[slot])
+            {
+                var batch = entry.Work.GetAwaiter().GetResult();
+                var prep = batch.Preps[0];
+                var lane = batch.Plan.Slots[0].Lane;
+                int[] scores = Enumerable.Repeat(int.MaxValue, 16 * prep.Keep).ToArray();
+                for (int i = 0; i < 16; i++)
+                    scores[i * prep.Keep] = prep.OrigFibreScore[i];
+                var (outX, outErr, _, _) = PostProcessModeSystemTop(
+                    prep,
+                    new byte[16 * prep.Keep * prep.Rank],
+                    scores,
+                    Enumerable.Repeat(1, 16).ToArray(),
+                    absorb: true);
+                results.Add((lane, outX, outErr, prep.MinCrossRankGuard));
+            }
+            return [.. results];
         }
     }
 }

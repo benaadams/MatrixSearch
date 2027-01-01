@@ -212,6 +212,69 @@ internal static partial class RankGpu
             list.Add(new(seed, 0, 0, 0, 0, [], work));
         }
 
+        internal void StagePreparedLaneJointBatchForTest(
+            int slot,
+            int rank,
+            int seed,
+            LiveState.PrimeLane lane,
+            int[] preparedCandidate,
+            int screenWidthIdx,
+            bool screenExcluded,
+            bool screenViable,
+            Task holdTask)
+        {
+            var (_, _, parent) = lane.SelectFeasibleParentEntry(lane.JointVisits);
+            var job = new PlannedJointJob(
+                SourceKind: 1,
+                Target: -1,
+                P: lane.P,
+                ParentRank: lane.Rank,
+                WidthIdx: screenWidthIdx,
+                Perturb: false,
+                UseQuotient: true,
+                Exploratory: false,
+                BlockRecruit: false,
+                MultiBlockRecruit: false,
+                CutTurn: lane.JointVisits,
+                Parent: parent,
+                PrimeLane: lane,
+                Seed: seed);
+            var work = holdTask.ContinueWith(_ =>
+            {
+                bool changed = !SameParentFactors(preparedCandidate, parent.Factors);
+                var progress = new JointProgress
+                {
+                    Alive = true,
+                    Screened = true,
+                    ExactMode = true,
+                    InitialScreen = new(screenWidthIdx, screenExcluded, screenViable),
+                    ExactViable = screenViable,
+                    ExactFallback = !screenViable,
+                    WitnessEscaped = changed,
+                    BeforeCudaErrors = changed ? CountJointErrors(preparedCandidate, lane.P) : parent.Errors,
+                    PrecomputedBeforeCudaErrors = true,
+                };
+                var accept = BuildWindowGuard(preparedCandidate, lane.P, lane);
+                var window = new JointWindow(job, preparedCandidate, [], [], null, accept, new Random(seed ^ 0x5bd1e995), perturbed: changed);
+                var pass0 = PrepareJoint(preparedCandidate, lane.P, [], [], null, seed, trials: 16, accept: accept);
+                return new PreparedJointBatch(rank, 1, [job], [progress], [window], [0], [pass0]);
+            }, TaskScheduler.Default);
+            stagedJoint[slot].Add(new(seed, 1, 1, 0, 0, [lane], work));
+        }
+
+        internal (long CutTurn, int Seed, bool MultiNonlinearApplied, ulong StrictNonlinearMask,
+            int[] Starts, int[] Axes, int[] X, (int Cell, int Weight)[][]? MultiBaseWitnesses, Func<int[], bool>? Accept)
+            InspectStagedJointWindowForTest(int slot, int batchIndex, int jobIndex)
+        {
+            var item = stagedJoint[slot][batchIndex];
+            var batch = item.Work.GetAwaiter().GetResult();
+            var job = batch.Jobs[jobIndex];
+            var state = batch.Progress[jobIndex];
+            var win = batch.ActiveStates[jobIndex];
+            return (job.CutTurn, job.Seed, state.MultiNonlinearApplied, state.StrictNonlinearMask,
+                win.Starts, win.Axes, win.X, state.MultiBaseWitnesses, win.Accept);
+        }
+
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
             int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
         {

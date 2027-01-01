@@ -14,6 +14,11 @@ internal static partial class RankGpu
         public Dictionary<string, int> Certificates { get; set; } = [];
         public ulong[][] Recovered { get; set; } = [[], []];
 
+        public sealed record PendingCertificate(string Json, string? BorderLabel = null);
+        public List<PendingCertificate> PendingCertificates { get; set; } = [];
+        public List<PendingCertificate> RejectedCertificates { get; set; } = [];
+        private bool deferCertificateFlush;
+
         public long[] DegreeVisits { get; set; } = new long[2];
         public Dictionary<string, string> BorderProofs { get; set; } = [];
         internal object ResearchSummary() => new
@@ -25,6 +30,7 @@ internal static partial class RankGpu
             BinaryVariants,
             ReconstructionTrials,
             Certificates,
+            RejectedCertificates = RejectedCertificates.Count,
             BorderTrials,
             BorderProofs,
             border = Border.Select(f => f == null ? null : LiveBorder.Summary(f))
@@ -46,7 +52,7 @@ internal static partial class RankGpu
             BridgeOrbits();
         }
 
-        internal void BridgeOrbits()
+        internal void BridgeOrbits(bool queueHitsOnly = false, int ceiling = 48)
         {
             foreach (var lane in Modular.Lanes.Where(l => l.P is 7 or 11 or 13 && l.Rank is >= 40 and <= 47 &&
                 (!Skip47 || l.Rank < 47) && l.BestErrors > 0 && l.BestErrors <= OrbitLimit(l.Rank)))
@@ -57,20 +63,21 @@ internal static partial class RankGpu
                     continue;
                 var x = lane.Leader.SelectMany(b => b.Factors.Select((v, i) => i % Width < 16 ? Mod(v * b.Weight, lane.P) : Mod(v, lane.P))).ToArray();
                 if (HasProducts(x))
-                    OfferOrbit(lane.P, name, x, lane.BestErrors);
+                    OfferOrbit(lane.P, name, x, lane.BestErrors, queueHitsOnly, ceiling);
             }
         }
 
-        private int[]? OfferOrbit(int p, string name, int[] x, int initial)
+        private int[]? OfferOrbit(int p, string name, int[] x, int initial, bool queueHitsOnly = false, int ceiling = 48)
         {
             int rank = x.Length / Width;
             var (sparse, errors, basisInv) = SparseOrbitWithFrame(x, p, initial, maxSteps: initial > 64 ? 48 : 64);
             int absorbed = 0;
             if (errors > 0 && (name.StartsWith("loop/", StringComparison.Ordinal) || name.StartsWith("tied/", StringComparison.Ordinal)))
-            {
                 (sparse, errors, absorbed) = AbsorbAndRefill(sparse, p);
-                if (errors == 0)
-                    return Lift(CompactHit(sparse), p, 48);
+            if (errors == 0)
+            {
+                QueueWorkerHit(sparse, p);
+                return queueHitsOnly ? null : TakeWorkerProof(ceiling);
             }
             AddPrime(p, name, sparse, errors, basisInv);
             var start = PrimeLanes.Single(l => l.P == p && l.Rank == rank && l.Origin == name);
@@ -87,6 +94,9 @@ internal static partial class RankGpu
             }
             return null;
         }
+
+        internal int[]? OfferOrbitForTest(int p, string name, int[] x, int initial) =>
+            OfferOrbit(p, name, x, initial);
 
         internal static (int Rank, int P) ModularRoute(int slot, long visit)
         {
@@ -159,24 +169,83 @@ internal static partial class RankGpu
             }
         }
 
-        private void Publish(string json)
+        internal void QueuePendingCertificate(string json, string? borderLabel = null)
         {
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            int rank = root.GetProperty("Terms").GetArrayLength();
-            bool rational = !root.TryGetProperty("Radicand", out var d);
-            string tag = rational ? "rational" : "quadratic-" + d.GetInt32();
+            for (int i = 0; i < PendingCertificates.Count; i++)
+            {
+                if (PendingCertificates[i].BorderLabel == borderLabel && PendingCertificates[i].Json == json)
+                    return;
+            }
+            PendingCertificates.Add(new(json, borderLabel));
+        }
+
+        internal void FlushPendingCertificates()
+        {
+            while (PendingCertificates.Count > 0)
+            {
+                var entry = PendingCertificates[0];
+                string? extractedJson = null;
+                int rank = 0;
+                bool rational = false;
+                string tag = "";
+                try
+                {
+                    if (entry.BorderLabel != null)
+                        extractedJson = LiveReconstruction.ValidateBorderCertificateJson(entry.Json, entry.BorderLabel);
+                    else
+                        LiveReconstruction.ValidateCertificateJson(entry.Json, out rank, out rational, out tag);
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException or ArgumentNullException)
+                {
+                    RejectedCertificates.Add(entry);
+                    PendingCertificates.RemoveAt(0);
+                    throw new InvalidDataException("Rejected invalid pending certificate before publication.", ex);
+                }
+
+                // Publication failures leave the validated entry queued for the next drain.
+                if (entry.BorderLabel is { } label)
+                {
+                    string folder = Path.Combine(directory, "certificates", "formal");
+                    Directory.CreateDirectory(folder);
+                    string path = Path.Combine(folder, label + ".json");
+                    File.WriteAllText(path + ".tmp", entry.Json);
+                    File.Move(path + ".tmp", path, true);
+                    BorderProofs[label] = path;
+                    if (extractedJson != null)
+                    {
+                        PendingCertificates[0] = new(extractedJson, null);
+                        continue;
+                    }
+                }
+                else
+                {
+                    PublishValidatedCertificate(entry.Json, rank, rational, tag);
+                }
+                PendingCertificates.RemoveAt(0);
+            }
+        }
+
+        private void PublishValidatedCertificate(string json, int rank, bool rational, string tag)
+        {
             if (rank >= Certificates.GetValueOrDefault(tag, int.MaxValue))
                 return;
             string folder = Path.Combine(directory, "certificates", tag, rank.ToString());
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, $"improvement-{rank}.json");
             File.WriteAllText(path + ".tmp", json);
-            File.Move(path + ".tmp", path, true);
             if (rational)
-                DyadicGpuSearch.Verify(folder);
+                IndependentVerifier.VerifyAndPublishRational(path);
+            else
+                File.Move(path + ".tmp", path, true);
             Certificates[tag] = rank;
             Console.WriteLine($"Verified {tag} formula of rank {rank} saved in {path}");
+        }
+
+        private void Publish(string json)
+        {
+            QueuePendingCertificate(json);
+            if (!deferCertificateFlush)
+                FlushPendingCertificates();
         }
 
         public void PromoteResearch(int round, Candidate[][] population, Progress[] history,
@@ -194,19 +263,12 @@ internal static partial class RankGpu
 
         private void PublishBorder(string certificate, string label)
         {
-            string folder = Path.Combine(directory, "certificates", "formal");
-            Directory.CreateDirectory(folder);
-            string path = Path.Combine(folder, label + ".json");
-            File.WriteAllText(path + ".tmp", certificate);
-            File.Move(path + ".tmp", path, true);
-            BorderProofs[label] = path;
-            using var doc = JsonDocument.Parse(certificate);
-            var exact = doc.RootElement.GetProperty("Extraction");
-            if (exact.ValueKind == JsonValueKind.Object)
-                Publish(exact.GetRawText());
+            QueuePendingCertificate(certificate, label);
+            if (!deferCertificateFlush)
+                FlushPendingCertificates();
         }
 
-        internal int[]? CollectResearch(int slot, bool finish)
+        internal int[]? CollectResearch(int slot, bool finish, bool queueHitsOnly = false, int ceiling = 48)
         {
             if (borderJobs[slot] is { } job && (finish || job.IsCompleted))
             {
@@ -232,13 +294,74 @@ internal static partial class RankGpu
                 var (p, x) = pending.GetAwaiter().GetResult();
                 Modular = workspace!.ShallowSnapshot();
                 if (p is 7 or 11 or 13)
-                    BridgeOrbits();
+                    BridgeOrbits(queueHitsOnly, ceiling);
                 if (!FieldResidual(x, p).Any(v => v != 0))
-                    return Lift(x, p, 48);
+                {
+                    QueueWorkerHit(x, p);
+                    return queueHitsOnly ? null : TakeWorkerProof(ceiling);
+                }
                 if (x.Length / Width is 46 or 47 && p is not (11 or 13) && HasProducts(x))
                     Defect.Seed(x, p);
             }
             return null;
+        }
+
+        private void CollectResearchForDrain(int slot, ref List<Exception>? errors)
+        {
+            if (borderJobs[slot] is { } job)
+            {
+                borderJobs[slot] = null;
+                try
+                {
+                    var (result, certificate) = job.GetAwaiter().GetResult();
+                    int index = (result.Degree - 1) * 2 + slot;
+                    BorderTrials[index]++;
+                    if (result.Loss < (Border[index]?.Loss ?? double.MaxValue))
+                        Border[index] = result;
+                    if (certificate != null)
+                        PublishBorder(certificate, $"border-{47 - slot}-{result.Degree}");
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+            if (recoverJobs[slot] is { } task)
+            {
+                recoverJobs[slot] = null;
+                try
+                {
+                    ReconstructionTrials[slot]++;
+                    if (task.GetAwaiter().GetResult() is { } json)
+                        Publish(json);
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+            if (modularJob is { } pending)
+            {
+                modularJob = null;
+                try
+                {
+                    var (p, x) = pending.GetAwaiter().GetResult();
+                    Modular = workspace!.ShallowSnapshot();
+                    if (p is 7 or 11 or 13)
+                        BridgeOrbits(queueHitsOnly: true);
+                    if (!FieldResidual(x, p).Any(v => v != 0))
+                        QueueWorkerHit(x, p);
+                    else if (x.Length / Width is 46 or 47 && p is not (11 or 13) && HasProducts(x))
+                        Defect.Seed(x, p);
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
         }
     }
 }

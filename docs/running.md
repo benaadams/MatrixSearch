@@ -91,7 +91,7 @@ The [dyadic proof replay](dyadic-search.md#commands) requires two prepared endpo
 
 ### GPU test
 
-The rank verifier launches `python` (`python3` on Linux) from `PATH`. Keep [dyadic_gpu_verify.py](../dyadic_gpu_verify.py) and [replay.py](../replay.py) together in the project root. The default control is the [exact 48-product formula](../fixtures/rank48.json). On Linux run `dotnet bin/MatrixSearch.dll rank-gpu-test` from the repository root.
+The rank, certificate, dyadic and structural verifiers run in-process in `.NET 11` C# using exact `BigInteger` rational arithmetic ([`src/IndependentVerifier.cs`](../src/IndependentVerifier.cs)), requiring no Python installation ([`dyadic_gpu_verify.py`](../dyadic_gpu_verify.py) and [`replay.py`](../replay.py) remain available as optional external cross-checks). The default control is the [exact 48-product formula](../fixtures/rank48.json). On Linux run `dotnet bin/MatrixSearch.dll rank-gpu-test` from the repository root.
 
 ```powershell
 $app = 'bin/MatrixSearch.dll'
@@ -148,6 +148,7 @@ To request a stop, create a file named `stop` in the run directory. Remove it be
 - `status.json` reports `bestNumerical`, `boundedCandidates` and `normCandidates`. Relative error is the Frobenius norm of the tensor residual divided by 8. For a bounded candidate, each term’s three maximum absolute factor entries have a product greater than zero and at most 64. The separate norm limits constrain the sum of the product norms divided by 8. A large ratio can indicate cancellation. For ranks 45 and higher, `geometry` reports alignment between pairs of factors and opposition between whole products.
 - `coreSearch.free47.cuts` tracks the ternary search. The [selection rule](../src/RankCutArchive.cs) keeps up to nine low-error profiles and gives two of three exploratory slots priority to candidates missing the fewest independent target slices across the three orientations. A lower defect score alone does not certify a solution.
 - A proposed improvement is written to `improvement-<rank>.json`. Check `independent-verification.json` and the matching formula hash before reporting a result. A small residual, a modular identity or a limiting family with growing coefficients cannot certify an exact rational formula.
+- If the live worker rejects an invalid pending certificate, it reports the error and saves the entry in `Live.RejectedCertificates` in `checkpoint.json`. Inspect the entry there and the count in `status.json` under `live.research.RejectedCertificates`. Resume normally after the checkpoint is saved. The worker retries publication failures from `Live.PendingCertificates` and skips quarantined entries.
 
 The [GPU search guide](rank-search.md) covers the solver, symmetry trials, compression, cancellation controls and checkpoint formats. For the parameterized rank-48 identity, see the [rational coefficients](../fixtures/laurent48.json) and [symbolic verification](../README.md#exact-48-product-family).
 
