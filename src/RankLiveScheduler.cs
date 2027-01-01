@@ -29,6 +29,23 @@ internal static partial class RankGpu
         public long AlternateRecords { get; set; }
         public LiveAllocation Allocation { get; set; } = new();
         internal bool Skip47 => Allocation.Skip47;
+        // Worker-local settings and counters. A resume can use a different trial budget.
+        private int fieldTrialScale = 1;
+        private long primeTrialsRun;
+        internal int PrimeTrials => 2048 * fieldTrialScale;
+        internal int JointTrials => 4096 * fieldTrialScale;
+
+        internal void ConfigureFieldTrials(string? value)
+        {
+            fieldTrialScale = (Skip47 ? value?.Trim() : null) switch
+            {
+                null or "" or "1" => 1,
+                "2" => 2,
+                "4" => 4,
+                _ => throw new ArgumentException("MATRIX_LOWER_TRIAL_SCALE must be 1, 2 or 4")
+            };
+        }
+
         internal static readonly int[] Caps = [.. NormLimits, 4096];
         public int? ScheduleRound { get; set; }
         public double[] Device { get; set; } = new double[20];
@@ -161,7 +178,7 @@ internal static partial class RankGpu
                 {
                     int prev = Defect.StagedJointCount(s);
                     Defect.StageJointBatch(s, 47 - s, NextJointStageSeed(campaignSeed, s),
-                        6, 4096, PrimeLanes, maxDepth: maxCap);
+                        6, JointTrials, PrimeLanes, maxDepth: maxCap);
                     if (Defect.StagedJointCount(s) <= prev)
                         break;
                 }
@@ -175,7 +192,7 @@ internal static partial class RankGpu
             for (int s = lowerOnly ? 1 : 0; s < 2; s++)
             {
                 while (stagedPrime[s].Count < primeDepth && PrimeLanes.Count > 0)
-                    StagePrimeBatch(s, 47 - s, NextPrimeStageSeed(campaignSeed, s), 16, 2048, maxDepth: primeDepth);
+                    StagePrimeBatch(s, 47 - s, NextPrimeStageSeed(campaignSeed, s), 16, PrimeTrials, maxDepth: primeDepth);
             }
             if (stagedSigned == null)
                 StageSignedBatch(NextSignedStageSeed(campaignSeed), 6, 4096, 4096);
@@ -357,7 +374,7 @@ internal static partial class RankGpu
                             double priorPrimeMs = JointOverlapPrimeMs, priorPrimeHostMs = JointOverlapPrimeHostMs;
                             var joint = Defect.ConsumeOrRunJointBatch(slot, rank,
                                 JointBatchSeed(settings.Seed, slot, Batches[index]),
-                                batchSize: 6, trials: 4096, feasibleLanes: PrimeLanes,
+                                batchSize: 6, trials: JointTrials, feasibleLanes: PrimeLanes,
                                 beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot),
                                 overlap: Skip47 && !DisableJointOverlap ? this : null);
                             extraPrimeMs = JointOverlapPrimeMs - priorPrimeMs;
@@ -389,9 +406,9 @@ internal static partial class RankGpu
                     case 7:
                         {
                             StartModular(slot, seed);
-                            // Dispatch one batched 16-lane GPU field wave (2048 restarts per fibre)
+                            // Dispatch one batched 16-lane GPU field wave
                             // with async background preparation, on-device top-K compaction, and rank-preserving post-processing.
-                            var next7 = ConsumeOrRunPrimeBatch(slot, rank, seed, 16, trials: 2048,
+                            var next7 = ConsumeOrRunPrimeBatch(slot, rank, seed, 16, trials: PrimeTrials,
                                 beforeLaunch: () => PrefetchFieldEngines(settings.Seed, verified), ceiling: targetCeiling);
                             ms = next7.Ms;
                             reward += next7.Reward;

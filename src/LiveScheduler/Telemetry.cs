@@ -32,6 +32,13 @@ internal static partial class RankGpu
             ExtraRequests,
             PartialRequests,
             PrimeDispatches,
+            fieldTrials = new
+            {
+                primePerFibre = PrimeTrials,
+                jointPerSystem = JointTrials,
+                primeTrialsRun,
+                jointTrialsRun = Defect.JointTrialsRun
+            },
             JointOverlap,
             JointOverlapReplayFinished,
             JointOverlapPrimeWaves,

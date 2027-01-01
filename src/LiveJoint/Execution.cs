@@ -2,6 +2,8 @@ internal static partial class RankGpu
 {
     sealed partial class LiveDefect
     {
+        internal long JointTrialsRun { get; private set; }
+
         private (int[]? Hit, double Ms, int P) CommitAndExecuteJointBatch(PreparedJointBatch batch, int trials,
             IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null, Action? beforeLaunch = null,
             LiveState? overlap = null, ReadOnlySpan<LiveState.PrimeLane> jointLanes = default)
@@ -57,6 +59,10 @@ internal static partial class RankGpu
                 else
                     solved = JointBatchStep(preps, pass == 0 ? beforeLaunch : null);
                 JointSolves += slots.Length;
+                // Systems with no editable terms return directly from the host.
+                foreach (var prep in preps)
+                    if (!prep.PackedTerms.IsEmpty)
+                        JointTrialsRun += prep.Trials;
                 long passStart = Phases.Mark();
                 for (int i = 0; i < slots.Length; i++)
                 {

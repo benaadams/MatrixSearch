@@ -64,7 +64,7 @@ internal static partial class RankGpu
                 decisions.Preparing++;
                 return false;
             }
-            if (next.Plan.Rank != 46 || next.Plan.Trials != 2048)
+            if (next.Plan.Rank != 46 || next.Plan.Trials != PrimeTrials)
             {
                 decisions.Incompatible++;
                 return false;

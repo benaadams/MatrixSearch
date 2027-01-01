@@ -475,6 +475,7 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
             Assert.False(defect.JointPreparing(1));
 
             _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9001, batchSize: 1, trials: 16, feasibleLanes: [lane]);
+            Assert.Equal(0, defect.JointTrialsRun);
             Assert.False(holdFirst.Task.IsCompleted);
             Assert.Equal(1, defect.StagedJointCount(1));
             Assert.Equal(strongErr, lane.FeasibleErrors);

@@ -6,9 +6,10 @@ namespace MatrixSearch.Tests;
 /// <summary>Checks the scheduler's bounded Prime dispatch during Joint replay without CUDA.</summary>
 public sealed class JointPrimeOverlapTests
 {
-    private static LiveState.PrimeLane Stage(LiveState state)
+    private static LiveState.PrimeLane Stage(LiveState state, string? scale = null)
     {
         state.Allocation.Exclude47();
+        state.ConfigureFieldTrials(scale);
         state.Allocation.Credit[7] = 10;
         var x = LiveState.TraceStart(46, 7, new Random(17), true);
         var lane = new LiveState.PrimeLane
@@ -22,10 +23,46 @@ public sealed class JointPrimeOverlapTests
             Errors = FieldResidual(x, 7).Count(v => v != 0)
         };
         state.PrimeLanes.Add(lane);
-        state.StagePrimeBatch(slot: 1, rank: 46, seed: 153, batchCount: 1);
+        state.StagePrimeBatch(slot: 1, rank: 46, seed: 153, batchCount: 1, trials: state.PrimeTrials);
         // Wait for preparation without removing the FIFO head.
         Assert.Single(state.SimulateZeroDeltaStagedPrimeOutputsForTest(1));
         return lane;
+    }
+
+    /// <summary>Only lower-rank live workers scale field trials, including prefetched waves.</summary>
+    [Theory]
+    [InlineData(null, 1)]
+    [InlineData(" ", 1)]
+    [InlineData("1", 1)]
+    [InlineData("2", 2)]
+    [InlineData("4", 4)]
+    public void LowerTrialBudgetMatchesStagedWave(string? setting, int scale)
+    {
+        using var state = new LiveState();
+        state.ConfigureFieldTrials(setting);
+        Assert.Equal(2048, state.PrimeTrials);
+        Assert.Equal(4096, state.JointTrials);
+        Stage(state, setting);
+        Assert.Equal(2048 * scale, state.PrimeTrials);
+        Assert.Equal(4096 * scale, state.JointTrials);
+        Assert.True(state.CanOverlapJointReplay([]));
+        state.ConfigureFieldTrials(scale == 1 ? "2" : "1");
+        Assert.False(state.CanOverlapJointReplay([]));
+        Assert.Equal(1, state.JointOverlap.Incompatible);
+    }
+
+    /// <summary>Reject unsupported settings before preparing any batches.</summary>
+    [Theory]
+    [InlineData("0")]
+    [InlineData("3")]
+    [InlineData("8")]
+    [InlineData("bad")]
+    public void InvalidLowerTrialBudgetFailsAtStartup(string setting)
+    {
+        using var state = new LiveState();
+        state.ConfigureFieldTrials(setting);
+        state.Allocation.Exclude47();
+        Assert.Throws<ArgumentException>(() => state.ConfigureFieldTrials(setting));
     }
 
     /// <summary>Conflicting or stale inputs stay staged for ordinary validation and dispatch.</summary>
