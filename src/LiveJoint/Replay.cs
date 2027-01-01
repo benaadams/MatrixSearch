@@ -102,7 +102,8 @@ internal static partial class RankGpu
         }
         if (score != 0 && (!HasProducts(y) || prep.Accept?.Invoke(y) == false))
             return false;
-        int[] residual = FieldResidual(y, p);
+        // Even a zero score must be checked against the independently rebuilt tensor.
+        int[] residual = prep.Residual?.Compute(y, p) ?? FieldResidual(y, p);
         if (residual.Length - residual.AsSpan().Count(0) != score)
             throw new InvalidDataException("Joint field replay");
         return true;

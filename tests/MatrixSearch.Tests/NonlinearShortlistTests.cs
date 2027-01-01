@@ -8,6 +8,42 @@ namespace MatrixSearch.Tests;
 /// <summary>Selection and exact replay of nonlinear repair finalists.</summary>
 public sealed class NonlinearShortlistTests
 {
+    /// <summary>Both helpers start at the same trial boundary and see independent copies of every archive slot.</summary>
+    [Fact]
+    public void PairedReplayUsesOneJobAndLeavesTheSourceLaneUntouched()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "nonlinear-controls.json")));
+        var fixture = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .Single(l => l.GetProperty("Rank").GetInt32() == 46 && l.GetProperty("P").GetInt32() == 11);
+        int[] x = fixture.GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        var lane = new PrimeLane
+        {
+            Rank = 46,
+            P = 11,
+            Origin = "test",
+            FeasibleBest = x,
+            FeasibleErrors = 8,
+            JointVisits = 7
+        };
+        byte[] before = JsonSerializer.SerializeToUtf8Bytes(lane);
+        var replay = new LiveDefect.ShortlistReplay([lane], seed: 26);
+        var pair = Assert.Single(replay.Run(maxJobs: 1, runCuda: false));
+        Assert.Equal((1, 1, 1), (replay.Planned, replay.Tried, replay.Applied));
+        Assert.Equal((39, 20, 35), (pair.Incumbent.TrialErrors, pair.Incumbent.TrialViolations, pair.Incumbent.HelperErrors));
+        Assert.Equal((40, 19, 30), (pair.Alternate.TrialErrors, pair.Alternate.TrialViolations, pair.Alternate.HelperErrors));
+        foreach (var branch in new[] { pair.Incumbent, pair.Alternate })
+        {
+            Assert.True(branch.Retained);
+            Assert.Equal("retained", branch.PreparedOffer);
+            Assert.Equal(0, branch.Passes);
+            Assert.Empty(branch.PassOffers);
+            Assert.Equal(branch.HelperErrors, branch.FinalErrors);
+            Assert.True(branch.HelperObstructed);
+            Assert.Equal(branch.HelperObstructed, branch.FinalObstructed);
+        }
+        Assert.Equal(before, JsonSerializer.SerializeToUtf8Bytes(lane));
+    }
+
     /// <summary>Prefer fewer full discrepancies only within the incumbent's error and coverage limits.</summary>
     [Fact]
     public void FullCheckCanBreakACloseContestWithoutLosingPrimaryObjectives()

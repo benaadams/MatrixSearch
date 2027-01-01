@@ -73,7 +73,9 @@ The [two-parameter check](Corrections/circuit.py) extends the obstruction to eve
 
 The [live scheduler](../../docs/rank-search.md) checks each single-coordinate opening edit against the 54 affected blocks. Nonlinear selection compares a second candidate against the full parent constraints. Compare `JointMultiShortlistSwitched` with `JointMultiShortlistRetained` to measure how often the selection updates an archive.
 
-Set `MATRIX_LIVE_SAT_WORKERS` to 1 through 4 to cap workers per SAT client. In a lower-rank campaign, `MATRIX_DISABLE_JOINT_OVERLAP=1` disables Prime dispatch during Joint replay. The [running guide](../../docs/running.md#interpret-the-output) describes the timing and search counters.
+The default GPU budget gives rank 44 23% of timed work and rank 42 15%. Each SAT client uses one worker per 16 logical CPUs, rounded down and clamped to 1 through 4. Set `MATRIX_LIVE_SAT_WORKERS` to override that limit. For `--skip-47`, set `MATRIX_LOWER_TRIAL_SCALE` to 1 (default), 2 or 4 to scale the 2,048 Prime trials per fibre and 4,096 Joint trials per system per pass. Larger values explore more starts per window. `MATRIX_DISABLE_JOINT_OVERLAP=1` disables Prime dispatch during Joint replay. The [running guide](../../docs/running.md#interpret-the-output) describes the timing and search counters.
+
+Run `dotnet tools/ChecksDefect/bin/ChecksDefect.dll --shortlist-pairs results/lower/checkpoint.json 8 4096 20270101` to [compare both repair choices](../../docs/running.md#paired-shortlist-replay) against copies of each selected lane. Add `--cpu` for the prepared offer alone.
 
 ## Live search results
 

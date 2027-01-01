@@ -10,30 +10,95 @@ internal static partial class RankGpu
         public long JointOverlapPrimeWaves { get; set; }
         public double JointOverlapPrimeMs { get; set; }
         public double JointOverlapPrimeHostMs { get; set; }
+        public long JointOverlapReplayFinished { get; set; }
+
+        internal sealed class OverlapDecisions
+        {
+            public long CollectedBeforeJoint { get; set; }
+            public long PendingFull { get; set; }
+            public long NoPlan { get; set; }
+            public long Preparing { get; set; }
+            public long Incompatible { get; set; }
+            public long OtherEngine { get; set; }
+            public long Stale { get; set; }
+            public long JointConflict { get; set; }
+            public long PendingConflict { get; set; }
+            public long Eligible { get; set; }
+        }
+
+        public OverlapDecisions JointOverlap { get; set; } = new();
+
+        // Before Joint starts, free one place in a full queue without waiting.
+        // Collect checks queued proofs next. Rewards stay with Prime.
+        internal void CollectReadyPrimeForJoint(int ceiling)
+        {
+            var pending = pendingPrime[1];
+            if (!Skip47 || pending.Count < LowerPrimePendingLimit || !pending.Peek().Work.IsCompleted ||
+                !stagedPrime[1].TryPeek(out var next) || !next.Work.IsCompletedSuccessfully ||
+                Allocation.ReadyAlternative(9) != PrimeEngine)
+                return;
+
+            FinishPrimeBatch(pending.Dequeue(), retainAllInQueue: true, ceiling);
+            JointOverlap.CollectedBeforeJoint++;
+        }
 
         // The scheduler thread owns both queues. Never wait for preparation, refresh a plan,
         // commit a predecessor, or advance a lane shared with the running Joint batch here.
         internal bool CanOverlapJointReplay(ReadOnlySpan<PrimeLane> jointLanes)
         {
-            if (!Skip47 || pendingPrime[1].Count >= LowerPrimePendingLimit ||
-                !stagedPrime[1].TryPeek(out var next) || !next.Work.IsCompletedSuccessfully ||
-                next.Plan.Rank != 46 || next.Plan.Trials != 2048 || Allocation.ReadyAlternative(9) != PrimeEngine)
+            var decisions = JointOverlap;
+            if (!Skip47)
                 return false;
+            if (pendingPrime[1].Count >= LowerPrimePendingLimit)
+            {
+                decisions.PendingFull++;
+                return false;
+            }
+            if (!stagedPrime[1].TryPeek(out var next))
+            {
+                decisions.NoPlan++;
+                return false;
+            }
+            if (!next.Work.IsCompletedSuccessfully)
+            {
+                decisions.Preparing++;
+                return false;
+            }
+            if (next.Plan.Rank != 46 || next.Plan.Trials != PrimeTrials)
+            {
+                decisions.Incompatible++;
+                return false;
+            }
+            if (Allocation.ReadyAlternative(9) != PrimeEngine)
+            {
+                decisions.OtherEngine++;
+                return false;
+            }
 
             var prepared = next.Work.GetAwaiter().GetResult();
             for (int i = 0; i < next.Plan.Slots.Length; i++)
             {
                 var slot = next.Plan.Slots[i];
                 if (PrimeInputIsStale(slot, prepared.Inputs[i], out _))
+                {
+                    decisions.Stale++;
                     return false;
+                }
                 foreach (var lane in jointLanes)
                     if (ReferenceEquals(slot.Lane, lane))
+                    {
+                        decisions.JointConflict++;
                         return false;
+                    }
                 foreach (var prior in pendingPrime[1])
                     foreach (var other in prior.Batch.Plan.Slots)
                         if (ReferenceEquals(slot.Lane, other.Lane))
+                        {
+                            decisions.PendingConflict++;
                             return false;
+                        }
             }
+            decisions.Eligible++;
             return true;
         }
 

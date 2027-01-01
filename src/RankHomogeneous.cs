@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 internal static partial class RankGpu
 {
@@ -279,15 +280,27 @@ internal static partial class RankGpu
             }
         }
 
-        internal static HomogeneousQuotient ParentReduction(MultiWitnessProfile profile, int[] x, int[] residual)
+        internal static HomogeneousQuotient ParentReduction(MultiWitnessProfile profile, int[] x, int[] residual,
+            [CallerMemberName] string caller = "")
         {
-            if (profile.Reduction != null && profile.Reduction.TryGetTarget(out var cached))
-                return cached;
-            ComputeMultiWitnessObstructionCore(x, profile.P, profile.ContentHash, 24, residual, out var reduction);
-            if (reduction == null)
-                throw new InvalidOperationException("Expected a nonzero parent remainder.");
-            profile.Reduction?.SetTarget(reduction);
-            return reduction;
+            var slot = profile.Reduction ?? throw new InvalidOperationException("Expected a nonzero parent remainder.");
+            var counters = CountersForJacobian(caller);
+            if (!slot.TryGetTarget(out var cached))
+            {
+                // Serialize reconstruction only for this parent, including all truncated views of its witnesses.
+                lock (slot)
+                {
+                    if (!slot.TryGetTarget(out cached))
+                    {
+                        Interlocked.Increment(ref counters.ReductionRebuilds);
+                        BuildJacobianProfile(x, profile.P, profile.ContentHash, profile.Witnesses.Length, residual,
+                            retainReduction: true, counters, profile, out var reduction);
+                        return reduction ?? throw new InvalidOperationException("Expected a nonzero parent remainder.");
+                    }
+                }
+            }
+            Interlocked.Increment(ref counters.ReductionHits);
+            return cached;
         }
     }
 }

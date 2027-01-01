@@ -6,9 +6,10 @@ namespace MatrixSearch.Tests;
 /// <summary>Checks the scheduler's bounded Prime dispatch during Joint replay without CUDA.</summary>
 public sealed class JointPrimeOverlapTests
 {
-    private static LiveState.PrimeLane Stage(LiveState state)
+    private static LiveState.PrimeLane Stage(LiveState state, string? scale = null)
     {
         state.Allocation.Exclude47();
+        state.ConfigureFieldTrials(scale);
         state.Allocation.Credit[7] = 10;
         var x = LiveState.TraceStart(46, 7, new Random(17), true);
         var lane = new LiveState.PrimeLane
@@ -22,10 +23,46 @@ public sealed class JointPrimeOverlapTests
             Errors = FieldResidual(x, 7).Count(v => v != 0)
         };
         state.PrimeLanes.Add(lane);
-        state.StagePrimeBatch(slot: 1, rank: 46, seed: 153, batchCount: 1);
+        state.StagePrimeBatch(slot: 1, rank: 46, seed: 153, batchCount: 1, trials: state.PrimeTrials);
         // Wait for preparation without removing the FIFO head.
         Assert.Single(state.SimulateZeroDeltaStagedPrimeOutputsForTest(1));
         return lane;
+    }
+
+    /// <summary>Only lower-rank live workers scale field trials, including prefetched waves.</summary>
+    [Theory]
+    [InlineData(null, 1)]
+    [InlineData(" ", 1)]
+    [InlineData("1", 1)]
+    [InlineData("2", 2)]
+    [InlineData("4", 4)]
+    public void LowerTrialBudgetMatchesStagedWave(string? setting, int scale)
+    {
+        using var state = new LiveState();
+        state.ConfigureFieldTrials(setting);
+        Assert.Equal(2048, state.PrimeTrials);
+        Assert.Equal(4096, state.JointTrials);
+        Stage(state, setting);
+        Assert.Equal(2048 * scale, state.PrimeTrials);
+        Assert.Equal(4096 * scale, state.JointTrials);
+        Assert.True(state.CanOverlapJointReplay([]));
+        state.ConfigureFieldTrials(scale == 1 ? "2" : "1");
+        Assert.False(state.CanOverlapJointReplay([]));
+        Assert.Equal(1, state.JointOverlap.Incompatible);
+    }
+
+    /// <summary>Reject unsupported settings before preparing any batches.</summary>
+    [Theory]
+    [InlineData("0")]
+    [InlineData("3")]
+    [InlineData("8")]
+    [InlineData("bad")]
+    public void InvalidLowerTrialBudgetFailsAtStartup(string setting)
+    {
+        using var state = new LiveState();
+        state.ConfigureFieldTrials(setting);
+        state.Allocation.Exclude47();
+        Assert.Throws<ArgumentException>(() => state.ConfigureFieldTrials(setting));
     }
 
     /// <summary>Conflicting or stale inputs stay staged for ordinary validation and dispatch.</summary>
@@ -39,6 +76,8 @@ public sealed class JointPrimeOverlapTests
         Assert.False(state.CanOverlapJointReplay([lane]));
         state.Allocation.Credit[8] = 11;
         Assert.False(state.CanOverlapJointReplay([]));
+        Assert.Equal(1, state.JointOverlap.OtherEngine);
+        Assert.Equal(1, state.JointOverlap.JointConflict);
         state.Allocation.Credit[8] = 0;
         lane.PendingBurst = 1;
         Assert.False(state.CanOverlapJointReplay([]));
@@ -46,6 +85,8 @@ public sealed class JointPrimeOverlapTests
         Assert.True(state.CanOverlapJointReplay([]));
         lane.Current = LiveState.TraceStart(46, 7, new Random(53), true);
         Assert.False(state.CanOverlapJointReplay([]));
+        Assert.Equal(2, state.JointOverlap.Stale);
+        Assert.Equal(2, state.JointOverlap.Eligible);
         var next = Assert.Single(state.DequeueAndValidateStagedPrimeForTest(1));
         Assert.Same(lane.Current, next.Input);
         Assert.Equal(10, lane.Visits);
@@ -74,9 +115,65 @@ public sealed class JointPrimeOverlapTests
             state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(other, other.Current, other.Errors)], enqueuePending: true);
         }
         Assert.Equal(eligible, state.CanOverlapJointReplay([]));
+        Assert.Equal(shared ? 1 : 0, state.JointOverlap.PendingConflict);
+        Assert.Equal(count == 3 ? 1 : 0, state.JointOverlap.PendingFull);
         Assert.Equal(0, state.LowerGpu.PrimeSlots);
         state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
         Assert.Equal(count, state.LowerGpu.PrimeSlots);
+    }
+
+    /// <summary>Only release a completed head before Joint when Prime is next in line.</summary>
+    [Fact]
+    public void CollectingOneReadyHeadLetsAnIndependentWaveUseTheFreeSlot()
+    {
+        using var state = new LiveState();
+        var lane = Stage(state);
+        for (int i = 0; i < 3; i++)
+        {
+            var other = new LiveState.PrimeLane
+            {
+                Rank = 46,
+                P = 7,
+                Best = lane.Best,
+                Current = lane.Current,
+                Errors = lane.Errors
+            };
+            state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(other, other.Current, other.Errors)], enqueuePending: true);
+        }
+        state.Allocation.Credit[8] = 11;
+        state.CollectReadyPrimeForJoint(48);
+        Assert.Equal(0, state.LowerGpu.PrimeSlots);
+        state.Allocation.Credit[8] = 0;
+        state.CollectReadyPrimeForJoint(48);
+        state.CollectReadyPrimeForJoint(48);
+        Assert.Equal(1, state.LowerGpu.PrimeSlots);
+        Assert.Equal(1, state.JointOverlap.CollectedBeforeJoint);
+        Assert.True(state.CanOverlapJointReplay([]));
+        Assert.False(state.CanOverlapJointReplay([lane]));
+        state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
+        Assert.Equal(3, state.LowerGpu.PrimeSlots);
+    }
+
+    /// <summary>A shared lane behind the head still blocks overlap after freeing one queue entry.</summary>
+    [Fact]
+    public void CollectingTheHeadDoesNotBypassALaterConflict()
+    {
+        using var state = new LiveState();
+        var lane = Stage(state);
+        var first = new LiveState.PrimeLane { Rank = 46, P = 7, Best = lane.Best, Current = lane.Current, Errors = lane.Errors };
+        var last = new LiveState.PrimeLane { Rank = 46, P = 7, Best = lane.Best, Current = lane.Current, Errors = lane.Errors };
+        foreach (var item in new[] { first, lane, last })
+            state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(item, item.Current, item.Errors)], enqueuePending: true);
+
+        state.CollectReadyPrimeForJoint(48);
+        Assert.Equal(1, state.JointOverlap.CollectedBeforeJoint);
+        Assert.Equal(1, state.LowerGpu.PrimeSlots);
+        state.CollectReadyPrimeForJoint(48);
+        Assert.Equal(1, state.LowerGpu.PrimeSlots);
+        Assert.False(state.CanOverlapJointReplay([]));
+        Assert.Equal(1, state.JointOverlap.PendingConflict);
+        state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
+        Assert.Equal(3, state.LowerGpu.PrimeSlots);
     }
 
     /// <summary>One extra device batch is billed to Prime without another population visit.</summary>
@@ -91,7 +188,8 @@ public sealed class JointPrimeOverlapTests
             state.ChargeOverlappedPrime(1.5, 2.25);
             replay.SetResult();
         });
-        LiveDefect.CompleteJointReplay(replay.Task, () => throw new InvalidOperationException());
+        LiveDefect.CompleteJointReplay(replay.Task, () => throw new InvalidOperationException(), state);
+        Assert.Equal(1, state.JointOverlapReplayFinished);
         Assert.Equal(1, state.JointOverlapPrimeWaves);
         Assert.Equal(1.5, state.JointOverlapPrimeMs);
         Assert.Equal(2.25, state.JointOverlapPrimeHostMs);

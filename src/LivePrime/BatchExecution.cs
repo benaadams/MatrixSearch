@@ -153,6 +153,7 @@ internal static partial class RankGpu
                     throw new InvalidOperationException($"CUDA prime batch mode failed ({rc})");
             }
             Phases.Add(PrimeEngine, Phases.Gpu, gpuStart);
+            primeTrialsRun += (long)totalSides * plan.Trials;
 
             var pending = new PrimePending(batch, buf, batchMs)
             {

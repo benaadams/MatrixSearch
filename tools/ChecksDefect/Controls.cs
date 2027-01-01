@@ -240,6 +240,11 @@ internal static unsafe partial class DefectChecks
 
     internal static void Controls(string[] args)
     {
+        if (args is ["--shortlist-pairs", ..])
+        {
+            ShortlistPairs(args);
+            return;
+        }
         if (args is ["--worker-results"])
         {
             WorkerResultControls();

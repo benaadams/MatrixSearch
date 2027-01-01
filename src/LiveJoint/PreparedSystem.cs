@@ -103,9 +103,56 @@ internal static partial class RankGpu
     [ThreadStatic]
     private static TiedColumnWorkspace? tlsTiedScratch;
 
+    // One live window owns these buffers until its final pass. Replay always writes
+    // new factors into a separate vector. Rotating the axes only changes the columns,
+    // so the axis-zero RHS survives a rejected pass and can reuse a verified residual.
+    internal sealed class JointResidual(int p)
+    {
+        private readonly byte[] rhs = GC.AllocateUninitializedArray<byte>(4096);
+        private int[]? rhsFactors, residualFactors, residual;
+
+        internal int[]? For(int[] x, int modulus) =>
+            modulus == p && ReferenceEquals(x, residualFactors) ? residual : null;
+
+        internal int[] Compute(int[] x, int modulus)
+        {
+            ArgumentOutOfRangeException.ThrowIfNotEqual(modulus, p);
+            residual ??= GC.AllocateUninitializedArray<int>(4096);
+            FieldResidual(x, p, residual);
+            residualFactors = x;
+            rhsFactors = null;
+            return residual;
+        }
+
+        internal byte[] PrepareRhs(int[] x, int modulus, int[]? knownSparseSupport)
+        {
+            ArgumentOutOfRangeException.ThrowIfNotEqual(modulus, p);
+            if (ReferenceEquals(x, rhsFactors))
+                return rhs;
+            if (For(x, p) is { } verified)
+                PrimeFieldSimd.NarrowCanonicalIntsToBytes(verified, rhs);
+            else
+                FillJointRhs(x, p, knownSparseSupport, rhs);
+            rhsFactors = x;
+            return rhs;
+        }
+    }
+
+    private static void FillJointRhs(int[] x, int p, int[]? support, Span<byte> rhs)
+    {
+        if (support == null)
+        {
+            FieldResidualBytes(x, p, rhs);
+            return;
+        }
+        rhs.Clear();
+        foreach (int h in support)
+            rhs[h >> 8] = (byte)(h & 255);
+    }
+
     internal sealed record JointPrepared(int[] X, int P, int[] Starts, int[] Axes, int[][]? Images,
         int[]?[][]? Blocks, int Cols, int Trials, uint Seed, int[] Offsets, int[] Terms, byte[] Rhs,
-        Func<int[], bool>? Accept, int MaxDistinct = 24, int ScoreCeiling = int.MaxValue)
+        Func<int[], bool>? Accept, int MaxDistinct = 24, int ScoreCeiling = int.MaxValue, JointResidual? Residual = null)
     {
         // The last column offset delimits the populated prefix of a reusable buffer.
         internal ReadOnlySpan<int> PackedTerms => Offsets.Length == 0 ? [] : Terms.AsSpan(0, Offsets[^1]);
@@ -114,22 +161,19 @@ internal static partial class RankGpu
     [SkipLocalsInit]
     internal static JointPrepared PrepareJoint(int[] x, int p, int[] starts, int[] axes, int[][]? images,
         int seed, int trials, int[]?[][]? blocks = null, Func<int[], bool>? accept = null, int maxDistinct = 24,
-        int[]? knownSparseSupport = null, int scoreCeiling = int.MaxValue, TiedColumnWorkspace? workspace = null)
+        int[]? knownSparseSupport = null, int scoreCeiling = int.MaxValue, TiedColumnWorkspace? workspace = null,
+        JointResidual? residual = null)
     {
         int n = 16 * starts.Length;
         int[] offsets = workspace is not null ? workspace.EnsureOffsets(n + 1) : GC.AllocateUninitializedArray<int>(n + 1);
         offsets[0] = 0;
         byte[] rhs;
-        if (knownSparseSupport != null)
-        {
-            rhs = new byte[4096];
-            foreach (int h in knownSparseSupport)
-                rhs[h >> 8] = (byte)(h & 255);
-        }
+        if (residual != null)
+            rhs = residual.PrepareRhs(x, p, knownSparseSupport);
         else
         {
-            rhs = workspace?.Rhs ?? GC.AllocateUninitializedArray<byte>(4096);
-            FieldResidualBytes(x, p, rhs);
+            rhs = knownSparseSupport == null && workspace != null ? workspace.Rhs : GC.AllocateUninitializedArray<byte>(4096);
+            FillJointRhs(x, p, knownSparseSupport, rhs);
         }
 
         ReadOnlySpan<int> inverse = PrimeFieldSimd.TryGetInverseTable(p) ?? ComputeInverseTable(p);
@@ -139,7 +183,7 @@ internal static partial class RankGpu
         int[] terms = TryGetEditableColumns(axes, images, blocks, editable)
             ? BuildJointColumns(x, p, starts, axes, editable, offsets, inverse)
             : BuildTiedColumns(x, p, starts, axes, images, blocks, offsets, inverse, workspace);
-        return new(x, p, starts, axes, images, blocks, n, trials, (uint)seed, offsets, terms, rhs, accept, maxDistinct, scoreCeiling);
+        return new(x, p, starts, axes, images, blocks, n, trials, (uint)seed, offsets, terms, rhs, accept, maxDistinct, scoreCeiling, residual);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

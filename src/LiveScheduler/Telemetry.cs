@@ -9,6 +9,7 @@ internal static partial class RankGpu
             LabRecords,
             AlternateRecords,
             lowerGpu = Skip47 ? LowerGpu.Summary() : null,
+            jacobian = JacobianStats,
             Defect.JointMultiFullTested,
             Defect.JointMultiFullQuiet,
             Defect.JointMultiShortlistSwitched,
@@ -31,6 +32,15 @@ internal static partial class RankGpu
             ExtraRequests,
             PartialRequests,
             PrimeDispatches,
+            fieldTrials = new
+            {
+                primePerFibre = PrimeTrials,
+                jointPerSystem = JointTrials,
+                primeTrialsRun,
+                jointTrialsRun = Defect.JointTrialsRun
+            },
+            JointOverlap,
+            JointOverlapReplayFinished,
             JointOverlapPrimeWaves,
             JointOverlapPrimeMs,
             JointOverlapPrimeHostMs,

@@ -120,8 +120,8 @@ internal static partial class DefectChecks
             {
                 46 => 28,
                 45 => 22,
-                44 => 20,
-                42 => 18,
+                44 => 23,
+                42 => 15,
                 43 or 41 => 5,
                 _ => 2,
             };

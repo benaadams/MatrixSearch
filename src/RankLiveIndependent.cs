@@ -5,15 +5,15 @@ internal static partial class RankGpu
     internal sealed partial class LiveState
     {
         // Joint and SAT job rotation, also used for Prime warm-up:
-        // R46: 28%, R45: 22%, R44: 20%, R42: 18%, R43: 5%, R41: 5%, R40: 2% (R47: 0%).
-        // Low-discrepancy Bresenham interleaving bounds every 16-slot Prime wave to <=5 per rank
+        // R46: 28%, R45: 22%, R44: 23%, R42: 15%, R43: 5%, R41: 5%, R40: 2% (R47: 0%).
+        // Interleaving bounds every 16-slot Prime wave to <=5 per rank
         // and every 6-slot Joint wave to <=3 per rank so batches never exhaust distinct lanes.
         private static readonly int[] LowerCycle =
         [
-            46,45,44,42,46,45,44,42,46,43,41,45,46,44,42,45,46,44,42,46,
-            45,44,46,40,45,42,46,44,45,46,42,43,44,41,46,45,42,46,44,45,
+            46,45,44,42,46,45,44,44,46,43,41,45,46,44,42,45,46,44,42,46,
+            45,44,46,40,45,42,46,44,45,46,42,43,44,41,46,45,44,46,44,45,
             46,42,44,45,46,42,44,45,46,43,41,46,45,44,42,46,45,44,42,46,
-            45,46,44,42,45,46,44,43,42,46,45,41,44,46,45,42,46,44,40,45,
+            45,46,44,42,45,46,44,43,44,46,45,41,44,46,45,42,46,44,40,45,
             46,42,44,46,45,42,46,44,45,43,46,42,44,45,41,46,42,44,45,46,
         ];
         internal static int LowerRank(long turn) => LowerCycle[(int)(turn % LowerCycle.Length)];

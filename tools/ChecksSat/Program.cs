@@ -61,8 +61,8 @@ if (args is ["--worker"])
 
 foreach (var (cores, workerOverride, expected) in new (int, string?, int)[]
 {
-    (1, null, 1), (8, null, 1), (16, null, 2), (24, null, 3), (32, null, 4), (64, null, 4),
-    (16, "1", 1), (16, "4", 4), (2, "4", 2), (16, "0", 2), (16, "5", 2), (16, "invalid", 2)
+    (1, null, 1), (8, null, 1), (16, null, 1), (24, null, 1), (32, null, 2), (48, null, 3), (64, null, 4),
+    (16, "1", 1), (16, "4", 4), (2, "4", 2), (32, "0", 2), (32, "5", 2), (32, "invalid", 2)
 })
     Require(LiveRepair.ComputeWorkerLimit(cores, workerOverride) == expected, $"Worker budget for {cores} CPUs with override '{workerOverride}'");
 

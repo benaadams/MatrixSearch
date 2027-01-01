@@ -2,6 +2,8 @@ internal static partial class RankGpu
 {
     sealed partial class LiveDefect
     {
+        internal long JointTrialsRun { get; private set; }
+
         private (int[]? Hit, double Ms, int P) CommitAndExecuteJointBatch(PreparedJointBatch batch, int trials,
             IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null, Action? beforeLaunch = null,
             LiveState? overlap = null, ReadOnlySpan<LiveState.PrimeLane> jointLanes = default)
@@ -57,6 +59,10 @@ internal static partial class RankGpu
                 else
                     solved = JointBatchStep(preps, pass == 0 ? beforeLaunch : null);
                 JointSolves += slots.Length;
+                // Systems with no editable terms return directly from the host.
+                foreach (var prep in preps)
+                    if (!prep.PackedTerms.IsEmpty)
+                        JointTrialsRun += prep.Trials;
                 long passStart = Phases.Mark();
                 for (int i = 0; i < slots.Length; i++)
                 {
@@ -101,7 +107,7 @@ internal static partial class RankGpu
         {
             try
             {
-                CompleteJointReplay(pending.Work, duringReplay);
+                CompleteJointReplay(pending.Work, duringReplay, owner);
             }
             catch
             {
@@ -122,7 +128,7 @@ internal static partial class RankGpu
         internal void CompleteStagedReplayForTest(int slot, JointAsyncPending pending, LiveState owner, Action duringReplay) =>
             CompleteOverlappedPass(pending, stagedJoint[slot][0].Work.GetAwaiter().GetResult(), owner, duringReplay);
 
-        internal static void CompleteJointReplay(Task replay, Action duringReplay)
+        internal static void CompleteJointReplay(Task replay, Action duringReplay, LiveState? owner = null)
         {
             if (!replay.IsCompleted)
             {
@@ -144,6 +150,8 @@ internal static partial class RankGpu
                     throw;
                 }
             }
+            else if (owner != null)
+                owner.JointOverlapReplayFinished++;
             long waitStart = Phases.Mark();
             replay.GetAwaiter().GetResult();
             Phases.Add(9, Phases.Process, waitStart);
@@ -159,7 +167,7 @@ internal static partial class RankGpu
                 {
                     bool changed = state.BlockRecruitMode || state.WitnessEscaped || state.ExactSeededFirstPassViable ||
                         !SameParentFactors(st.X, st.Parent.Factors);
-                    state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P) : st.Parent.Errors;
+                    state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P, st.Residual) : st.Parent.Errors;
                 }
                 if (st.PrimeLane != null && state.BeforeCudaErrors > LiveState.BlockErrorCeiling(st.ParentRank))
                     JointAboveCeilingBeforeCuda++;
@@ -183,12 +191,14 @@ internal static partial class RankGpu
                     continue;
                 if (st.Accept == null || st.Accept(st.X))
                     OfferJointCandidate(ref st, ref state, st.X, state.BeforeCudaErrors, fromGpuPass: false);
+                else
+                    state.Shortlist?.Offer(false, "guard");
             }
         }
 
-        private static int CountJointErrors(int[] x, int p)
+        private static int CountJointErrors(int[] x, int p, JointResidual? cache = null)
         {
-            int[] residual = FieldResidual(x, p);
+            int[] residual = cache?.Compute(x, p) ?? FieldResidual(x, p);
             return residual.Length - residual.AsSpan().Count(0);
         }
 
@@ -207,7 +217,7 @@ internal static partial class RankGpu
                     Interlocked.Increment(ref viableHits);
                 }
                 preps[i] = PrepareJoint(st.X, st.P, st.Starts, st.Axes, null, st.Rng.Next(), trials, blocks: st.Blocks,
-                    accept: st.Accept, scoreCeiling: ComputeScoreCeiling(st, state, pass));
+                    accept: st.Accept, scoreCeiling: ComputeScoreCeiling(st, state, pass), residual: st.Residual);
             }
             if (slots.Length == 1)
                 Prepare(0);
@@ -245,6 +255,8 @@ internal static partial class RankGpu
             }
             if (changed && st.PrimeLane != null)
                 OfferJointCandidate(ref st, ref state, x, errors, fromGpuPass: true);
+            else if (!changed)
+                state.Shortlist?.Offer(true, "unchanged");
         }
 
         private static int[] CompactJointHit(in JointWindow st, in JointProgress state, int[] x)

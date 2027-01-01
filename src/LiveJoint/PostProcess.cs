@@ -14,7 +14,7 @@ internal static partial class RankGpu
 
         private static void CheckAfterPass(in JointWindow st, in JointProgress state, ref JointPostResult result)
         {
-            int[] residual = FieldResidual(st.X, st.P);
+            int[] residual = st.Residual?.For(st.X, st.P) ?? FieldResidual(st.X, st.P);
             int errors = residual.Length - residual.AsSpan().Count(0);
             result.Errors = errors;
             if (state.MultiNonlinearApplied && state.MultiBaseWitnesses is { Length: > 0 } witnesses)
