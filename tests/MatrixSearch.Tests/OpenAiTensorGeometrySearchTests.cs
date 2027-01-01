@@ -154,4 +154,107 @@ public sealed class OpenAiTensorGeometrySearchTests
         if (state.CrossPrimeCrtPreserved > 0)
             Assert.True(state.CrossPrimeAdelicLowHeightHits >= 0);
     }
+
+    private static int[] LoadExactRank48ModScrambled(int p, Random rng)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/rank48.json")));
+        var terms = doc.RootElement.GetProperty("Terms");
+        int[] order = Enumerable.Range(0, 48).ToArray();
+        rng.Shuffle(order);
+        int[] x = new int[48 * Width];
+        for (int outIdx = 0; outIdx < 48; outIdx++)
+        {
+            var term = terms[order[outIdx]];
+            int s0 = rng.Next(1, p), s1 = rng.Next(1, p);
+            int s2 = Reciprocal(s0 * s1 % p, p);
+            ReadOnlySpan<string> keys = ["U", "V", "W"];
+            ReadOnlySpan<int> scales = [s0, s1, s2];
+            for (int a = 0; a < 3; a++)
+            {
+                var arr = term.GetProperty(keys[a]);
+                for (int c = 0; c < 16; c++)
+                {
+                    string tok = (arr[c].ValueKind == JsonValueKind.String
+                        ? arr[c].GetString()!
+                        : arr[c].GetRawText()).Trim();
+                    int num, den = 1;
+                    int slash = tok.IndexOf('/');
+                    if (slash >= 0)
+                    {
+                        num = int.Parse(tok[..slash]);
+                        den = int.Parse(tok[(slash + 1)..]);
+                    }
+                    else
+                    {
+                        num = int.Parse(tok);
+                    }
+                    int val = Mod(num, p) * Reciprocal(Mod(den, p), p) % p;
+                    x[Width * outIdx + 16 * a + c] = val * scales[a] % p;
+                }
+            }
+        }
+        return x;
+    }
+
+    /// <summary>
+    /// TrySynthesizeDyadicCenteredCandidate recovers exact Z[1/2] formulas across scrambled odd-prime pairs,
+    /// PolishDyadicCenteredResidue restores mod-2 parity and reduces centered residual norm, and LiveScaled
+    /// safely admits Rank-46 parity-invariant bridge candidates while rejecting odd-parity violations.
+    /// </summary>
+    [Fact]
+    public void DyadicCenteredResidueBridgeRecoversExactZHalfPolishesParityAndAdmitsRank46Scaled()
+    {
+        var rng = new Random(20270101);
+        int[] r7 = LoadExactRank48ModScrambled(7, rng);
+        int[] r11 = LoadExactRank48ModScrambled(11, rng);
+        Assert.Equal(0, CountFieldErrors(r7, 7));
+        Assert.Equal(0, CountFieldErrors(r11, 11));
+
+        bool okExact = LiveState.TrySynthesizeDyadicCenteredCandidate(
+            r7, 7, r11, 11,
+            out int[] dyadic48, out int q48,
+            out int e2, out int eq, out int e2q, out long normSq,
+            out int[]? exactScaled);
+        Assert.True(okExact);
+        Assert.True(q48 is 2 or 4 or 8);
+        Assert.Equal(0, e2);
+        Assert.Equal(0, eq);
+        Assert.Equal(0, e2q);
+        Assert.Equal(0L, normSq);
+        Assert.NotNull(exactScaled);
+        Assert.True(Exact(exactScaled!));
+
+        Assert.True(LiveState.ProjectDyadicCandidateModOddPrime(dyadic48, q48, 13, out int[] proj13));
+        Assert.Equal(0, CountFieldErrors(proj13, 13));
+
+        // Perturb a single coordinate of a Rank-46 parity-invariant start (LiveScaled.Start) by +1 (breaking mod-2 parity)
+        // and verify PolishDyadicCenteredResidue restores mod2Errors == 0 and reduces centeredNormSq, while
+        // TryAdmitDyadicBridgeCandidate rejects the odd-parity perturbation and admits the polished Rank-46 candidate.
+        sbyte[] raw46 = new sbyte[46 * Width];
+        LiveScaled.Start(raw46, 46, new Random(77));
+        int[] cleanParity46 = Array.ConvertAll(raw46, static b => (int)b);
+        var scaled = new LiveScaled();
+
+        int[] brokenParity46 = cleanParity46.ToArray();
+        // Flip one nonzero entry by +1 so at least one tensor cell changes mod 2:
+        int flipIdx = Array.FindIndex(brokenParity46, static v => v != 0);
+        Assert.True(flipIdx >= 0);
+        brokenParity46[flipIdx] += 1;
+        int[] scratchRes = new int[4096];
+        LiveState.EvaluateDyadicCenteredResidual(
+            brokenParity46, 4, scratchRes,
+            out int badE2, out int badEQ, out int badE2Q, out long badNorm, out _);
+        Assert.True(badE2 > 0);
+        Assert.False(scaled.TryAdmitDyadicBridgeCandidate(46, 4, brokenParity46));
+
+        int[] polished46 = brokenParity46.ToArray();
+        LiveState.PolishDyadicCenteredResidue(
+            polished46, 4, out int polE2, out int polEQ, out int polE2Q, out long polNorm, maxSweeps: 2);
+        Assert.Equal(0, polE2);
+        Assert.True(polEQ <= badEQ);
+        Assert.True(polE2Q <= badE2Q && polNorm < badNorm);
+        Assert.True(scaled.TryAdmitDyadicBridgeCandidate(46, 4, polished46));
+        Assert.NotEmpty(scaled.Lanes[4].Deleted);
+        Assert.Equal(1L, scaled.Lanes[4].Admissions);
+    }
 }
