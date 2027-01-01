@@ -8,6 +8,11 @@ internal static partial class RankGpu
         public long CrossPrimeFourLawPreserved { get; set; }
         public long CrossPrimeGains { get; set; }
         public long CrossPrimePolishRescued { get; set; }
+        public long CrossPrimeAdelicLowHeightHits { get; set; }
+
+        // Average per-product base-2 adelic projective height threshold (6.5 bits = 6,500 milli-bits)
+        // identifying sparse Z[1/6] / dyadic CRT reconstructions vs high-height modular aliases.
+        internal const long LowAdelicProductHeightCutoffMilli = 6500;
 
         internal static int BalancedResidueMagnitude(int v, int p)
         {
@@ -587,7 +592,8 @@ internal static partial class RankGpu
             SubproblemSummary Sub216,
             PrecomputedCleanInfo? CleanInfo,
             bool FromMultiPrimeCrt,
-            bool PolishRescued);
+            bool PolishRescued,
+            long AvgAdelicHeightMilli = long.MaxValue);
 
         private readonly record struct CrossPrimeTransferBatchResult(
             int TransfersTried,
@@ -611,9 +617,11 @@ internal static partial class RankGpu
                 if (pAux == pSrc)
                     continue;
                 PrimeLane? bestOverall = null;
-                (int Err, int Shear, int Holes, int Tier) bestOverallKey = (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
+                (int Err, int Shear, int Holes, int Tier, int Height) bestOverallKey =
+                    (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
                 PrimeLane? bestSameGroup = null;
-                (int Err, int Shear, int Holes, int Tier) bestGroupKey = (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
+                (int Err, int Shear, int Holes, int Tier, int Height) bestGroupKey =
+                    (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
 
                 for (int i = 0; i < PrimeLanes.Count; i++)
                 {
@@ -621,7 +629,8 @@ internal static partial class RankGpu
                     if (l.P != pAux || l.Rank != rank || l.CleanBest.Length != w || l.CleanBestErrors <= 0)
                         continue;
                     int tier = l.Origin == origin ? 0 : l.Origin.EndsWith("/" + groupTag, StringComparison.Ordinal) ? 1 : 2;
-                    var key = (l.CleanBestErrors, l.CleanBestShearFailures, l.CleanBestTargetHoles, tier);
+                    int height = ComputeGaugeCanonicalHeight(l.CleanBest, pAux);
+                    var key = (l.CleanBestErrors, l.CleanBestShearFailures, l.CleanBestTargetHoles, tier, height);
                     if (key.CompareTo(bestOverallKey) < 0)
                     {
                         bestOverall = l;
@@ -781,8 +790,8 @@ internal static partial class RankGpu
                 }
             }
 
-            static (int Errors, int Shear, int Holes) CandidateQuality(in PreparedCrossPrimeCandidate c) =>
-                (c.Errors, c.CleanInfo?.ShearFailures ?? 8, c.CleanInfo?.TargetHoles ?? 64);
+            static (int Errors, int Shear, int Holes, long AdelicHeight) CandidateQuality(in PreparedCrossPrimeCandidate c) =>
+                (c.Errors, c.CleanInfo?.ShearFailures ?? 8, c.CleanInfo?.TargetHoles ?? 64, c.AvgAdelicHeightMilli);
 
             // Phase 2: Two-prime shared-pivot InChart CRT synthesis using retained sibling CleanBest records first
             // (rank-wide leader + same-group leader), followed by any distinct fresh Phase-1 single-prime transfer.
@@ -802,8 +811,11 @@ internal static partial class RankGpu
                 {
                     tried++;
                     crtTried++;
-                    if (!TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, auxStd, pAux, q, out int[] crtXfer, out _))
+                    if (!TrySynthesizeHybridMultiPrimeTransfer(
+                        stdFactors, pSrc, auxStd, pAux, q, out int[] crtXfer, out _, out long avgAdelicH))
+                    {
                         return;
+                    }
                     int[] crtCanon = crtXfer.ToArray();
                     CanonicalizeProductGaugeHeight(crtCanon, q);
                     if (singleCanon != null && crtCanon.AsSpan().SequenceEqual(singleCanon))
@@ -812,7 +824,8 @@ internal static partial class RankGpu
                         if (crtCanon.AsSpan().SequenceEqual(qSeen[si]))
                             return;
                     qSeen.Add(crtCanon);
-                    if (TryPrepareTransferredCleanCandidate(rank, itemOrigin, itemGroup, q, crtXfer, fromMultiPrimeCrt: true, out var crtCand))
+                    if (TryPrepareTransferredCleanCandidate(
+                        rank, itemOrigin, itemGroup, q, crtXfer, fromMultiPrimeCrt: true, out var crtCand, avgAdelicH))
                     {
                         prepared.Add(crtCand);
                         if (crtCand.Errors > 0 &&
@@ -878,8 +891,11 @@ internal static partial class RankGpu
 
                     tried++;
                     crtTried++;
-                    if (!TrySynthesizeHybridMultiPrimeTransfer(stdFactors, pSrc, crtPartner, pAux, q, out int[] backXfer, out _))
+                    if (!TrySynthesizeHybridMultiPrimeTransfer(
+                        stdFactors, pSrc, crtPartner, pAux, q, out int[] backXfer, out _, out long backAdelicH))
+                    {
                         continue;
+                    }
                     int[] backCanon = backXfer.ToArray();
                     CanonicalizeProductGaugeHeight(backCanon, q);
                     if (singleCanons.TryGetValue(q, out int[]? sCan) && backCanon.AsSpan().SequenceEqual(sCan))
@@ -895,8 +911,11 @@ internal static partial class RankGpu
                     if (dup)
                         continue;
                     qSeen.Add(backCanon);
-                    if (TryPrepareTransferredCleanCandidate(rank, itemOrigin, itemGroup, q, backXfer, fromMultiPrimeCrt: true, out var backCand))
+                    if (TryPrepareTransferredCleanCandidate(
+                        rank, itemOrigin, itemGroup, q, backXfer, fromMultiPrimeCrt: true, out var backCand, backAdelicH))
+                    {
                         prepared.Add(backCand);
+                    }
                 }
             }
             return new(tried, crtTried, prepared);
@@ -904,7 +923,7 @@ internal static partial class RankGpu
 
         private static bool TryPrepareTransferredCleanCandidate(
             int rank, string origin, string groupTag, int q, int[] xfer, bool fromMultiPrimeCrt,
-            out PreparedCrossPrimeCandidate prepared)
+            out PreparedCrossPrimeCandidate prepared, long avgAdelicHeightMilli = long.MaxValue)
         {
             prepared = default;
             if (!FullFeasible(xfer, q))
@@ -914,7 +933,8 @@ internal static partial class RankGpu
             int qErr = qRes.Length - qRes.AsSpan().Count(0);
             if (qErr == 0)
             {
-                prepared = new(rank, origin, groupTag, q, xfer, 0, null, default, null, fromMultiPrimeCrt, PolishRescued: false);
+                prepared = new(rank, origin, groupTag, q, xfer, 0, null, default, null,
+                    fromMultiPrimeCrt, PolishRescued: false, avgAdelicHeightMilli);
                 return true;
             }
             int cleanCeil = CleanErrorCeiling(rank);
@@ -940,7 +960,8 @@ internal static partial class RankGpu
                     int repErr = repRes.Length - repRes.AsSpan().Count(0);
                     if (repErr == 0)
                     {
-                        prepared = new(rank, origin, groupTag, q, repaired, 0, null, default, null, fromMultiPrimeCrt, PolishRescued: true);
+                        prepared = new(rank, origin, groupTag, q, repaired, 0, null, default, null,
+                            fromMultiPrimeCrt, PolishRescued: true, avgAdelicHeightMilli);
                         return true;
                     }
                     var repSub = Evaluate216(repaired, q, null, repRes);
@@ -968,7 +989,8 @@ internal static partial class RankGpu
                 }
                 if (polErr == 0)
                 {
-                    prepared = new(rank, origin, groupTag, q, polX, 0, null, default, null, fromMultiPrimeCrt, PolishRescued: true);
+                    prepared = new(rank, origin, groupTag, q, polX, 0, null, default, null,
+                        fromMultiPrimeCrt, PolishRescued: true, avgAdelicHeightMilli);
                     return true;
                 }
                 if (polErr > cleanCeil)
@@ -993,7 +1015,8 @@ internal static partial class RankGpu
             int normW = GetJacobianObstructionWitness(xfer, q, qRes).NormalWeight;
             int shearFail = EvaluateShearPanel8(xfer, q, out int firstFail);
             var preInfo = new PrecomputedCleanInfo(cover.InvisibleErrors, nlCover, holes, maxResRk, shearFail, firstFail, normW);
-            prepared = new(rank, origin, groupTag, q, xfer, qErr, qRes, qSub, preInfo, fromMultiPrimeCrt, rescued);
+            prepared = new(rank, origin, groupTag, q, xfer, qErr, qRes, qSub, preInfo,
+                fromMultiPrimeCrt, rescued, avgAdelicHeightMilli);
             return true;
         }
 
@@ -1004,7 +1027,11 @@ internal static partial class RankGpu
                 CrossPrimePolishRescued++;
             CrossPrimeFourLawPreserved++;
             if (cand.FromMultiPrimeCrt)
+            {
                 CrossPrimeCrtPreserved++;
+                if (cand.AvgAdelicHeightMilli <= LowAdelicProductHeightCutoffMilli)
+                    CrossPrimeAdelicLowHeightHits++;
+            }
             if (cand.Errors == 0)
             {
                 CrossPrimeGains++;

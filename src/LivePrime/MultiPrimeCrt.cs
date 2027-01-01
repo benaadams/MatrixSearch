@@ -80,6 +80,59 @@ internal static partial class RankGpu
             return res < 0 ? res + m : res;
         }
 
+        // Deterministic integer fixed-point base-2 logarithm in milli-bits (1000 * log_2(x)) for x >= 1,
+        // avoiding libm floating-point rounding drift across x64 and ARM64 platforms.
+        internal static long Log2MilliBits(ulong x)
+        {
+            if (x <= 1)
+                return 0;
+            int e = BitOperations.Log2(x);
+            ulong rem = x - (1UL << e);
+            ulong f = e >= 10 ? (rem >> (e - 10)) : (rem << (10 - e));
+            long fracMilli = (long)((f * (1370112UL - 338UL * f) + 524288UL) >> 20);
+            return 1000L * e + fracMilli;
+        }
+
+        // Base-2 adelic logarithmic projective height (in milli-bits) of a reconstructed rational rank-one
+        // product (weightNum / weightDen) * (l0 \otimes l1 \otimes l2) with primitive integer legs l_a in Z^{16}:
+        // combines Archimedean L2 projective leg heights 1/2 * sum_{a=0}^2 log_2(1 + ||l_a||_2^2),
+        // rational scalar weight Weil height log_2 max(1, |weightNum|, |weightDen|), and the non-Z[1/6]
+        // finite-place denominator height sum_{p >= 5} v_p(weightDen) * log_2(p).
+        internal static long ComputeAdelicProductProjectiveHeightMilli(
+            ReadOnlySpan<int> l0, ReadOnlySpan<int> l1, ReadOnlySpan<int> l2, int weightNum, int weightDen)
+        {
+            ulong n0 = 1, n1 = 1, n2 = 1;
+            for (int i = 0; i < l0.Length; i++)
+            {
+                long v = l0[i];
+                n0 += (ulong)(v * v);
+            }
+            for (int i = 0; i < l1.Length; i++)
+            {
+                long v = l1[i];
+                n1 += (ulong)(v * v);
+            }
+            for (int i = 0; i < l2.Length; i++)
+            {
+                long v = l2[i];
+                n2 += (ulong)(v * v);
+            }
+
+            long archMilli = (Log2MilliBits(n0) + Log2MilliBits(n1) + Log2MilliBits(n2)) / 2;
+            ulong absNum = (ulong)Math.Abs((long)weightNum);
+            ulong absDen = (ulong)Math.Max(1L, Math.Abs((long)weightDen));
+            long weightMilli = Log2MilliBits(Math.Max(1UL, Math.Max(absNum, absDen)));
+
+            ulong nonSmoothDen = absDen;
+            while ((nonSmoothDen & 1UL) == 0)
+                nonSmoothDen >>= 1;
+            while (nonSmoothDen % 3UL == 0)
+                nonSmoothDen /= 3UL;
+            long placePenaltyMilli = Log2MilliBits(nonSmoothDen);
+
+            return archMilli + weightMilli + placePenaltyMilli;
+        }
+
         // Reconstructs a reduced fraction num / den == gammaModM (mod m) with gcd(den, m) == 1.
         // Gives strict precedence to the mathematically unique 2D Euclidean/Gauss lattice solution inside
         // the Legendre/Wang-Guy-Davenport uniqueness ball (2 * num^2 < m and 2 * den^2 < m), falling back
@@ -151,11 +204,22 @@ internal static partial class RankGpu
             int[][] prodModPrimes, ReadOnlySpan<int> primes,
             Span<int> leg0, Span<int> leg1, Span<int> leg2,
             out int weightNum, out int weightDen, out long score,
+            int forbidDenPrime = 0, bool requireScaleDivisible = false, bool relaxPreMatch = false) =>
+            TryReconstructProductMultiPrimeCrt(
+                prodModPrimes, primes, leg0, leg1, leg2,
+                out weightNum, out weightDen, out score, out _,
+                forbidDenPrime, requireScaleDivisible, relaxPreMatch);
+
+        internal static bool TryReconstructProductMultiPrimeCrt(
+            int[][] prodModPrimes, ReadOnlySpan<int> primes,
+            Span<int> leg0, Span<int> leg1, Span<int> leg2,
+            out int weightNum, out int weightDen, out long score, out long adelicHeightMilli,
             int forbidDenPrime = 0, bool requireScaleDivisible = false, bool relaxPreMatch = false)
         {
             weightNum = 0;
             weightDen = 1;
             score = long.MaxValue;
+            adelicHeightMilli = long.MaxValue;
             int k = primes.Length;
             if (k < 2 || prodModPrimes.Length < k || leg0.Length < 16 || leg1.Length < 16 || leg2.Length < 16)
                 return false;
@@ -319,7 +383,9 @@ internal static partial class RankGpu
                 suppMismatch += zeros * (k - zeros);
             }
 
-            score = ((long)suppMismatch << 32) + legScoreSum + ((long)(Math.Abs(weightNum) + weightDen) << 16);
+            adelicHeightMilli = ComputeAdelicProductProjectiveHeightMilli(
+                leg0[..16], leg1[..16], leg2[..16], weightNum, weightDen);
+            score = ((long)suppMismatch << 32) + legScoreSum + (Math.Min(adelicHeightMilli, 1L << 24) << 5);
             return true;
         }
 
@@ -411,14 +477,21 @@ internal static partial class RankGpu
             return true;
         }
 
-        private readonly record struct CrtProductCandidate(int[] L0, int[] L1, int[] L2, int Num, int Den, long Score);
+        private readonly record struct CrtProductCandidate(
+            int[] L0, int[] L1, int[] L2, int Num, int Den, long Score, long AdelicHeightMilli);
 
         // Reconstructs P_Q mod pDst from two gauge- and product-order-independent reductions (x0 mod p0, x1 mod p1)
         // via shared-pivot CRT modulo p0 * p1 and exact minimum-cost bipartite product matching.
         internal static bool TryTransferMultiPrimeCrtAcrossPrimes(
-            ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1, int pDst, out int[] transferred)
+            ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1, int pDst, out int[] transferred) =>
+            TryTransferMultiPrimeCrtAcrossPrimes(x0, p0, x1, p1, pDst, out transferred, out _);
+
+        internal static bool TryTransferMultiPrimeCrtAcrossPrimes(
+            ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1, int pDst,
+            out int[] transferred, out long totalAdelicHeightMilli)
         {
             transferred = [];
+            totalAdelicHeightMilli = long.MaxValue;
             if (p0 <= 2 || p1 <= 2 || pDst <= 2 || p0 == p1 || p0 == pDst || p1 == pDst ||
                 x0.Length == 0 || x0.Length != x1.Length || x0.Length % Width != 0)
             {
@@ -463,10 +536,10 @@ internal static partial class RankGpu
                     }
                     x1.Slice(Width * j, Width).CopyTo(prodB);
                     if (TryReconstructProductMultiPrimeCrt(pairArr, pairPrimes, l0, l1, l2,
-                        out int wn, out int wd, out long sc, forbidDenPrime: pDst))
+                        out int wn, out int wd, out long sc, out long ah, forbidDenPrime: pDst))
                     {
                         cost[i, j] = sc;
-                        table[i, j] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc);
+                        table[i, j] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc, ah);
                     }
                 }
             }
@@ -475,14 +548,17 @@ internal static partial class RankGpu
                 return false;
 
             int[] dst = new int[x0.Length];
+            long heightAcc = 0;
             for (int i = 0; i < rank; i++)
             {
                 if (table[i, matchL[i]] is not { } cand)
                     return false;
                 if (!WriteCrtProductModPrime(cand, pDst, dst.AsSpan(Width * i, Width)))
                     return false;
+                heightAcc += cand.AdelicHeightMilli;
             }
             transferred = dst;
+            totalAdelicHeightMilli = heightAcc;
             return true;
         }
 
@@ -491,12 +567,20 @@ internal static partial class RankGpu
         // SameRelations CRT products (zero support mismatch, small primitive legs) onto single-prime WeightedSamples.
         internal static bool TrySynthesizeHybridMultiPrimeTransfer(
             ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1, int pDst,
-            out int[] transferred, out int crtMatchedCount)
+            out int[] transferred, out int crtMatchedCount) =>
+            TrySynthesizeHybridMultiPrimeTransfer(
+                x0, p0, x1, p1, pDst, out transferred, out crtMatchedCount, out _);
+
+        internal static bool TrySynthesizeHybridMultiPrimeTransfer(
+            ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1, int pDst,
+            out int[] transferred, out int crtMatchedCount, out long avgMatchedAdelicHeightMilli)
         {
             crtMatchedCount = 0;
-            if (TryTransferMultiPrimeCrtAcrossPrimes(x0, p0, x1, p1, pDst, out transferred))
+            avgMatchedAdelicHeightMilli = long.MaxValue;
+            if (TryTransferMultiPrimeCrtAcrossPrimes(x0, p0, x1, p1, pDst, out transferred, out long totalAh))
             {
                 crtMatchedCount = x0.Length / Width;
+                avgMatchedAdelicHeightMilli = totalAh / Math.Max(1, crtMatchedCount);
                 return true;
             }
 
@@ -514,6 +598,7 @@ internal static partial class RankGpu
 
             bool[] used1 = new bool[rank];
             int diffProducts = 0;
+            long matchedHeightSum = 0;
             int maxTightEntry = Math.Max(2, (p0 * p1) / 8);
 
             for (int i = 0; i < rank; i++)
@@ -535,7 +620,7 @@ internal static partial class RankGpu
                     }
                     slice1.CopyTo(prodB);
                     if (!TryReconstructProductMultiPrimeCrt(pairArr, pairPrimes, l0, l1, l2,
-                        out int wn, out int wd, out long sc, forbidDenPrime: pDst))
+                        out int wn, out int wd, out long sc, out long ah, forbidDenPrime: pDst))
                     {
                         continue;
                     }
@@ -543,7 +628,7 @@ internal static partial class RankGpu
                         continue;
                     if (bestCand == null || sc < bestCand.Value.Score)
                     {
-                        bestCand = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc);
+                        bestCand = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc, ah);
                         bestJ = j;
                     }
                 }
@@ -552,6 +637,7 @@ internal static partial class RankGpu
                 {
                     used1[bestJ] = true;
                     crtMatchedCount++;
+                    matchedHeightSum += chosen.AdelicHeightMilli;
                     if (!tmpProd.SequenceEqual(baseXfer.AsSpan(Width * i, Width)))
                     {
                         tmpProd.CopyTo(baseXfer.AsSpan(Width * i, Width));
@@ -562,6 +648,7 @@ internal static partial class RankGpu
 
             if (crtMatchedCount == 0 || diffProducts == 0)
                 return false;
+            avgMatchedAdelicHeightMilli = matchedHeightSum / crtMatchedCount;
             transferred = baseXfer;
             return true;
         }
@@ -687,10 +774,10 @@ internal static partial class RankGpu
                         }
                         s1.CopyTo(prod1);
                         if (TryReconstructProductMultiPrimeCrt(pair01, p01, l0, l1, l2,
-                            out int wn, out int wd, out long sc, requireScaleDivisible: true))
+                            out int wn, out int wd, out long sc, out long ah, requireScaleDivisible: true))
                         {
                             cost01[i, j] = sc;
-                            table2[i, j] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc);
+                            table2[i, j] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc, ah);
                         }
                     }
                 }
@@ -777,10 +864,10 @@ internal static partial class RankGpu
                             }
                             s2.CopyTo(prod2);
                             if (TryReconstructProductMultiPrimeCrt(triple, tripleP, l0, l1, l2,
-                                out int wn, out int wd, out long sc3, requireScaleDivisible: true))
+                                out int wn, out int wd, out long sc3, out long ah3, requireScaleDivisible: true))
                             {
                                 costTriple[i, u] = sc3;
-                                table3[i, u] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc3);
+                                table3[i, u] = new(l0.ToArray(), l1.ToArray(), l2.ToArray(), wn, wd, sc3, ah3);
                             }
                         }
                     }
