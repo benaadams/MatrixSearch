@@ -41,6 +41,9 @@ internal static partial class RankGpu
             int TotalOff,
             int TotalTerms);
 
+        internal static readonly bool DisablePrimeFloorGuard =
+            Environment.GetEnvironmentVariable("MATRIX_DISABLE_FLOOR_GUARD") == "1";
+
         private readonly Queue<(PrimeBatchPlan Plan, Task<PreparedPrimeBatch> Work)>[] stagedPrime = [new(), new()];
         private readonly PrimeBatchPlan?[] launchingPrime = new PrimeBatchPlan?[2];
         // The index of the prime engine among Engines.
@@ -243,7 +246,7 @@ internal static partial class RankGpu
                         lane.FeasibleErrors <= lane.FeasibleCrossFloor + 2;
                     switch (cycle % 8)
                     {
-                        case 1 or 3 when feasibleAtCrossFloor && lane.HasActiveFloorEscape:
+                        case 1 or 3 when !DisablePrimeFloorGuard && feasibleAtCrossFloor && lane.HasActiveFloorEscape:
                             if (visit % 3 == 0 || floorAnchoredInSession.Contains(lane))
                             {
                                 anchor = lane.FloorBest;
@@ -256,6 +259,10 @@ internal static partial class RankGpu
                                 anchor = lane.FeasibleBest;
                                 anchorKnownFeasible = true;
                             }
+                            break;
+                        case 1 when DisablePrimeFloorGuard && feasibleAtCrossFloor && lane.HasActiveFloorEscape:
+                            anchor = lane.FloorBest;
+                            anchorKnownFeasible = true;
                             break;
                         case 1 when feasibleAtCrossFloor && lane.CrossBest.Length == r * Width && 64 - lane.CrossBestMinRank < lane.FeasibleCrossFloor:
                         case 2 or 3 when lane.CrossBest.Length == r * Width:
@@ -491,7 +498,7 @@ internal static partial class RankGpu
                                     x = floorLifted;
                                     knownFeasible = true;
                                     floorLiftedOk = true;
-                                    minCrossRankGuard = liftedMinCf;
+                                    minCrossRankGuard = DisablePrimeFloorGuard ? 0 : liftedMinCf;
                                 }
                                 else
                                 {

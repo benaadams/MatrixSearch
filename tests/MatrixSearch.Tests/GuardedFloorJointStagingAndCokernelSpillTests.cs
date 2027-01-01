@@ -380,6 +380,355 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
     }
 
     /// <summary>
+    /// When two prepared Joint batches target the same PrimeLane from the same staged snapshot and commit
+    /// in reverse order, champion retention, WidthAnchor window-stat resets, and scheduling counters remain consistent.
+    /// </summary>
+    [Fact]
+    public void OutOfOrderJointStagingSameLaneReverseCommitUpdatesChampionsAndCountersConsistently()
+    {
+        const int rank = 46;
+        const int p = 7;
+        int[] strongCand = LoadFrontierCleanFixture(rank, p);
+        int strongErr = CountFieldErrors(strongCand, p);
+        Assert.True(LiveState.FullFeasible(strongCand, p));
+
+        // Construct two progressively higher-error FullFeasible ancestors (midCand, baseParent) strictly dominated
+        // by strongCand across every champion, CleanArchive, and Pareto objective (verified directly via !anyRec).
+        static (int[] Cand, int Errors) PerturbDominatedFeasible(int[] superior, int superiorErr, int minTargetErr, int skipPos)
+        {
+            int[] work = superior.ToArray();
+            for (int idx = 0; idx < work.Length; idx++)
+            {
+                if (idx == skipPos)
+                    continue;
+                int orig = work[idx];
+                for (int dv = 1; dv < p; dv++)
+                {
+                    work[idx] = (orig + dv) % p;
+                    if (!LiveState.FullFeasible(work, p))
+                        continue;
+                    int err = CountFieldErrors(work, p);
+                    if (err < minTargetErr || err > LiveState.BlockErrorCeiling(rank))
+                        continue;
+                    var probe = new LiveState.PrimeLane
+                    {
+                        Rank = rank,
+                        P = p,
+                        Origin = "test/dom-probe",
+                        Best = superior,
+                        Current = superior,
+                        Errors = superiorErr,
+                    };
+                    LiveState.UpdateFeasibleChampions(probe, superior, superiorErr, out _,
+                        isRefresh: true, allowCrossPrimeTransfer: false);
+                    LiveState.AcceptJointFeasible(probe, work, err, out bool anyRec);
+                    if (!anyRec)
+                        return (work.ToArray(), err);
+                }
+                work[idx] = orig;
+            }
+            throw new InvalidOperationException("Failed to construct dominated FullFeasible perturbation.");
+        }
+
+        var (midCand, midErr) = PerturbDominatedFeasible(strongCand, strongErr, strongErr + 2, skipPos: -1);
+        int changedPos = Enumerable.Range(0, strongCand.Length).First(i => midCand[i] != strongCand[i]);
+        var (baseParent, baseErr) = PerturbDominatedFeasible(midCand, midErr, midErr + 2, skipPos: changedPos);
+        Assert.True(strongErr < midErr && midErr < baseErr);
+
+        static LiveState.PrimeLane CreateSeededLane(int[] startFactors, int startErr)
+        {
+            var lane = new LiveState.PrimeLane
+            {
+                Rank = rank,
+                P = p,
+                Origin = "test/reverse-joint",
+                Best = startFactors.ToArray(),
+                Current = startFactors.ToArray(),
+                Errors = startErr,
+            };
+            LiveState.UpdateFeasibleChampions(lane, startFactors.ToArray(), startErr, out _,
+                isRefresh: true, allowCrossPrimeTransfer: false);
+            lane.StagnantJointStreak = 3;
+            return lane;
+        }
+
+        // Case 1: Batch 1 (staged first, midCand) is still preparing when Batch 2 (staged second, strongCand) finishes.
+        // Batch 2 commits first and promotes strongCand; Batch 1 then commits second against the already-upgraded lane.
+        {
+            var lane = CreateSeededLane(baseParent, baseErr);
+            var defect = new LiveDefect { LowerRankRotation = true };
+            var holdFirst = new TaskCompletionSource();
+            var holdSecond = new TaskCompletionSource();
+
+            defect.StagePreparedLaneJointBatchForTest(
+                slot: 1, rank: 46, seed: 101, lane, midCand,
+                screenWidthIdx: 1, screenExcluded: true, screenViable: false, holdFirst.Task);
+            defect.StagePreparedLaneJointBatchForTest(
+                slot: 1, rank: 46, seed: 202, lane, strongCand,
+                screenWidthIdx: 2, screenExcluded: false, screenViable: true, holdSecond.Task);
+            Assert.Equal(2, defect.StagedJointCount(1));
+
+            holdSecond.SetResult();
+            var wait2 = Stopwatch.StartNew();
+            while (defect.JointPreparing(1) && wait2.ElapsedMilliseconds < 2000)
+                Thread.Sleep(5);
+            Assert.False(defect.JointPreparing(1));
+
+            _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9001, batchSize: 1, trials: 16, feasibleLanes: [lane]);
+            Assert.False(holdFirst.Task.IsCompleted);
+            Assert.Equal(1, defect.StagedJointCount(1));
+            Assert.Equal(strongErr, lane.FeasibleErrors);
+            Assert.True(lane.FeasibleBest.AsSpan().SequenceEqual(strongCand));
+            Assert.Equal(1, lane.FeasibleGains);
+            Assert.Equal(1, defect.JointTried);
+            Assert.Equal(1, defect.JointPrimeSelected);
+            Assert.Equal(1, defect.RankJointJobs[rank - 40]);
+            Assert.Equal(1, defect.JointParentErrorDrops);
+            Assert.Equal(1, defect.JointRetainedArchiveGains);
+            Assert.Equal(1, lane.JointVisits);
+            Assert.Equal(1, lane.RecentJointVisits);
+            Assert.Equal(1, lane.RecentJointGains);
+            Assert.Equal(0, lane.StagnantJointStreak);
+            Assert.All(lane.WidthTested, static w => Assert.Equal(0, w));
+
+            // Release Batch 1 (midCand): beats its snapshot parent (baseParent) on JointParentErrorDrops,
+            // skips committing its stale WidthAnchor screen onto strongCand, does not regress FeasibleBest,
+            // and leaves StagnantJointStreak = 1 without crediting a dominated RetainedGain.
+            holdFirst.SetResult();
+            var wait1 = Stopwatch.StartNew();
+            while (defect.JointPreparing(1) && wait1.ElapsedMilliseconds < 2000)
+                Thread.Sleep(5);
+            Assert.False(defect.JointPreparing(1));
+
+            _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9002, batchSize: 1, trials: 16, feasibleLanes: [lane]);
+            Assert.Equal(0, defect.StagedJointCount(1));
+            Assert.Equal(strongErr, lane.FeasibleErrors);
+            Assert.True(lane.FeasibleBest.AsSpan().SequenceEqual(strongCand));
+            Assert.Equal(1, lane.FeasibleGains);
+            Assert.Equal(2, defect.JointTried);
+            Assert.Equal(2, defect.JointPrimeSelected);
+            Assert.Equal(2, defect.RankJointJobs[rank - 40]);
+            Assert.Equal(2, defect.JointParentErrorDrops);
+            Assert.Equal(2, defect.RankJointParentDrops[rank - 40]);
+            Assert.Equal(1, defect.JointRetainedArchiveGains);
+            Assert.Equal(1, defect.RankJointRetainedGains[rank - 40]);
+            Assert.Equal(2, lane.JointVisits);
+            Assert.Equal(2, lane.RecentJointVisits);
+            Assert.Equal(1, lane.RecentJointGains);
+            Assert.Equal(1, lane.StagnantJointStreak);
+            Assert.All(lane.WidthTested, static w => Assert.Equal(0, w));
+        }
+
+        // Case 2: Batch 1 (staged first, strongCand) is blocked while Batch 2 (staged second, midCand) commits first.
+        // Batch 2 advances baseParent -> midCand, and Batch 1 subsequently advances midCand -> strongCand.
+        {
+            var lane = CreateSeededLane(baseParent, baseErr);
+            var defect = new LiveDefect { LowerRankRotation = true };
+            var holdFirst = new TaskCompletionSource();
+            var holdSecond = new TaskCompletionSource();
+
+            defect.StagePreparedLaneJointBatchForTest(
+                slot: 1, rank: 46, seed: 303, lane, strongCand,
+                screenWidthIdx: 1, screenExcluded: true, screenViable: false, holdFirst.Task);
+            defect.StagePreparedLaneJointBatchForTest(
+                slot: 1, rank: 46, seed: 404, lane, midCand,
+                screenWidthIdx: 2, screenExcluded: false, screenViable: true, holdSecond.Task);
+
+            holdSecond.SetResult();
+            var wait2 = Stopwatch.StartNew();
+            while (defect.JointPreparing(1) && wait2.ElapsedMilliseconds < 2000)
+                Thread.Sleep(5);
+            _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9003, batchSize: 1, trials: 16, feasibleLanes: [lane]);
+            Assert.Equal(midErr, lane.FeasibleErrors);
+            Assert.Equal(1, lane.FeasibleGains);
+
+            holdFirst.SetResult();
+            var wait1 = Stopwatch.StartNew();
+            while (defect.JointPreparing(1) && wait1.ElapsedMilliseconds < 2000)
+                Thread.Sleep(5);
+            _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9004, batchSize: 1, trials: 16, feasibleLanes: [lane]);
+            Assert.Equal(0, defect.StagedJointCount(1));
+            Assert.Equal(strongErr, lane.FeasibleErrors);
+            Assert.True(lane.FeasibleBest.AsSpan().SequenceEqual(strongCand));
+            Assert.Equal(2, lane.FeasibleGains);
+            Assert.Equal(2, defect.JointTried);
+            Assert.Equal(2, defect.JointPrimeSelected);
+            Assert.Equal(2, defect.JointParentErrorDrops);
+            Assert.Equal(2, defect.JointRetainedArchiveGains);
+            Assert.Equal(2, lane.JointVisits);
+            Assert.Equal(2, lane.RecentJointVisits);
+            Assert.Equal(2, lane.RecentJointGains);
+            Assert.Equal(0, lane.StagnantJointStreak);
+            Assert.All(lane.WidthTested, static w => Assert.Equal(0, w));
+        }
+    }
+
+    /// <summary>
+    /// Background cross-prime transfer and clean-polish workers preserve and surface faulted tasks during both
+    /// single-item null retirement and multi-item continuation replacement without losing completed sibling results.
+    /// </summary>
+    [Fact]
+    public void BackgroundCrossPrimeWorkerPreservesAndSurfacesFaultedTaskAcrossNullAndReplacementDrain()
+    {
+        const int rank = 45;
+        int[] src7 = LoadFrontierCleanFixture(rank, 7);
+        int[] src11 = LoadFrontierCleanFixture(rank, 11);
+
+        // Case 1: Single queued item throws -> finally sets crossTransferWorker = null,
+        // HasPendingBackgroundCpuWork stays true, and final drain surfaces the original exception.
+        {
+            using var state = new LiveState { directory = "test-live-fault-null" };
+            state.Allocation.Skip47 = true;
+            var lane7 = new LiveState.PrimeLane
+            {
+                Rank = rank,
+                P = 7,
+                Origin = "test/fault-null",
+                Best = src7,
+                Current = src7,
+                Errors = CountFieldErrors(src7, 7),
+                CleanBest = src7,
+                CleanBestErrors = CountFieldErrors(src7, 7),
+            };
+            state.PrimeLanes.Add(lane7);
+            state.beforeCrossTransferItemForTest = static (pSrc, _) =>
+                throw new InvalidOperationException($"Injected cross-prime fault on F_{pSrc}");
+
+            state.ScheduleOrRunCrossPrimeCleanTransfer(lane7, src7);
+            Assert.True(state.HasPendingBackgroundCpuWork());
+            var ex = Assert.Throws<InvalidOperationException>(() => state.CollectPrimeWorkers(finish: true));
+            Assert.Contains("Injected cross-prime fault on F_7", ex.Message, StringComparison.Ordinal);
+            Assert.False(state.HasPendingBackgroundCpuWork());
+        }
+
+        // Case 2: First queued item throws while a second item is already waiting in crossTransferPending ->
+        // finally spawns a replacement crossTransferWorker for the second item. Final drain must commit the
+        // replacement worker's valid transfer batch AND surface the preserved original failure from the first task.
+        {
+            using var state = new LiveState { directory = "test-live-fault-replace" };
+            state.Allocation.Skip47 = true;
+            var lane7 = new LiveState.PrimeLane
+            {
+                Rank = rank,
+                P = 7,
+                Origin = "test/fault-first",
+                Best = src7,
+                Current = src7,
+                Errors = CountFieldErrors(src7, 7),
+                CleanBest = src7,
+                CleanBestErrors = CountFieldErrors(src7, 7),
+            };
+            var lane11 = new LiveState.PrimeLane
+            {
+                Rank = rank,
+                P = 11,
+                Origin = "test/succeed-second",
+                Best = src11,
+                Current = src11,
+                Errors = CountFieldErrors(src11, 11),
+                CleanBest = src11,
+                CleanBestErrors = CountFieldErrors(src11, 11),
+            };
+            state.PrimeLanes.Add(lane7);
+            state.PrimeLanes.Add(lane11);
+
+            using var firstEntered = new ManualResetEventSlim(false);
+            using var allowFirstFault = new ManualResetEventSlim(false);
+            state.beforeCrossTransferItemForTest = (pSrc, _) =>
+            {
+                if (pSrc == 7)
+                {
+                    firstEntered.Set();
+                    allowFirstFault.Wait(TimeSpan.FromSeconds(5));
+                    throw new InvalidOperationException("Injected first-item cross-prime failure");
+                }
+            };
+
+            state.ScheduleOrRunCrossPrimeCleanTransfer(lane7, src7);
+            Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(5)));
+            // Enqueue the second item while the first worker is mid-flight so finally spawns a replacement Task.
+            state.ScheduleOrRunCrossPrimeCleanTransfer(lane11, src11);
+            allowFirstFault.Set();
+
+            var ex = Assert.Throws<InvalidOperationException>(() => state.CollectPrimeWorkers(finish: true));
+            Assert.Contains("Injected first-item cross-prime failure", ex.Message, StringComparison.Ordinal);
+            Assert.True(state.CrossPrimeTransfersTried > 0, "Expected replacement worker's sibling transfer batch to commit before surfacing fault.");
+            Assert.False(state.HasPendingBackgroundCpuWork());
+        }
+
+        // Case 3: Clean CPU polish worker also preserves and surfaces faulted tasks across replacement drain.
+        {
+            using var state = new LiveState { directory = "test-live-polish-fault" };
+            state.Allocation.Skip47 = true;
+            var lane7 = new LiveState.PrimeLane
+            {
+                Rank = rank,
+                P = 7,
+                Origin = "test/polish-fault",
+                Best = src7,
+                Current = src7,
+                Errors = CountFieldErrors(src7, 7),
+                CleanBest = src7,
+                CleanBestErrors = CountFieldErrors(src7, 7),
+            };
+            state.PrimeLanes.Add(lane7);
+            state.beforeCleanPolishItemForTest = static (pSrc, _) =>
+                throw new InvalidOperationException($"Injected clean-polish fault on F_{pSrc}");
+
+            state.EnqueueCleanCpuPolish(lane7, src7, CountFieldErrors(src7, 7));
+            var ex = Assert.Throws<InvalidOperationException>(() => state.CollectCleanCpuPolish(finish: true));
+            Assert.Contains("Injected clean-polish fault on F_7", ex.Message, StringComparison.Ordinal);
+            Assert.False(state.HasPendingBackgroundCpuWork());
+        }
+    }
+
+    /// <summary>
+    /// Fresh-checkout rank-gpu --live --skip-47 startup with empty starting Candidate populations
+    /// succeeds cleanly without requiring local results/discovery-audit seed files or CUDA hardware.
+    /// </summary>
+    [Fact]
+    public async Task ColdStartSkip47InitializeSucceedsWithEmptyPopulation()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("matrixsearch-cold-init-");
+        try
+        {
+            var info = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                ArgumentList =
+                {
+                    typeof(RankGpu).Assembly.Location,
+                    "rank-gpu",
+                    "--live",
+                    "--skip-47",
+                    "--until-utc",
+                    "2000-01-01T00:00:00Z",
+                    "--output",
+                    tempDir.FullName,
+                },
+                WorkingDirectory = FindRepoPath(""),
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            using var process = Process.Start(info)!;
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
+            string errText = await stderr;
+            _ = await stdout;
+            Assert.True(process.ExitCode == 0, $"Cold-start --live --skip-47 failed ({process.ExitCode}): {errText}");
+            Assert.True(File.Exists(Path.Combine(tempDir.FullName, "checkpoint.json")));
+            using var statusDoc = JsonDocument.Parse(await File.ReadAllBytesAsync(Path.Combine(tempDir.FullName, "status.json")));
+            Assert.Equal("completed", statusDoc.RootElement.GetProperty("phase").GetString());
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>
     /// HomogeneousQuotient.ReduceSparseColumn and ScoreRemainder agree identically with full Check reductions,
     /// and the full-cokernel minimum-spill second-leg solver keeps CleanBest cokernel violations below parent NormalWeight.
     /// </summary>

@@ -84,12 +84,12 @@ internal static partial class RankGpu
                 return true;
             lock (cleanPolishGate)
             {
-                if (cleanPolishWorker is { IsCompleted: false } || cleanPolishPending.Count > 0 || !cleanPolishDone.IsEmpty)
+                if (cleanPolishWorker is { IsCompleted: false } || cleanPolishFaulted.Count > 0 || cleanPolishPending.Count > 0 || !cleanPolishDone.IsEmpty)
                     return true;
             }
             lock (crossTransferGate)
             {
-                if (crossTransferWorker is { IsCompleted: false } || crossTransferPending.Count > 0 || !crossTransferDone.IsEmpty)
+                if (crossTransferWorker is { IsCompleted: false } || crossTransferFaulted.Count > 0 || crossTransferPending.Count > 0 || !crossTransferDone.IsEmpty)
                     return true;
             }
             lock (flatGate)
@@ -136,18 +136,20 @@ internal static partial class RankGpu
             }
 
             // Accepting a tight-loop, CPU polish, or cross-prime transfer gain can enqueue follow-up
-            // background work; drain iteratively until all worker tasks and completion queues are idle.
+            // background work; drain iteratively until all worker tasks and completion queues are idle,
+            // capturing any worker fault so sibling background tasks still finish draining before rethrow.
             bool prevSuppress = suppressNewBackgroundCpu;
+            List<Exception>? drainExceptions = null;
             try
             {
                 for (int pass = 0; pass < 16; pass++)
                 {
                     if (pass >= 4)
                         suppressNewBackgroundCpu = true;
-                    CollectTightLoopStep(true);
-                    CollectCleanCpuPolish(true);
-                    CollectCrossPrimeTransfers(true);
-                    CollectExactFlats(true);
+                    DrainStep(this, static s => s.CollectTightLoopStep(true), ref drainExceptions);
+                    DrainStep(this, static s => s.CollectCleanCpuPolish(true), ref drainExceptions);
+                    DrainStep(this, static s => s.CollectCrossPrimeTransfers(true), ref drainExceptions);
+                    DrainStep(this, static s => s.CollectExactFlats(true), ref drainExceptions);
                     if (!HasPendingBackgroundCpuWork())
                         break;
                 }
@@ -157,6 +159,23 @@ internal static partial class RankGpu
                 suppressNewBackgroundCpu = prevSuppress;
             }
             FlushPendingSignedReward();
+            if (drainExceptions is { Count: 1 })
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(drainExceptions[0]).Throw();
+            if (drainExceptions is { Count: > 1 })
+                throw new AggregateException(drainExceptions);
+
+            static void DrainStep(LiveState self, Action<LiveState> step, ref List<Exception>? errors)
+            {
+                try
+                {
+                    step(self);
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
         }
         internal int[]? TakeWorkerProof(int ceiling = 48)
         {

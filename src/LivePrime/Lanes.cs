@@ -284,14 +284,14 @@ internal static partial class RankGpu
                 }
                 if (mod == 2)
                 {
-                    if (HasActiveFloorEscape && (IsPinnedAtCrossFloor || ((turn / 6) & 1) == 1))
+                    if (HasActiveFloorEscape && ((!DisablePrimeFloorGuard && IsPinnedAtCrossFloor) || ((turn / 6) & 1) == 1))
                         return (16, FloorBest, FloorBestErrors);
                     if (CrossBest.Length == width)
                         return (2, CrossBest, CrossBestErrors);
                 }
                 if (mod == 3)
                 {
-                    if (IsPinnedAtCrossFloor && HasActiveFloorEscape && ((turn / 6) & 1) == 1)
+                    if (!DisablePrimeFloorGuard && IsPinnedAtCrossFloor && HasActiveFloorEscape && ((turn / 6) & 1) == 1)
                         return (16, FloorBest, FloorBestErrors);
                     if (RepairBest.Length == width)
                         return (3, RepairBest, RepairErrors);

@@ -758,6 +758,8 @@ internal static partial class RankGpu
     private static Candidate[] SelectPopulation(IEnumerable<Candidate> candidates, Progress? progress = null)
     {
         Candidate[] ordered = candidates.OrderBy(item => item.Loss).DistinctBy(item => Fingerprint(item.Factors)).ToArray();
+        if (ordered.Length == 0)
+            return [];
         Candidate? bounded = ordered.FirstOrDefault(item => FitsScale(item.Factors));
         Candidate?[] limited = NormLeaders(ordered);
         bool trapped = MissingProducts(ordered[0]) != null;
