@@ -1981,4 +1981,351 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         Assert.Equal(lane.CleanStructShearFailures, restored.CleanStructShearFailures);
         Assert.True(restored.CleanStructBest.AsSpan().SequenceEqual(lane.CleanStructBest));
     }
+
+    /// <summary>
+    /// Interrupted Lift I/O failures inside TakeWorkerProof roll back Attempted/ModularHits and re-queue both
+    /// previously verified proofs and unprocessed modular endpoints so retry and Freeze() recover every proof.
+    /// </summary>
+    [Fact]
+    public void TakeWorkerProofRollsBackInterruptedLiftAndPreservesVerifiedProofs()
+    {
+        const int p = 13;
+        var (x48, x49) = BuildExactRank48And49ControlsMod13();
+        int[] valid48 = LiftField(x48, p, out _) ?? throw new InvalidOperationException("Expected rank-48 control lift");
+        Assert.True(Exact(valid48));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-liftfault-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            foreach (bool seededVerified in new[] { true, false })
+            {
+                string caseDir = Path.Combine(tempDir, seededVerified ? "seeded" : "raw");
+                Directory.CreateDirectory(caseDir);
+                using var state = new LiveState { directory = caseDir, liveLiftCeiling = 50 };
+                if (seededVerified)
+                {
+                    var lane = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = x48, Current = x48, Errors = 10 };
+                    state.PrimeLanes.Add(lane);
+                    _ = state.EnqueueOrFinishSyntheticPrimeForTest(1, lane, x48, candidateErrors: 0, enqueuePending: true);
+                    state.CollectPrimeWorkers(finish: true);
+                }
+                else
+                {
+                    state.PendingWorkerHits.Enqueue(new(p, x48));
+                }
+                state.PendingWorkerHits.Enqueue(new(p, x49));
+
+                string lockedTmp = Path.Combine(caseDir, "field-13-2.json.tmp");
+                using (var held = new FileStream(lockedTmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    _ = Assert.Throws<IOException>(() => state.TakeWorkerProof());
+                }
+
+                Assert.Equal(2, state.PendingWorkerHits.Count);
+                Assert.Single(state.Attempted);
+                Assert.Equal(1, state.Lifts);
+
+                using var restored = state.Freeze();
+                Assert.Equal(2, restored.PendingWorkerHits.Count);
+                int[]? first = restored.TakeWorkerProof(50);
+                int[]? second = restored.TakeWorkerProof(50);
+                Assert.NotNull(first);
+                Assert.NotNull(second);
+                Assert.Equal(48 * Width, first.Length);
+                Assert.Equal(49 * Width, second.Length);
+                Assert.True(Exact(first));
+                Assert.True(Exact(second));
+                Assert.Null(restored.TakeWorkerProof(50));
+
+                restored.PendingWorkerHits.Enqueue(new(p, x48));
+                Assert.Null(restored.TakeWorkerProof(50));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Multiple faulted pendingPrime batches do not prevent a subsequent exact Prime batch from draining into
+    /// checkpoint/emergency recovery in one pass, and a subsequent SAT exception during Drain preserves already
+    /// collected proofs in PendingWorkerHits.
+    /// </summary>
+    [Fact]
+    public void MultiFaultPendingPrimeDrainAndShutdownDrainPreserveEveryVerifiedProof()
+    {
+        const int p = 13;
+        var (x48, _) = BuildExactRank48And49ControlsMod13();
+        int[] filler = LiveState.TraceStart(46, p, new Random(5), true);
+        int fillerErr = CountFieldErrors(filler, p);
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-drainfault-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var op = new Options(7, 0, 0, [46], null, Portfolio: true);
+
+            // 1. Two faulted pendingPrime batches ahead of one exact x48 batch must all drain in a single checkpoint save.
+            foreach (int faults in new[] { 1, 2 })
+            {
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = tempDir };
+                state.Allocation.Skip47 = true;
+                var lane = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = filler, Current = filler, Errors = fillerErr };
+                state.PrimeLanes.Add(lane);
+                for (int j = 0; j < faults; j++)
+                {
+                    state.StagePrimeBatch(1, 46, j + 1, batchCount: 1, trials: 64, maxDepth: 1);
+                    state.EnqueueUncommittedStagedPrimeForTest(1, [(lane, filler, 1)],
+                        Task.FromException(new InvalidOperationException($"post{j}")));
+                }
+                _ = state.EnqueueOrFinishSyntheticPrimeForTest(1, lane, x48, candidateErrors: 0, enqueuePending: true);
+
+                string ckptPath = Path.Combine(tempDir, $"multi-fault-{faults}.json");
+                using (var writer = new CheckpointWriter(ckptPath, initialRound: 0))
+                {
+                    if (faults == 1)
+                        _ = Assert.Throws<InvalidOperationException>(() => writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true));
+                    else
+                        _ = Assert.Throws<AggregateException>(() => writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true));
+                }
+
+                Assert.True(File.Exists(ckptPath));
+                using var loaded = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckptPath))!.Live!;
+                Assert.Single(loaded.PendingWorkerHits);
+                int[]? restoredProof = loaded.TakeWorkerProof(50);
+                Assert.NotNull(restoredProof);
+                Assert.Equal(48 * Width, restoredProof.Length);
+                Assert.True(Exact(restoredProof));
+
+                int[]? inMemoryProof = state.TakeWorkerProof(50);
+                Assert.NotNull(inMemoryProof);
+                Assert.Equal(48 * Width, inMemoryProof.Length);
+                Assert.True(Exact(inMemoryProof));
+            }
+
+            // 2. A subsequent SAT failure during Drain() keeps proofs collected earlier in Drain() queued in PendingWorkerHits.
+            {
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = tempDir };
+                state.Allocation.Skip47 = true;
+                var lane = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = filler, Current = filler, Errors = fillerErr };
+                state.PrimeLanes.Add(lane);
+                _ = state.EnqueueOrFinishSyntheticPrimeForTest(1, lane, x48, candidateErrors: 0, enqueuePending: true);
+                state.InjectFaultedSatTaskForTest(0, new InvalidOperationException("SAT solve failed"));
+
+                var ex = Assert.Throws<InvalidOperationException>(() => state.Drain([[], []], [new(), new()], round: 1));
+                Assert.Equal("SAT solve failed", ex.Message);
+
+                state.CollectPrimeWorkers(finish: true);
+                Assert.Equal(1, state.Lifts);
+                Assert.Single(state.Attempted);
+                Assert.Single(state.PendingWorkerHits);
+                int[]? recovered = state.TakeWorkerProof(50);
+                Assert.NotNull(recovered);
+                Assert.Equal(48 * Width, recovered.Length);
+                Assert.True(Exact(recovered));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Overlapping ordered FIFO Prime commits update lane.Current identically to sequential execution so a
+    /// FloorBest-anchored visit 6 is not suppressed by visit 5's ordered Prime commit.
+    /// </summary>
+    [Fact]
+    public void OverlappingOrderedPrimeCommitsPreserveFloorBestAnchoredCurrentForNextGuardVisit()
+    {
+        const int p = 7;
+        int[] pinned = Array.ConvertAll(Convert.FromBase64String(R45F7PinnedFloorBase64), static b => (int)b);
+        int pinnedErr = CountFieldErrors(pinned, p);
+        int pinnedCf = LiveState.MinCrossFlatteningRank(pinned, p);
+        Assert.True(LiveState.TryLiftCrossFlatteningFloor(pinned, p, pinnedCf + 1, new Random(20261231),
+            out int[] floorBest, out int floorErr, out int floorCf));
+
+        (int FinalCurrentCf, int Visit7InputCf, int Visit7Guard, bool Visit7Continuation) RunMode(bool sequential)
+        {
+            using var live = new LiveState();
+            live.Allocation.Skip47 = true;
+            var lane = new LiveState.PrimeLane
+            {
+                Rank = 45,
+                P = p,
+                Origin = "test/floor",
+                Best = pinned,
+                Current = pinned,
+                Errors = pinnedErr,
+                Visits = 5,
+            };
+            live.PrimeLanes.Add(lane);
+            LiveState.UpdateFeasibleChampions(lane, pinned, pinnedErr, out _, allowCrossPrimeTransfer: false);
+            LiveState.UpdateFeasibleChampions(lane, floorBest, floorErr, out _, allowCrossPrimeTransfer: false);
+            Assert.True(lane.HasActiveFloorEscape);
+
+            live.StagePrimeBatch(1, 46, 153, batchCount: 1, trials: 64, maxDepth: 2);
+            live.StagePrimeBatch(1, 46, 154, batchCount: 1, trials: 64, maxDepth: 2);
+            var simulated = live.SimulateZeroDeltaStagedPrimeOutputsForTest(slot: 1);
+            Assert.Equal(2, simulated.Length);
+
+            var firstWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            live.EnqueueUncommittedStagedPrimeForTest(1, [(simulated[0].Lane, simulated[0].OutputY, simulated[0].OutputErrors)], firstWork.Task);
+            if (sequential)
+            {
+                firstWork.SetResult();
+                live.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
+            }
+            live.EnqueueUncommittedStagedPrimeForTest(1, [(simulated[1].Lane, simulated[1].OutputY, simulated[1].OutputErrors)], Task.CompletedTask);
+            firstWork.TrySetResult();
+            live.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
+
+            int afterCf = LiveState.MinCrossFlatteningRank(lane.Current, p);
+            int[] interleaved = LiveState.TraceStart(46, p, new Random(75), true);
+            live.PrimeLanes.Add(new LiveState.PrimeLane
+            {
+                Rank = 46,
+                P = p,
+                Origin = "test/other",
+                Best = interleaved,
+                Current = interleaved,
+                Errors = CountFieldErrors(interleaved, p),
+            });
+            live.PrimeDispatches = 0;
+            live.StagePrimeBatch(1, 46, 156, batchCount: 1, trials: 64);
+            _ = live.DequeueAndValidateStagedPrimeForTest(slot: 1);
+            live.PrimeDispatches = 1;
+            var visit7 = live.ProbePrimeFloorGuardStepForTest(45, 155);
+            return (afterCf, LiveState.MinCrossFlatteningRank(visit7.Input, p), visit7.MinCrossRankGuard, visit7.IsContinuation);
+        }
+
+        var seq = RunMode(sequential: true);
+        var ovl = RunMode(sequential: false);
+        Assert.Equal(floorCf, seq.FinalCurrentCf);
+        Assert.Equal(seq, ovl);
+        Assert.True(ovl.Visit7Continuation);
+        Assert.Equal(ovl.Visit7Guard, ovl.Visit7InputCf);
+    }
+
+    /// <summary>
+    /// Replacing a sheared orbit with a better explicit-identity-frame orbit resets lane.BasisInv to the
+    /// identity frame, refreshes dual-frame metrics, and immediately admits four-law clean candidates.
+    /// </summary>
+    [Fact]
+    public void ExplicitIdentityFrameOrbitReplacesStaleShearFrameAndAdmitsCleanBest()
+    {
+        const int rank = 42;
+        const int p = 7;
+        int[] orig = LoadFrontierCleanFixture(rank, p);
+        var (step1, err1, _) = LiveState.SparseOrbitWithFrame(orig, p, CountFieldErrors(orig, p), maxSteps: 48);
+        var (best, bestErr, finalBasis) = LiveState.SparseOrbitWithFrame(step1, p, err1, maxSteps: 48);
+        Assert.True(LiveState.IsIdentityFrame48(finalBasis));
+        Assert.True(LiveState.FullFeasible(best, p));
+        var bestSubId = LiveState.Evaluate216(best, p, null);
+        Assert.Equal(0, bestSubId.DeficientBlocks + bestSubId.SpanDeficientBlocks + bestSubId.PairedDeficientBlocks + bestSubId.LocalRankSumDeficientBlocks);
+
+        int[]? oldOffer = null;
+        for (int sIdx = 0; sIdx < LiveState.ShearPanel8.Length && oldOffer == null; sIdx++)
+        {
+            var (a, i, j, s) = LiveState.ShearPanel8[sIdx];
+            var subShear = LiveState.Evaluate216(best, p, LiveState.ComposeShearBasisInv48(null, p, a, i, j, s));
+            if (subShear.DeficientBlocks + subShear.SpanDeficientBlocks + subShear.PairedDeficientBlocks + subShear.LocalRankSumDeficientBlocks == 0)
+                continue;
+            for (int k = 0; k < best.Length; k++)
+            {
+                int[] f = best.ToArray();
+                f[k] = (f[k] + 1) % p;
+                int[] candidateOld = new int[f.Length];
+                LiveState.ApplyElementaryShear(f, candidateOld, p, a, i, j, -s);
+                if (!LiveState.FullFeasible(candidateOld, p))
+                    continue;
+                int rawOldErr = CountFieldErrors(candidateOld, p);
+                var first = LiveState.SparseOrbitWithFrame(candidateOld, p, rawOldErr, maxSteps: rawOldErr > 64 ? 48 : 64);
+                if (first.Errors <= bestErr || LiveState.IsIdentityFrame48(first.BasisInv48))
+                    continue;
+                var bestUnderFirst = LiveState.Evaluate216(best, p, first.BasisInv48);
+                if (bestUnderFirst.DeficientBlocks + bestUnderFirst.SpanDeficientBlocks +
+                    bestUnderFirst.PairedDeficientBlocks + bestUnderFirst.LocalRankSumDeficientBlocks == 0)
+                {
+                    continue;
+                }
+                oldOffer = candidateOld;
+                break;
+            }
+        }
+
+        Assert.NotNull(oldOffer);
+        using var state = new LiveState();
+        _ = state.OfferOrbitForTest(p, "tied/H8", oldOffer!, CountFieldErrors(oldOffer!, p));
+        var lane = Assert.Single(state.PrimeLanes);
+        Assert.False(LiveState.IsIdentityFrame48(lane.BasisInv));
+
+        _ = state.OfferOrbitForTest(p, "tied/H8", best, CountFieldErrors(best, p));
+        Assert.True(LiveState.IsIdentityFrame48(lane.BasisInv));
+        Assert.Equal(bestErr, lane.CleanBestErrors);
+        Assert.True(lane.CleanBest.AsSpan().SequenceEqual(best));
+    }
+
+    /// <summary>
+    /// Lexical tie-breaking on CleanBest ensures equal-error, equal-height primary ties select the exact same
+    /// CleanBest and preserve CleanAlt across both insertion orders and Freeze() + RefreshLaneDualFrameMetrics.
+    /// </summary>
+    [Fact]
+    public void CleanBestLexicalTieBreakingPreservesCleanAltAcrossCheckpointRefresh()
+    {
+        const int rank = 46;
+        const int p = 7;
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/clean_lower40_45.json")));
+        int[] baseD = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == rank && l.GetProperty("P").GetInt32() == p)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+
+        int[] a = baseD.ToArray();
+        a[147] = 1;
+        int[] b = baseD.ToArray();
+        b[149] = 2;
+        int errA = CountFieldErrors(a, p), errB = CountFieldErrors(b, p);
+        Assert.Equal(43, errA);
+        Assert.Equal(errA, errB);
+        Assert.Equal(LiveState.ComputeBalancedFactorHeight(a, p), LiveState.ComputeBalancedFactorHeight(b, p));
+
+        // Build c at Hamming distance 24 from the lexically winning primary and 22 from the runner-up so flipping
+        // CleanBest on restore would drop CleanAlt below the 24-coordinate threshold.
+        int[] winner = a.AsSpan().SequenceCompareTo(b) < 0 ? a : b;
+        int[] runnerUp = ReferenceEquals(winner, a) ? b : a;
+        int[] c = runnerUp.ToArray();
+        for (int prod = 0; prod < 2; prod++)
+        {
+            for (int i = 0; i < 32; i++)
+                c[prod * Width + i] = c[prod * Width + i] * (i < 16 ? 2 : 4) % p;
+        }
+        static int HammingDist(int[] x, int[] y) => x.Zip(y).Count(static pair => pair.First != pair.Second);
+        Assert.True(HammingDist(winner, c) >= 24);
+        Assert.True(HammingDist(runnerUp, c) < 24);
+
+        foreach (bool aFirst in new[] { true, false })
+        {
+            using var initial = new LiveState();
+            int[] first = aFirst ? a : b;
+            int[] second = aFirst ? b : a;
+            var lane = new LiveState.PrimeLane { Rank = rank, P = p, Best = first, Current = first, Errors = errA };
+            initial.PrimeLanes.Add(lane);
+            foreach (int[] f in new[] { first, second, c })
+                LiveState.UpdateFeasibleChampions(lane, f, errA, out _, allowCrossPrimeTransfer: false);
+
+            Assert.True(lane.CleanBest.AsSpan().SequenceEqual(winner));
+            Assert.True(lane.CleanAlt.AsSpan().SequenceEqual(c));
+            Assert.Equal(errA, lane.CleanAltErrors);
+
+            using var loaded = initial.Freeze();
+            var restored = loaded.PrimeLanes.Single();
+            loaded.RefreshLaneDualFrameMetrics(restored);
+            Assert.True(restored.CleanBest.AsSpan().SequenceEqual(winner));
+            Assert.True(restored.CleanAlt.AsSpan().SequenceEqual(c));
+            Assert.Equal(errA, restored.CleanAltErrors);
+        }
+    }
 }

@@ -28,16 +28,16 @@ internal static partial class RankGpu
             internal readonly PreparedPrimeBatch Batch = batch;
             internal readonly PrimeTopBuffers Buffers = buffers;
             internal readonly float BatchMs = batchMs;
-            internal readonly long[] LaunchGenerations = CaptureLaunchGenerations(batch.Plan.Slots);
+            internal readonly long[] LaunchExternalGenerations = CaptureLaunchExternalGenerations(batch.Plan.Slots);
             internal (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, bool SlotBasisCleanRejected, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[] Results = [];
             internal double ProcessMs;
             internal Task Work = Task.CompletedTask;
 
-            private static long[] CaptureLaunchGenerations(PrimeSlotPlan[] slots)
+            private static long[] CaptureLaunchExternalGenerations(PrimeSlotPlan[] slots)
             {
                 var gens = new long[slots.Length];
                 for (int i = 0; i < slots.Length; i++)
-                    gens[i] = slots[i].Lane.CurrentGeneration;
+                    gens[i] = slots[i].Lane.ExternalCurrentGeneration;
                 return gens;
             }
         }
@@ -299,7 +299,7 @@ internal static partial class RankGpu
             var plan = pending.Batch.Plan;
             var slots = plan.Slots;
             var outputs = pending.Results;
-            var launchGens = pending.LaunchGenerations;
+            var launchExtGens = pending.LaunchExternalGenerations;
             int count = slots.Length, rank = plan.Rank, seed = plan.Seed;
             double perMs = pending.BatchMs / count, totalReward = 0;
             for (int s = 0; s < count; s++)
@@ -308,10 +308,11 @@ internal static partial class RankGpu
                 int p = lane.P, r = lane.Rank;
                 var (y, res, errors, absorbed, feas, slotBasisCleanRejected, cfRanks, repBound, repCheckedMax, sub216, cleanInfo) = outputs[s];
                 bool sameBasis = slots[s].BasisInv.AsSpan().SequenceEqual(lane.BasisInv);
-                bool currentUnchangedSinceLaunch = (uint)s < (uint)launchGens.Length && lane.CurrentGeneration == launchGens[s];
+                bool noExternalReplacementSinceLaunch = (uint)s < (uint)launchExtGens.Length &&
+                    lane.ExternalCurrentGeneration == launchExtGens[s];
                 lane.Absorptions += absorbed;
-                if (currentUnchangedSinceLaunch)
-                    lane.Current = y;
+                if (noExternalReplacementSinceLaunch)
+                    lane.CommitOrderedPrimeCurrent(y);
                 lane.KernelMs += perMs;
                 if (Skip47)
                 {
@@ -320,8 +321,8 @@ internal static partial class RankGpu
                 }
                 if (errors == 0)
                 {
-                    if (currentUnchangedSinceLaunch)
-                        lane.Current = lane.Best;
+                    if (noExternalReplacementSinceLaunch)
+                        lane.CommitOrderedPrimeCurrent(lane.Best);
                     QueueVerifiedProof(Lift(CompactHit(y), p, liveLiftCeiling));
                     totalReward += 4;
                     continue;
@@ -530,6 +531,29 @@ internal static partial class RankGpu
             beforeCommit();
             _ = FinishPrimeBatch(pending);
             return skippedBackgroundPrecompute;
+        }
+
+        internal (PrimeLane Lane, int[] OutputY, int OutputErrors, int Guard)[]
+            SimulateZeroDeltaStagedPrimeOutputsForTest(int slot)
+        {
+            var results = new List<(PrimeLane, int[], int, int)>(stagedPrime[slot].Count);
+            foreach (var entry in stagedPrime[slot])
+            {
+                var batch = entry.Work.GetAwaiter().GetResult();
+                var prep = batch.Preps[0];
+                var lane = batch.Plan.Slots[0].Lane;
+                int[] scores = Enumerable.Repeat(int.MaxValue, 16 * prep.Keep).ToArray();
+                for (int i = 0; i < 16; i++)
+                    scores[i * prep.Keep] = prep.OrigFibreScore[i];
+                var (outX, outErr, _, _) = PostProcessModeSystemTop(
+                    prep,
+                    new byte[16 * prep.Keep * prep.Rank],
+                    scores,
+                    Enumerable.Repeat(1, 16).ToArray(),
+                    absorb: true);
+                results.Add((lane, outX, outErr, prep.MinCrossRankGuard));
+            }
+            return [.. results];
         }
     }
 }

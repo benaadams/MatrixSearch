@@ -49,6 +49,8 @@ internal static partial class RankGpu
         private readonly Task<RefinementResult>?[] refine = new Task<RefinementResult>?[2];
         private readonly Task<Recovery>?[] recovery = new Task<Recovery>?[2];
         private readonly Task<SatResult>?[] sat = new Task<SatResult>?[Primes.Length];
+        internal void InjectFaultedSatTaskForTest(int slot, Exception exception) =>
+            sat[slot] = Task.FromException<SatResult>(exception);
         internal string directory = "";
         private readonly LiveSatClient[] solvers = Primes.Select(_ => new LiveSatClient()).ToArray();
         public void Dispose()
@@ -78,12 +80,15 @@ internal static partial class RankGpu
             PendingWorkerHits.Enqueue(new(p, hit));
         }
 
-        private void QueueVerifiedProof(int[]? proof)
+        internal void QueueVerifiedProof(int[]? proof)
         {
             if (proof == null)
                 return;
             if (!Exact(proof))
                 throw new InvalidDataException("Invalid exact live identity");
+            foreach (var existing in PendingWorkerHits)
+                if (existing.P == 0 && existing.Factors.AsSpan().SequenceEqual(proof))
+                    return;
             if (PendingWorkerHits.Count == 0)
             {
                 PendingWorkerHits.Enqueue(new(0, proof));
@@ -231,32 +236,50 @@ internal static partial class RankGpu
             while (PendingWorkerHits.TryDequeue(out var item))
                 snapshot.Add(item);
 
+            var ordered = snapshot
+                .OrderBy(static h => h.Factors.Length)
+                .ThenBy(static h => h.P == 0 ? 0 : 1)
+                .ToList();
             var verified = new List<int[]>();
             var deferred = new List<WorkerHit>();
-            foreach (var hit in snapshot.OrderBy(static h => h.Factors.Length))
+            int index = 0;
+            try
             {
-                if (hit.P == 0)
+                for (; index < ordered.Count; index++)
                 {
-                    if (!Exact(hit.Factors))
-                        throw new InvalidDataException("Invalid exact live identity");
-                    if (hit.Factors.Length < effCeiling * Width)
-                        verified.Add(hit.Factors);
-                    else
-                        deferred.Add(hit);
+                    var hit = ordered[index];
+                    if (hit.P == 0)
+                    {
+                        if (!Exact(hit.Factors))
+                            throw new InvalidDataException("Invalid exact live identity");
+                        if (hit.Factors.Length < effCeiling * Width)
+                            verified.Add(hit.Factors);
+                        else
+                            deferred.Add(hit);
+                    }
+                    else if (Lift(hit.Factors, hit.P, effCeiling) is { } proof)
+                    {
+                        verified.Add(proof);
+                    }
                 }
-                else if (Lift(hit.Factors, hit.P, effCeiling) is { } proof)
-                {
-                    verified.Add(proof);
-                }
-            }
 
-            verified.Sort(static (a, b) => a.Length.CompareTo(b.Length));
-            int[]? best = verified.Count > 0 ? verified[0] : null;
-            for (int i = 1; i < verified.Count; i++)
-                PendingWorkerHits.Enqueue(new(0, verified[i]));
-            foreach (var item in deferred)
-                PendingWorkerHits.Enqueue(item);
-            return best;
+                verified.Sort(static (a, b) => a.Length.CompareTo(b.Length));
+                if (verified.Count == 0)
+                    return null;
+                int[] best = verified[0];
+                verified.RemoveAt(0);
+                return best;
+            }
+            finally
+            {
+                verified.Sort(static (a, b) => a.Length.CompareTo(b.Length));
+                for (int i = 0; i < verified.Count; i++)
+                    PendingWorkerHits.Enqueue(new(0, verified[i]));
+                for (int i = index; i < ordered.Count; i++)
+                    PendingWorkerHits.Enqueue(ordered[i]);
+                for (int i = 0; i < deferred.Count; i++)
+                    PendingWorkerHits.Enqueue(deferred[i]);
+            }
         }
         public LiveState Freeze()
         {
@@ -450,34 +473,53 @@ internal static partial class RankGpu
                 return Exact(x) ? x : throw new Exception("Invalid exact live identity");
             if (FieldResidual(x, p).Any(v => v != 0))
                 throw new InvalidDataException("Bad modular endpoint");
-            ModularHits++;
+            long prevModularHits = ModularHits;
+            long prevLifts = Lifts;
+            long prevMod4 = Mod4Obstructed;
+            string[] prevAttempted = Attempted;
             string key = ComputeModularEndpointKey(x, p);
-            if (Attempted.Contains(key))
+            bool hadStoredEndpoint = p > 2 && p != 4 && x.Length % Width == 0 &&
+                HasStoredModularEndpoint(x.Length / Width, p, key);
+            try
             {
-                if (p > 2 && p != 4 && x.Length % Width == 0 && !HasStoredModularEndpoint(x.Length / Width, p, key) &&
-                    RememberAndTryMultiPrimeCrtLift(x, p, key) is { } resumedCrtProof)
+                ModularHits++;
+                if (prevAttempted.Contains(key))
                 {
-                    Lifts++;
-                    return resumedCrtProof;
+                    if (p > 2 && p != 4 && x.Length % Width == 0 && !hadStoredEndpoint &&
+                        RememberAndTryMultiPrimeCrtLift(x, p, key) is { } resumedCrtProof)
+                    {
+                        Lifts++;
+                        return resumedCrtProof;
+                    }
+                    return null;
                 }
-                return null;
+                if (!string.IsNullOrEmpty(directory))
+                    Program.Save(Path.Combine(directory, $"field-{p}-{ModularHits}.json"), new { p, x });
+                Attempted = prevAttempted.TakeLast(31).Append(key).ToArray();
+                if (p == 2 && !RankBinary.Liftable(x, 4, out _, out _))
+                {
+                    Mod4Obstructed++;
+                    Walk.Graph.Reject(x);
+                    return null;
+                }
+                Lifts++;
+                if (p > 2 && p != 4 && RememberAndTryMultiPrimeCrtLift(x, p, key) is { } crtProof)
+                    return crtProof;
+                var proof = LiftField(x, p == 4 ? 2 : p, out _, fromMod4: p == 4, publish: Publish);
+                if (proof != null && !Exact(proof))
+                    throw new InvalidDataException("Bad lift");
+                return proof;
             }
-            Attempted = Attempted.TakeLast(31).Append(key).ToArray();
-            if (!string.IsNullOrEmpty(directory))
-                Program.Save(Path.Combine(directory, $"field-{p}-{ModularHits}.json"), new { p, x });
-            if (p == 2 && !RankBinary.Liftable(x, 4, out _, out _))
+            catch
             {
-                Mod4Obstructed++;
-                Walk.Graph.Reject(x);
-                return null;
+                ModularHits = prevModularHits;
+                Lifts = prevLifts;
+                Mod4Obstructed = prevMod4;
+                Attempted = prevAttempted;
+                if (!hadStoredEndpoint && p > 2 && p != 4 && x.Length % Width == 0)
+                    RemoveStoredModularEndpoint(x.Length / Width, p, key);
+                throw;
             }
-            Lifts++;
-            if (p > 2 && p != 4 && RememberAndTryMultiPrimeCrtLift(x, p, key) is { } crtProof)
-                return crtProof;
-            var proof = LiftField(x, p == 4 ? 2 : p, out _, fromMod4: p == 4, publish: Publish);
-            if (proof != null && !Exact(proof))
-                throw new InvalidDataException("Bad lift");
-            return proof;
         }
 
         internal int[]? Collect(int slot, int round, List<Candidate> candidates, bool finish)
@@ -953,38 +995,90 @@ internal static partial class RankGpu
 
         public List<int[]> Drain(Candidate[][] population, Progress[] history, int round)
         {
-            Defect.DrainStagedJoint();
             List<int[]> proofs = [];
+            List<Exception>? drainErrors = null;
+
+            static void RunDrainStep(Action step, ref List<Exception>? errors)
+            {
+                try
+                {
+                    step();
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+
+            RunDrainStep(() => Defect.DrainStagedJoint(), ref drainErrors);
             if (!Skip47)
             {
-                Walk.Graph.Survey(round, true, Walk.Pending);
-                Walk.Graph.WideTick(round, true, Walk.Pending);
-                Walk.Graph.BeamTick(round, true, Walk.Pending);
-                while (Walk.Pending.Count > 0)
+                RunDrainStep(() =>
                 {
-                    var factors = Walk.Step(0, 1, out int field);
-                    if (Lift(factors, field, 48) is { } exact)
-                        proofs.Add(exact);
-                }
+                    Walk.Graph.Survey(round, true, Walk.Pending);
+                    Walk.Graph.WideTick(round, true, Walk.Pending);
+                    Walk.Graph.BeamTick(round, true, Walk.Pending);
+                    while (Walk.Pending.Count > 0)
+                    {
+                        var factors = Walk.Step(0, 1, out int field);
+                        if (Lift(factors, field, 48) is { } exact)
+                            proofs.Add(exact);
+                    }
+                }, ref drainErrors);
             }
             for (int slot = Skip47 ? 1 : 0; slot < 2; slot++)
             {
+                int curSlot = slot;
                 List<Candidate> last = [];
-                while (Collect(slot, round, last, true) is { } proof)
-                    proofs.Add(proof);
-                foreach (var c in last)
+                for (int guard = 0; guard < 16; guard++)
                 {
-                    if (Reconstruct(c.Factors) is { } exact && Exact(exact))
-                        proofs.Add(exact);
+                    bool retryCollect = false;
+                    int pendingBefore = PendingWorkerHits.Count;
+                    try
+                    {
+                        if (Collect(curSlot, round, last, true) is { } proof)
+                        {
+                            proofs.Add(proof);
+                            retryCollect = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        drainErrors ??= [];
+                        drainErrors.Add(ex);
+                        // Faulted task slots (e.g. sat[j], refine, recovery, or worker queues) clear their slot
+                        // before awaiting; retry once per slot unless PendingWorkerHits stalled on an I/O fault.
+                        retryCollect = !(ex is IOException && PendingWorkerHits.Count > 0 && PendingWorkerHits.Count >= pendingBefore);
+                    }
+                    if (!retryCollect)
+                        break;
                 }
-                Remember(slot, last);
-                if (last.Count > 0)
-                    population[slot] = SelectPopulation(population[slot].Concat(last), history[slot]);
+                RunDrainStep(() =>
+                {
+                    foreach (var c in last)
+                    {
+                        if (Reconstruct(c.Factors) is { } exact && Exact(exact))
+                            proofs.Add(exact);
+                    }
+                    Remember(curSlot, last);
+                    if (last.Count > 0)
+                        population[curSlot] = SelectPopulation(population[curSlot].Concat(last), history[curSlot]);
+                }, ref drainErrors);
             }
             // A late SAT or orbit result can enqueue fresh polish during the last Collect.
-            CollectPrimeWorkers(finish: true);
+            RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
+            if (drainErrors is { Count: > 0 })
+            {
+                foreach (var proof in proofs)
+                    QueueVerifiedProof(proof);
+                if (drainErrors.Count == 1)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(drainErrors[0]).Throw();
+                throw new AggregateException(drainErrors);
+            }
             while (TakeWorkerProof() is { } proof)
                 proofs.Add(proof);
+            proofs.Sort(static (a, b) => a.Length.CompareTo(b.Length));
             return proofs;
         }
     }

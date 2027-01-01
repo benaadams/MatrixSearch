@@ -1222,7 +1222,7 @@ internal static partial class RankGpu
             }
             while (crossTransferDone.TryDequeue(out var batch))
                 ApplyCrossPrimeTransferBatchResult(in batch, isRefresh: false);
-            SurfaceFaultedWorkerTasks(crossTransferFaulted, crossTransferGate, finish);
+            SurfaceFaultedWorkerTasks(crossTransferFaulted, crossTransferGate);
         }
 
         // Transfers a four-law (0/0/0/0) clean record from sourceLane to sibling prime lanes in {7, 11, 13},

@@ -40,10 +40,23 @@ internal static partial class RankGpu
                     {
                         field = value;
                         CurrentGeneration++;
+                        ExternalCurrentGeneration++;
                     }
                 }
             } = [];
             public int Errors { get; set; }
+
+            // Ordered FIFO Prime commits advance CurrentGeneration (so prefetched continuations refresh)
+            // without incrementing ExternalCurrentGeneration (so overlapping anchored Prime commits are not suppressed).
+            internal void CommitOrderedPrimeCurrent(int[] next)
+            {
+                if (!ReferenceEquals(Current, next))
+                {
+                    long extGen = ExternalCurrentGeneration;
+                    Current = next;
+                    ExternalCurrentGeneration = extGen;
+                }
+            }
 
             [JsonIgnore]
             internal LiveState? OwnerState;
@@ -51,6 +64,8 @@ internal static partial class RankGpu
             internal int CachedLaneIndex = -1;
             [JsonIgnore]
             internal long CurrentGeneration;
+            [JsonIgnore]
+            internal long ExternalCurrentGeneration;
             [JsonIgnore]
             internal long BaselinePrimeVisits = -1;
             [JsonIgnore]

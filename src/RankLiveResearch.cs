@@ -88,6 +88,9 @@ internal static partial class RankGpu
             return null;
         }
 
+        internal int[]? OfferOrbitForTest(int p, string name, int[] x, int initial) =>
+            OfferOrbit(p, name, x, initial);
+
         internal static (int Rank, int P) ModularRoute(int slot, long visit)
         {
             // Every eighth background job starts directly at a smaller rank.

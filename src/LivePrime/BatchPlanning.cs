@@ -817,14 +817,27 @@ internal static partial class RankGpu
 
         private void FinishPendingPrime()
         {
+            List<Exception>? batchErrors = null;
             for (int slot = 0; slot < 2; slot++)
             {
                 while (pendingPrime[slot].TryDequeue(out var pending))
                 {
-                    var (_, _, reward) = FinishPrimeBatch(pending, retainAllInQueue: true);
-                    pendingPrimeReward += reward;
+                    try
+                    {
+                        var (_, _, reward) = FinishPrimeBatch(pending, retainAllInQueue: true);
+                        pendingPrimeReward += reward;
+                    }
+                    catch (Exception ex)
+                    {
+                        batchErrors ??= [];
+                        batchErrors.Add(ex);
+                    }
                 }
             }
+            if (batchErrors is { Count: 1 })
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(batchErrors[0]).Throw();
+            if (batchErrors is { Count: > 1 })
+                throw new AggregateException(batchErrors);
         }
 
         private PreparedPrimeBatch ValidateOrRefreshPrefetchedContinuations(PreparedPrimeBatch prepared)

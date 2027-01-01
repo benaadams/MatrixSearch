@@ -36,6 +36,12 @@ internal static partial class RankGpu
             }
         }
 
+        internal void RemoveStoredModularEndpoint(int rank, int p, string key)
+        {
+            lock (crtEndpointsGate)
+                RecentModularEndpoints.RemoveAll(e => e.Rank == rank && e.P == p && e.Key == key);
+        }
+
         private static readonly int[] MultiPrimeSmoothDenominators =
             [1, 2, 4, 8, 16, 32, 64, 3, 6, 12, 24, 48, 9, 18, 36];
 

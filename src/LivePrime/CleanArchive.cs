@@ -257,6 +257,16 @@ internal static partial class RankGpu
                 exactBlocks == lane.CleanBestExactBlocks &&
                 targetHoles == lane.CleanBestTargetHoles;
 
+            bool betterOnPrimaryTie = false;
+            if (primaryTied && !lane.CleanBest.AsSpan().SequenceEqual(y))
+            {
+                long yHeight = ComputeBalancedFactorHeight(y, lane.P);
+                long incHeight = ComputeBalancedFactorHeight(lane.CleanBest, lane.P);
+                betterOnPrimaryTie = yHeight != incHeight
+                    ? yHeight < incHeight
+                    : y.AsSpan().SequenceCompareTo(lane.CleanBest) < 0;
+            }
+
             bool betterMain = lane.CleanBest.Length != w ||
                 errors < lane.CleanBestErrors ||
                 (errors == lane.CleanBestErrors && (nlCover < lane.CleanBestNonlinearCover ||
@@ -266,8 +276,7 @@ internal static partial class RankGpu
                                 (planeCutFail == lane.CleanBestPlaneCutFailures && (maxResRank < lane.CleanBestMaxResidualRank ||
                                     (maxResRank == lane.CleanBestMaxResidualRank && (exactBlocks > lane.CleanBestExactBlocks ||
                                         (exactBlocks == lane.CleanBestExactBlocks && targetHoles < lane.CleanBestTargetHoles))))))))))))) ||
-                (primaryTied && !lane.CleanBest.AsSpan().SequenceEqual(y) &&
-                    ComputeBalancedFactorHeight(y, lane.P) < ComputeBalancedFactorHeight(lane.CleanBest, lane.P));
+                betterOnPrimaryTie;
 
             if (betterMain)
             {

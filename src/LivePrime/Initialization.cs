@@ -223,10 +223,13 @@ internal static partial class RankGpu
             bool bridged = name.StartsWith("loop/", StringComparison.Ordinal) || name.StartsWith("tied/", StringComparison.Ordinal);
             bool rawImproved = !(lane.Best.Length > 0 && FullStructure(lane.Best, p) && !FullStructure(x, p)) && errors < lane.Errors;
             bool changedFrame = false;
-            if (basisInv is { Length: 48 } && !IsIdentityFrame48(basisInv) && (rawImproved || lane.BasisInv.Length != 48))
+            if (basisInv is { Length: 48 } && (rawImproved || lane.BasisInv.Length != 48))
             {
-                changedFrame = !lane.BasisInv.AsSpan().SequenceEqual(basisInv);
-                lane.BasisInv = basisInv;
+                bool prevIsId = IsIdentityFrame48(lane.BasisInv);
+                bool nextIsId = IsIdentityFrame48(basisInv);
+                changedFrame = prevIsId != nextIsId ||
+                    (!nextIsId && !lane.BasisInv.AsSpan().SequenceEqual(basisInv));
+                lane.BasisInv = nextIsId ? [] : basisInv;
             }
             if (rawImproved)
             {

@@ -323,12 +323,14 @@ internal static partial class RankGpu
                 hA < hB || (hA == hB && (exA > exB || (exA == exB && (shA < shB || (shA == shB && (pcA < pcB || (pcA == pcB && errA < errB)))))));
         }
 
-        private static void SurfaceFaultedWorkerTasks(Queue<Task> faultedQueue, object gate, bool finish)
+        private static void SurfaceFaultedWorkerTasks(Queue<Task> faultedQueue, object gate)
         {
             List<Task>? drained = null;
             lock (gate)
             {
-                while (faultedQueue.Count > 0 && (finish || faultedQueue.Peek().IsCompleted))
+                // Tasks enter faultedQueue only from their loop's finally block on an unhandled exception,
+                // so awaiting them immediately closes the tiny window before the CLR marks Task.IsCompleted.
+                while (faultedQueue.Count > 0)
                 {
                     drained ??= new List<Task>(faultedQueue.Count);
                     drained.Add(faultedQueue.Dequeue());
@@ -423,7 +425,7 @@ internal static partial class RankGpu
                 if (anyGain)
                     CleanCpuPolishGains++;
             }
-            SurfaceFaultedWorkerTasks(cleanPolishFaulted, cleanPolishGate, finish);
+            SurfaceFaultedWorkerTasks(cleanPolishFaulted, cleanPolishGate);
         }
 
         internal void EnqueueCleanPolishOutcomeForTest(
