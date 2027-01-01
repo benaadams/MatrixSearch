@@ -160,7 +160,7 @@ internal static partial class RankGpu
                             for (int s = 0; s < totalPairs && candCount < 12; s++)
                             {
                                 int r64 = rowBits[(rStart + s) % rowCount];
-                                int c64 = colBits[(cStart + (s / rowCount) + s * 7) % colCount];
+                                int c64 = colBits[(cStart + (s / rowCount) + (s % rowCount) * 7) % colCount];
                                 int cell = invMap[(r64 << 6) | c64];
                                 bool isNz = Mod(workRes[cell], p) != 0;
                                 if (isNz != wantNzRes)

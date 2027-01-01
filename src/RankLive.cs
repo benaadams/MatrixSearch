@@ -69,6 +69,7 @@ internal static partial class RankGpu
         // that can deliver the returned proof to the solution writer may consume the endpoint.
         public sealed record WorkerHit(int P, int[] Factors);
         public Queue<WorkerHit> PendingWorkerHits { get; set; } = new();
+        internal int liveLiftCeiling = 48;
         private void QueueWorkerHit(int[] factors, int p)
         {
             var hit = CompactHit(factors);
@@ -103,6 +104,15 @@ internal static partial class RankGpu
             }
         }
 
+        private void FlushPendingPrimeReward()
+        {
+            if (pendingPrimeReward <= 0)
+                return;
+            Allocation.Signal[PrimeEngine] += pendingPrimeReward;
+            Allocation.LifetimeReward[PrimeEngine] += pendingPrimeReward;
+            pendingPrimeReward = 0;
+        }
+
         private void FlushPendingSignedReward()
         {
             if (pendingSignedReward <= 0)
@@ -119,6 +129,7 @@ internal static partial class RankGpu
             if (finish)
             {
                 FinishPendingPrime();
+                FlushPendingPrimeReward();
                 CollectPendingSigned(finish: true);
                 FlushPendingSignedReward();
             }
@@ -158,6 +169,7 @@ internal static partial class RankGpu
             {
                 suppressNewBackgroundCpu = prevSuppress;
             }
+            FlushPendingPrimeReward();
             FlushPendingSignedReward();
             if (drainExceptions is { Count: 1 })
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(drainExceptions[0]).Throw();
@@ -179,8 +191,6 @@ internal static partial class RankGpu
         }
         internal int[]? TakeWorkerProof(int ceiling = 48)
         {
-            if (deferredProofs.TryDequeue(out var deferred))
-                return deferred;
             while (PendingWorkerHits.TryDequeue(out var hit))
                 if (Lift(hit.Factors, hit.P, ceiling) is { } proof)
                     return proof;

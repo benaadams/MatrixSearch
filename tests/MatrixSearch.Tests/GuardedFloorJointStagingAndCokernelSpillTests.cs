@@ -728,6 +728,534 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         }
     }
 
+    private static int[] BuildStrassenSquareMod(int prime)
+    {
+        int[] factors = new int[49 * Width];
+        for (int i = 0; i < 7; i++)
+            for (int j = 0; j < 7; j++)
+                for (int a = 0; a < 3; a++)
+                    for (int u = 0; u < 4; u++)
+                        for (int v = 0; v < 4; v++)
+                        {
+                            int pos = (7 * i + j) * Width + a * 16 + (u / 2 * 2 + v / 2) * 4 + u % 2 * 2 + v % 2;
+                            factors[pos] = Mod(LiveState.Strassen2x2Base[i][4 * a + u] * LiveState.Strassen2x2Base[j][4 * a + v], prime);
+                        }
+        return factors;
+    }
+
+    /// <summary>
+    /// Verified proofs produced while draining pendingSigned or pendingPrime persist across CheckpointWriter
+    /// serialization in PendingWorkerHits (with P = 0) and restore once without double-lifting.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CheckpointSaveAndRestorePreservesPendingSignedAndPrimeProofsExactlyOnce(bool viaSigned)
+    {
+        const int prime = 7;
+        const int rank = 49;
+        int[] factors = BuildStrassenSquareMod(prime);
+        Assert.Equal(0, CountFieldErrors(factors, prime));
+
+        var tempDir = Directory.CreateTempSubdirectory("matrixsearch-proof-persist-");
+        try
+        {
+            var options = new Options(7, 0, 0, [46], null, Portfolio: true);
+            using var live = new LiveState { directory = tempDir.FullName, Visits = [0, 7], liveLiftCeiling = rank + 1 };
+            var lane = new LiveState.PrimeLane
+            {
+                Rank = 46,
+                P = prime,
+                Origin = "H2",
+                Best = factors,
+                Current = factors,
+                Errors = 10,
+            };
+
+            if (viaSigned)
+            {
+                int[] tFactors = LiveState.TraceStart(46, prime, new Random(5), true);
+                int tErr = CountFieldErrors(tFactors, prime);
+                var tiedLane = new LiveState.PrimeLane
+                {
+                    Rank = 46,
+                    P = prime,
+                    Origin = "Split",
+                    Best = tFactors,
+                    Current = tFactors,
+                    Errors = 1,
+                };
+                live.SignedLanes.Add(lane);
+                live.TiedLanes.Add(tiedLane);
+                var plan = live.PlanSignedJobsReadOnly(seed: 11, pairs: 1, signedTrials: 64, tiedTrials: 64);
+                live.StageSyntheticPendingSignedForTest(plan, [(factors, 0, 0.5f), (tFactors, tErr, 0.5f)], processMs: 0.2);
+            }
+            else
+            {
+                live.PrimeLanes.Add(lane);
+                _ = live.EnqueueOrFinishSyntheticPrimeForTest(slot: 1, lane, factors, candidateErrors: 0, enqueuePending: true);
+            }
+
+            string cpPath = Path.Combine(tempDir.FullName, "checkpoint.json");
+            using (var writer = new CheckpointWriter(cpPath, 9))
+                writer.Save(new Checkpoint(options, 10, [[]], 50, Live: live), final: false);
+
+            Assert.Equal(1, live.Lifts);
+            Assert.Single(live.Attempted);
+            Assert.Single(live.PendingWorkerHits);
+            Assert.Equal(0, live.PendingWorkerHits.Peek().P);
+
+            using var restored = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(cpPath))!.Live!;
+            Assert.Equal(1, restored.Lifts);
+            Assert.Single(restored.Attempted);
+            int[]? recoveredProof = restored.TakeWorkerProof(rank + 1);
+            Assert.NotNull(recoveredProof);
+            Assert.True(Exact(recoveredProof!));
+            Assert.Null(restored.TakeWorkerProof(rank + 1));
+            Assert.Equal(1, restored.Lifts);
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// TryExchangeDeadJointWindowByTuckerCore excludes strictNonlinearMask from incoming outside products,
+    /// and TryPrepareJointJob preserves every surviving helper's locked axis by product ID across exchanges.
+    /// </summary>
+    [Fact]
+    public void TuckerCoreExchangeExcludesStrictNonlinearProductsAndPreservesSurvivingHelperAxes()
+    {
+        const int p = 7;
+        using (var doc48 = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/rank48.json"))))
+        {
+            static int ParseMod(string s, int mod)
+            {
+                int slash = s.IndexOf('/');
+                if (slash < 0)
+                    return Mod(int.Parse(s), mod);
+                int num = Mod(int.Parse(s.AsSpan(0, slash)), mod);
+                int den = Mod(int.Parse(s.AsSpan(slash + 1)), mod);
+                return num * Reciprocal(den, mod) % mod;
+            }
+
+            int[] base48 = doc48.RootElement.GetProperty("Terms").EnumerateArray()
+                .SelectMany(t => new[] { "U", "V", "W" }.SelectMany(a =>
+                    t.GetProperty(a).EnumerateArray().Select(s => ParseMod(s.GetString()!, p))))
+                .ToArray();
+
+            // (a) When {0, 1, 2} are damaged and product 2 is in strictNonlinearMask, product 2 is never swapped in:
+            int[] damaged3 = base48.ToArray();
+            for (int t = 0; t < 3; t++)
+            {
+                int pos = Array.FindIndex(damaged3, t * Width, 16, static v => v != 0);
+                damaged3[pos] = Math.Max(1, (damaged3[pos] + 1) % p);
+            }
+            for (int t = 3; t < 48; t++)
+            {
+                int[] dead = [0, 1, t];
+                if (LiveState.CheckJointWindow(damaged3, p, Array.ConvertAll(dead, static i => i * Width)) != LiveState.FlatVerdict.Dead)
+                    continue;
+                if (LiveState.TryExchangeDeadJointWindowByTuckerCore(damaged3, p, dead, 1UL << 2, new Random(99), out int[] swappedIds, out _))
+                    Assert.DoesNotContain(2, swappedIds);
+            }
+
+            // (b) When {0, 1, 3} are damaged and product 2 is in strictNonlinearMask, Tucker exchange swaps t -> 3
+            // while excluding masked product 2 and preserving surviving helper axes by product ID:
+            int[] damaged013 = base48.ToArray();
+            foreach (int t in new[] { 0, 1, 3 })
+            {
+                int pos = Array.FindIndex(damaged013, t * Width, 16, static v => v != 0);
+                damaged013[pos] = Math.Max(1, (damaged013[pos] + 1) % p);
+            }
+            int positiveSwaps = 0;
+            for (int t = 4; t < 48; t++)
+            {
+                int[] dead = [0, 1, t];
+                if (LiveState.CheckJointWindow(damaged013, p, Array.ConvertAll(dead, static i => i * Width)) != LiveState.FlatVerdict.Dead)
+                    continue;
+                if (LiveState.TryExchangeDeadJointWindowByTuckerCore(damaged013, p, dead, 1UL << 2, new Random(99), out int[] swappedIds, out _))
+                {
+                    Assert.DoesNotContain(2, swappedIds);
+                    Assert.Contains(3, swappedIds);
+                    int[] preserved = LiveDefect.PreserveStrictHelperAxesOnExchange(
+                        prevIds: dead, prevAxes: [2, 0, 1], nextIds: swappedIds, candidateAxes: [1, 1, 2], strictNonlinearMask: 1UL << 2);
+                    for (int i = 0; i < swappedIds.Length; i++)
+                    {
+                        if (swappedIds[i] == 0)
+                            Assert.Equal(2, preserved[i]);
+                        else if (swappedIds[i] == 1)
+                            Assert.Equal(0, preserved[i]);
+                    }
+                    positiveSwaps++;
+                }
+            }
+            Assert.True(positiveSwaps > 0);
+        }
+
+        // Exact reproduction on Rank 42 F_7 ExactBlockBest (seed 26, cutTurn 1):
+        using var controlsDoc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/checks/nonlinear-controls.json")));
+        var r42F7Json = controlsDoc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 42 && l.GetProperty("P").GetInt32() == 7 &&
+                l.TryGetProperty("ExactBlockBest", out var eb) && eb.GetArrayLength() == 42 * Width);
+        int[] baseX = r42F7Json.GetProperty("ExactBlockBest").Deserialize<int[]>()!;
+        int baseErr = CountFieldErrors(baseX, p);
+        var lane = new LiveState.PrimeLane
+        {
+            Rank = 42,
+            P = p,
+            Origin = "orbit/Split",
+            Best = baseX,
+            Current = baseX,
+            Errors = baseErr,
+            FeasibleBest = baseX,
+            FeasibleErrors = baseErr,
+        };
+
+        var probe = LiveDefect.ProbeStrictNonlinearJointWindowForTest(lane, seed: 26, cutTurn: 1);
+        Assert.True(probe.Alive);
+        Assert.NotEqual(0UL, probe.StrictNonlinearMask);
+
+        int[] ids = Array.ConvertAll(probe.Starts, static s => s / Width);
+        Assert.DoesNotContain(9, ids);
+        foreach (int id in ids)
+            Assert.Equal(0UL, probe.StrictNonlinearMask & (1UL << id));
+
+        // No single-coordinate pass-0 edit on any window column can break any witness cleared by the nonlinear step:
+        Assert.NotNull(probe.MultiBaseWitnesses);
+        int[] prepRes = FieldResidual(probe.X, p);
+        var clearedWits = probe.MultiBaseWitnesses!
+            .Where(w => Mod(w.Sum(c => c.Weight * prepRes[c.Cell]), p) == 0)
+            .ToArray();
+        Assert.NotEmpty(clearedWits);
+        int[] scratch = probe.X.ToArray();
+        for (int i = 0; i < ids.Length; i++)
+        {
+            for (int c = 0; c < 16; c++)
+            {
+                int pos = probe.Starts[i] + 16 * probe.Axes[i] + c;
+                int orig = scratch[pos];
+                for (int d = 1; d < p; d++)
+                {
+                    scratch[pos] = (orig + d) % p;
+                    int[] r = FieldResidual(scratch, p);
+                    foreach (var w in clearedWits)
+                        Assert.Equal(0, Mod(w.Sum(k => k.Weight * r[k.Cell]), p));
+                }
+                scratch[pos] = orig;
+            }
+        }
+
+        // Also test unperturbed turn = 13 so non-editable legs relative to baseX are verified directly:
+        var p13 = LiveDefect.ProbeStrictNonlinearJointWindowForTest(lane, seed: 1, cutTurn: 13);
+        Assert.True(p13.Alive);
+        Assert.False(p13.Perturb);
+        if (p13.StrictNonlinearMask != 0UL && !p13.ExactSeededFirstPassViable)
+        {
+            int[] ids13 = Array.ConvertAll(p13.Starts, static s => s / Width);
+            foreach (int id in ids13)
+                Assert.Equal(0UL, p13.StrictNonlinearMask & (1UL << id));
+            for (int i = 0; i < ids13.Length; i++)
+            {
+                for (int a = 0; a < 3; a++)
+                {
+                    if (a == p13.Axes[i])
+                        continue;
+                    int off = p13.Starts[i] + 16 * a;
+                    Assert.True(baseX.AsSpan(off, 16).SequenceEqual(p13.X.AsSpan(off, 16)),
+                        $"Helper product {ids13[i]} had non-editable axis {a} mutated while pass-0 free axis is {p13.Axes[i]}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Staged Prime batches reserve PendingBurst visits across consecutive StagePrimeBatch calls and revalidate
+    /// both Burst/FinishBurst flags and stale Current inputs before launch.
+    /// </summary>
+    [Fact]
+    public void PrimeBatchStagingReservesBurstVisitsAndRevalidatesStaleBurstBeforeLaunch()
+    {
+        // Case 1: 15 lanes per rank (105 total), one R46 lane with PendingBurst = 1 -> Stage 2 diverts to idle lanes.
+        {
+            using var state = new LiveState();
+            state.Allocation.Skip47 = true;
+            for (int r = 40; r <= 46; r++)
+            {
+                for (int i = 0; i < 15; i++)
+                {
+                    int[] terms = LiveState.TraceStart(r, 7, new Random(i + r * 100), true);
+                    state.PrimeLanes.Add(new LiveState.PrimeLane
+                    {
+                        Rank = r,
+                        P = 7,
+                        Origin = $"control/{i}",
+                        Best = terms,
+                        Current = terms,
+                        Errors = CountFieldErrors(terms, 7),
+                        Visits = 0,
+                        BaselinePrimeVisits = 0,
+                    });
+                }
+            }
+            var burst = state.PrimeLanes.First(l => l.Rank == 46);
+            burst.PendingBurst = 1;
+            burst.Visits = 10;
+            burst.BaselinePrimeVisits = 8;
+
+            state.StagePrimeBatch(slot: 1, rank: 46, seed: 153, batchCount: 16, trials: 64, maxDepth: 2);
+            state.StagePrimeBatch(slot: 1, rank: 46, seed: 154, batchCount: 16, trials: 64, maxDepth: 2);
+
+            var stage1 = state.DequeueAndValidateStagedPrimeForTest(slot: 1);
+            var hit1 = stage1.Single(s => ReferenceEquals(s.Lane, burst));
+            Assert.True(hit1.Burst);
+            Assert.True(hit1.FinishBurst);
+            Assert.Equal(10, hit1.Visit);
+
+            burst.PendingBurst--;
+            burst.Visits++;
+            burst.Current = LiveState.TraceStart(46, 7, new Random(99), true);
+
+            var stage2 = state.DequeueAndValidateStagedPrimeForTest(slot: 1);
+            Assert.DoesNotContain(stage2, s => ReferenceEquals(s.Lane, burst));
+        }
+
+        // Case 2: Single lane forced into two staged batches at PendingBurst = 1 (Stage 2 avoids double FinishBurst
+        // and anchors cleanly without stale continuation), and at PendingBurst = 2 where external drain drops
+        // PendingBurst to 0 before Stage 2 launches (pre-launch validation clears Burst/FinishBurst and refreshes Input).
+        {
+            using var state = new LiveState();
+            state.Allocation.Skip47 = true;
+            int[] x0 = LiveState.TraceStart(46, 7, new Random(17), true);
+            var onlyLane = new LiveState.PrimeLane
+            {
+                Rank = 46,
+                P = 7,
+                Origin = "control/only",
+                Best = x0,
+                Current = x0,
+                Errors = CountFieldErrors(x0, 7),
+                PendingBurst = 1,
+                Visits = 10,
+                BaselinePrimeVisits = 8,
+            };
+            state.PrimeLanes.Add(onlyLane);
+
+            state.StagePrimeBatch(slot: 1, rank: 46, seed: 153, batchCount: 1, trials: 64, maxDepth: 2);
+            state.StagePrimeBatch(slot: 1, rank: 46, seed: 154, batchCount: 1, trials: 64, maxDepth: 2);
+
+            var s1 = state.DequeueAndValidateStagedPrimeForTest(slot: 1)[0];
+            Assert.True(s1.Burst);
+            Assert.True(s1.FinishBurst);
+            Assert.Equal(10, s1.Visit);
+
+            int[] x1 = LiveState.TraceStart(46, 7, new Random(99), true);
+            onlyLane.PendingBurst = 0;
+            onlyLane.Visits = 11;
+            onlyLane.Current = x1;
+
+            var s2 = state.DequeueAndValidateStagedPrimeForTest(slot: 1)[0];
+            Assert.False(s2.Burst);
+            Assert.False(s2.FinishBurst);
+            Assert.Equal(11, s2.Visit);
+
+            // Now stage with PendingBurst = 2 so Stage 2 is planned as Burst = true, FinishBurst = true,
+            // then simulate PendingBurst reaching 0 and Current moving to x2 before Stage 2 launches:
+            onlyLane.PendingBurst = 2;
+            state.StagePrimeBatch(slot: 1, rank: 46, seed: 155, batchCount: 1, trials: 64, maxDepth: 2);
+            state.StagePrimeBatch(slot: 1, rank: 46, seed: 156, batchCount: 1, trials: 64, maxDepth: 2);
+            _ = state.DequeueAndValidateStagedPrimeForTest(slot: 1);
+
+            int[] x2 = LiveState.TraceStart(46, 7, new Random(123), true);
+            onlyLane.PendingBurst = 0;
+            onlyLane.Visits = 13;
+            onlyLane.Current = x2;
+
+            var s2Revalidated = state.DequeueAndValidateStagedPrimeForTest(slot: 1)[0];
+            Assert.False(s2Revalidated.Burst);
+            Assert.False(s2Revalidated.FinishBurst);
+            Assert.Same(x2, s2Revalidated.Input);
+        }
+    }
+
+    /// <summary>
+    /// Live CleanBest promotion evaluates newly eligible Pareto/champion records for CleanAlt identically to
+    /// checkpoint restoration, and background Prime slot gating reconsiders post-promotion CleanAlt eligibility at commit.
+    /// </summary>
+    [Fact]
+    public void CleanArchivePromotionAndBackgroundPrimeCommitMatchDirectAndRestoredSelection()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/clean_lower40_45.json")));
+        int[] d = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 46 && l.GetProperty("P").GetInt32() == 7)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+
+        static int[] Rescale(int[] x, int index)
+        {
+            int[] y = x.ToArray();
+            for (int i = 0; i < 32; i++)
+                y[48 * index + i] = x[48 * index + i] * (i < 16 ? 2 : 4) % 7;
+            return y;
+        }
+
+        int[] a = Rescale(d, 13);
+        int[] b = Rescale(a, 7);
+        int[] c = d.ToArray();
+        Array.Copy(d, 48, c, 0, 9 * 48);
+        Array.Copy(d, 0, c, 9 * 48, 48);
+        c[1] = 2;
+
+        LiveState.PrimeLane CreateLane() => new()
+        {
+            Rank = 46,
+            P = 7,
+            Best = d,
+            Current = d,
+            Errors = CountFieldErrors(d, 7),
+        };
+        static void Offer(LiveState.PrimeLane l, int[] x) =>
+            LiveState.UpdateFeasibleChampions(l, x, CountFieldErrors(x, 7), out _, allowCrossPrimeTransfer: false);
+
+        // Part 1: Live promotion A -> D must immediately select 39-error Pareto point B for CleanAlt over 55-error C.
+        var promoLane = CreateLane();
+        foreach (int[] f in new[] { a, b, c, d })
+            Offer(promoLane, f);
+        Assert.True(promoLane.CleanBest.AsSpan().SequenceEqual(d));
+        Assert.Equal(CountFieldErrors(b, 7), promoLane.CleanAltErrors);
+        Assert.True(promoLane.CleanAlt.AsSpan().SequenceEqual(b));
+
+        int[] liveAlt = promoLane.CleanAlt.ToArray();
+        LiveState.RevalidateCleanAlt(promoLane);
+        Assert.True(promoLane.CleanAlt.AsSpan().SequenceEqual(liveAlt));
+
+        // Part 2: Background ProcessPrimeSlots skips BuildPrecomputedCleanInfo when Y is at Hamming distance 14 < 24
+        // from A, and FinishPrimeBatch reconsiders Y after intervening promotion to D (distance 25 >= 24) and admits Y.
+        using var state = new LiveState();
+        state.Allocation.Skip47 = true;
+        var bgLane = CreateLane();
+        state.PrimeLanes.Add(bgLane);
+        int[] s = a.ToArray();
+        s[46] = 1;
+        int[] y = b.ToArray();
+        y[0] = 1;
+        int yErr = CountFieldErrors(y, 7);
+        Offer(bgLane, a);
+        Offer(bgLane, s);
+
+        int[] yRes = FieldResidual(y, 7);
+        var ySub = LiveState.Evaluate216(y, 7, null, yRes);
+        Assert.False(LiveState.MayEnterProtectedCleanArchive(bgLane, y, yErr, yRes, in ySub));
+        Assert.False(LiveState.MayImproveAnyChampionOrPareto(bgLane, in ySub, yErr));
+
+        // Construct a higher-error FullFeasible axis-0 parent startX so PostProcessModeSystemTop descends startX -> y.
+        int[] startX = y.ToArray();
+        bool foundStart = false;
+        for (int t = 0; t < 46 && !foundStart; t++)
+        {
+            for (int f = 0; f < 16 && !foundStart; f++)
+            {
+                int pos = Width * t + f;
+                int orig = startX[pos];
+                for (int dv = 1; dv < 7; dv++)
+                {
+                    startX[pos] = (orig + dv) % 7;
+                    if (CountFieldErrors(startX, 7) > yErr && LiveState.FullFeasible(startX, 7))
+                    {
+                        foundStart = true;
+                        break;
+                    }
+                }
+                if (!foundStart)
+                    startX[pos] = orig;
+            }
+        }
+        Assert.True(foundStart);
+
+        bool skippedPrecompute = state.ProbeBackgroundPrimeSlotThenCommitForTest(
+            bgLane, startX: startX, candidateY: y, beforeCommit: () => Offer(bgLane, d));
+        Assert.True(skippedPrecompute);
+        Assert.Equal(yErr, bgLane.CleanAltErrors);
+        Assert.True(bgLane.CleanAlt.AsSpan().SequenceEqual(y));
+    }
+
+    /// <summary>
+    /// Cross-flattening nullspace pair enumeration visits 100% of LeftRowMask x RightColMask cells across every
+    /// bottleneck mode of all shipped frontier fixtures (including R40 F11 = 936, R41 F7 = 1056, R45 F13 = 1312).
+    /// </summary>
+    [Fact]
+    public void CrossFlatteningNullspaceEnumerationTraversesEveryCellAcrossAllFrontierFixtures()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(FindRepoPath("fixtures/field/lower_frontier40_46.json")));
+        int checkedBottlenecks = 0;
+        foreach (var lane in doc.RootElement.GetProperty("FrontierLanes").EnumerateArray())
+        {
+            int p = lane.GetProperty("P").GetInt32();
+            foreach (string prop in new[] { "CleanBest", "FeasibleBest", "ExactBlockBest" })
+            {
+                if (!lane.TryGetProperty(prop, out var xJson) || xJson.ValueKind != JsonValueKind.Array || xJson.GetArrayLength() == 0)
+                    continue;
+                int[] x = xJson.Deserialize<int[]>()!;
+                int[] res = FieldResidual(x, p);
+                int[] rk = new int[3];
+                ulong[] left = new ulong[3], right = new ulong[3];
+                LiveState.ComputeCrossFlatteningNullspaceMasks(x, p, res, rk, left, right);
+                int minRk = rk.Min();
+                for (int a = 0; a < 3; a++)
+                {
+                    if (rk[a] == 64 || rk[a] != minRk)
+                        continue;
+                    int rows = System.Numerics.BitOperations.PopCount(left[a]);
+                    int cols = System.Numerics.BitOperations.PopCount(right[a]);
+                    Assert.True(rows > 0 && cols > 0);
+                    var visited = new HashSet<(int, int)>(rows * cols);
+                    for (int s = 0; s < rows * cols; s++)
+                        visited.Add((s % rows, (s / rows + (s % rows) * 7) % cols));
+                    Assert.Equal(rows * cols, visited.Count);
+                    checkedBottlenecks++;
+                }
+            }
+        }
+        Assert.True(checkedBottlenecks >= 20);
+    }
+
+    /// <summary>
+    /// Checkpoint drainage via CollectPrimeWorkers(finish: true, drainBackgroundCpu: false) flushes pendingPrime
+    /// rewards into Allocation.Signal[7] and Allocation.LifetimeReward[7] identically to normal scheduling.
+    /// </summary>
+    [Fact]
+    public void CheckpointDrainageFlushesPendingPrimeRewardsIdenticallyToNormalScheduling()
+    {
+        int[] x = LiveState.TraceStart(46, 13, new Random(73), true);
+        int errors = CountFieldErrors(x, 13);
+
+        double RunArm(bool viaCheckpointDrain)
+        {
+            using var state = new LiveState();
+            var lane = new LiveState.PrimeLane { Rank = 46, P = 13, Current = x, Errors = 4097 };
+            state.PrimeLanes.Add(lane);
+            if (viaCheckpointDrain)
+            {
+                _ = state.EnqueueOrFinishSyntheticPrimeForTest(slot: 1, lane, x, errors, enqueuePending: true);
+                state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
+            }
+            else
+            {
+                var (_, ms, rew) = state.EnqueueOrFinishSyntheticPrimeForTest(slot: 1, lane, x, errors, enqueuePending: false);
+                state.Allocation.Charge(7, ms, ms, rew);
+            }
+            Assert.Equal(errors, lane.Errors);
+            Assert.Equal(1, lane.Gains);
+            Assert.Equal(state.Allocation.LifetimeReward[7], state.Allocation.Signal[7], precision: 12);
+            return state.Allocation.LifetimeReward[7];
+        }
+
+        double normalReward = RunArm(viaCheckpointDrain: false);
+        double drainedReward = RunArm(viaCheckpointDrain: true);
+        Assert.True(normalReward > 3.5);
+        Assert.Equal(normalReward, drainedReward, precision: 12);
+    }
+
     /// <summary>
     /// HomogeneousQuotient.ReduceSparseColumn and ScoreRemainder agree identically with full Check reductions,
     /// and the full-cokernel minimum-spill second-leg solver keeps CleanBest cokernel violations below parent NormalWeight.

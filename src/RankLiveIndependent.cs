@@ -157,7 +157,8 @@ internal static partial class RankGpu
         //                    preventing two-deep pipeline reservation from flattening merit across small-lane ranks (R41..R45).
         private PrimeLane ChooseLowerPrimeFast(int maxRank, ReadOnlySpan<bool> pickedMask, ReadOnlySpan<bool> inFlightMask,
             ReadOnlySpan<long> baseRankSessionVisits, ref long simDispatches,
-            Span<int> simRankOffsets, Span<int> wave, ReadOnlySpan<int> issued)
+            Span<int> simRankOffsets, Span<int> wave, ReadOnlySpan<int> issued,
+            ReadOnlySpan<int> stagedVisits = default, ReadOnlySpan<int> stagedBursts = default)
         {
             var lower = cachedLowerPrimeLanes!;
             int maxIdx = Math.Clamp(Math.Min(maxRank, 46) - 40, 0, 6);
@@ -199,7 +200,7 @@ internal static partial class RankGpu
             rankSessionTurn += baseRankSessionVisits[rIdx];
             long mode = rankSessionTurn & 3;
 
-            PrimeLane? best = SelectBestInRankBucket(lower[rIdx], mode, pickedMask, inFlightMask);
+            PrimeLane? best = SelectBestInRankBucket(lower[rIdx], mode, pickedMask, inFlightMask, stagedVisits, stagedBursts);
             if (best != null)
                 return best;
 
@@ -207,14 +208,15 @@ internal static partial class RankGpu
             {
                 if (ri == rIdx)
                     continue;
-                var candidate = SelectBestInRankBucket(lower[ri], mode, pickedMask, inFlightMask);
+                var candidate = SelectBestInRankBucket(lower[ri], mode, pickedMask, inFlightMask, stagedVisits, stagedBursts);
                 if (candidate != null)
                     return candidate;
             }
             throw new InvalidOperationException("No distinct lower-rank field lane");
 
             static PrimeLane? SelectBestInRankBucket(PrimeLane[] bucket, long turnMode,
-                ReadOnlySpan<bool> picked, ReadOnlySpan<bool> inFlight)
+                ReadOnlySpan<bool> picked, ReadOnlySpan<bool> inFlight,
+                ReadOnlySpan<int> stVisits, ReadOnlySpan<int> stBursts)
             {
                 PrimeLane? chosen = null;
                 (int K0, int K1, int K2, long K3, int K4, int K5, long K6) bestKey = default;
@@ -225,20 +227,23 @@ internal static partial class RankGpu
                     if ((uint)idx < (uint)picked.Length && picked[idx])
                         continue;
                     int busy = (uint)idx < (uint)inFlight.Length && inFlight[idx] ? 1 : 0;
-                    int notBurst = l.PendingBurst > 0 ? 0 : 1;
-                    long sessVis = l.SessionPrimeVisits;
-                    int visitedFlag = l.Visits == 0 ? 0 : 1;
+                    int stVis = (uint)idx < (uint)stVisits.Length ? stVisits[idx] : 0;
+                    int stBurst = (uint)idx < (uint)stBursts.Length ? stBursts[idx] : 0;
+                    int notBurst = l.PendingBurst - stBurst > 0 ? 0 : 1;
+                    long sessVis = l.SessionPrimeVisits + stVis;
+                    long effVis = l.Visits + stVis;
+                    int visitedFlag = effVis == 0 ? 0 : 1;
                     (int K0, int K1, int K2, long K3, int K4, int K5, long K6) key;
 
                     if (turnMode == 0)
                     {
-                        key = (busy, notBurst, 0, sessVis, visitedFlag, l.FeasibleErrors, l.Visits);
+                        key = (busy, notBurst, 0, sessVis, visitedFlag, l.FeasibleErrors, effVis);
                     }
                     else if (turnMode == 1)
                     {
                         int notClean = l.HasActiveProtectedClean ? 0 : 1;
                         int cleanScore = l.HasActiveProtectedClean ? l.CleanBestErrors : l.FeasibleErrors;
-                        key = (busy, notBurst, notClean, sessVis, 0, cleanScore, l.Visits);
+                        key = (busy, notBurst, notClean, sessVis, 0, cleanScore, effVis);
                     }
                     else
                     {
@@ -255,7 +260,7 @@ internal static partial class RankGpu
                         // Soft virtual-visit penalty (+16 visits) prefers idle lanes when merit is close,
                         // without blocking high-weight frontier leaders behind two-deep pipeline reservation.
                         long meritRatio = unvisitedTurn ? 0L : (sessVis + (busy != 0 ? 16L : 0L)) / weight;
-                        key = (notBurst, tier, subBusy, meritRatio, visitedFlag, l.FeasibleErrors, unvisitedTurn ? l.Visits : sessVis);
+                        key = (notBurst, tier, subBusy, meritRatio, visitedFlag, l.FeasibleErrors, unvisitedTurn ? effVis : sessVis);
                     }
 
                     if (chosen == null || key.CompareTo(bestKey) < 0)
@@ -270,7 +275,8 @@ internal static partial class RankGpu
 
         private PrimeLane ChoosePrimeAt(int rank, HashSet<PrimeLane>? exclude, ref long simDispatches,
             HashSet<PrimeLane>? inFlightLanes = null, Span<int> simRankOffsets = default,
-            Span<int> wave = default, ReadOnlySpan<int> issued = default)
+            Span<int> wave = default, ReadOnlySpan<int> issued = default,
+            ReadOnlySpan<int> stagedVisits = default, ReadOnlySpan<int> stagedBursts = default)
         {
             if (Skip47)
             {
@@ -300,13 +306,30 @@ internal static partial class RankGpu
                         s += arr[i].SessionPrimeVisits;
                     baseSums[ri] = s;
                 }
-                return ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseSums, ref simDispatches, simRankOffsets, wave, issued);
+                return ChooseLowerPrimeFast(rank, pickedMask, inFlightMask, baseSums, ref simDispatches, simRankOffsets, wave, issued,
+                    stagedVisits, stagedBursts);
             }
-            var urgent = PrimeLanes.Where(l => (exclude == null || !exclude.Contains(l)) &&
-                l.PendingBurst > 0 && l.Rank <= rank && (rank - l.Rank) % 2 == 0)
-                .OrderBy(l => l.Errors).ThenBy(l => l.Visits).FirstOrDefault();
-            if (urgent != null)
-                return urgent;
+            PrimeLane? bestUrgent = null;
+            (int Errors, long Visits) bestUrgentKey = default;
+            for (int i = 0; i < PrimeLanes.Count; i++)
+            {
+                var l = PrimeLanes[i];
+                if ((exclude != null && exclude.Contains(l)) || l.Rank > rank || (rank - l.Rank) % 2 != 0)
+                    continue;
+                int lIdx = l.CachedLaneIndex;
+                int stBurst = (uint)lIdx < (uint)stagedBursts.Length ? stagedBursts[lIdx] : 0;
+                if (l.PendingBurst - stBurst <= 0)
+                    continue;
+                int stVis = (uint)lIdx < (uint)stagedVisits.Length ? stagedVisits[lIdx] : 0;
+                var uKey = (l.Errors, l.Visits + stVis);
+                if (bestUrgent == null || uKey.CompareTo(bestUrgentKey) < 0)
+                {
+                    bestUrgent = l;
+                    bestUrgentKey = uKey;
+                }
+            }
+            if (bestUrgent != null)
+                return bestUrgent;
             // Retire stagnant donors from the fast rotation. A periodic
             // revisit reseeds their trajectory without losing any record.
             long turn = simDispatches++;
@@ -399,7 +422,7 @@ internal static partial class RankGpu
             int p = lane.P;
             lane.KernelMs += ms;
             if (errors == 0)
-                return (Lift(CompactHit(x), p, 48), 4);
+                return (Lift(CompactHit(x), p, liveLiftCeiling), 4);
             if (!HasProducts(x))
                 return (null, 0);
             lane.Current = x;
@@ -596,7 +619,7 @@ internal static partial class RankGpu
             var (hit, reward) = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results);
             pendingSignedReward += reward;
             if (hit != null)
-                deferredProofs.Enqueue(hit);
+                PendingWorkerHits.Enqueue(new(0, hit));
         }
 
         private (int[]? Hit, double Reward) CommitSignedBatchResults(SignedBatchPlan plan, (int[] X, int Errors, float Ms)[] solved)
@@ -626,7 +649,7 @@ internal static partial class RankGpu
                     lane.KernelMs += ms;
                     if (errors == 0)
                     {
-                        hit ??= Lift(CompactHit(x), lane.P, 48);
+                        hit ??= Lift(CompactHit(x), lane.P, liveLiftCeiling);
                         totalReward += 4;
                         continue;
                     }

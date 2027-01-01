@@ -204,9 +204,10 @@ internal static partial class RankGpu
             InlineBuf64<int> outScores = default;
             int outCount = 0;
             InlineBuf16<int> vec = default;
+            ulong blockedOutMask = mask | strictNonlinearMask;
             for (int t = 0; t < n; t++)
             {
-                if (((mask >> t) & 1UL) != 0)
+                if (((blockedOutMask >> t) & 1UL) != 0)
                     continue;
                 int legsInSpan = 0;
                 for (int a = 0; a < 3; a++)

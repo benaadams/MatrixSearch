@@ -208,10 +208,11 @@ internal static partial class RankGpu
                         {
                             int[] cRes = buf.ComputeResidual(s, y, p);
                             var cSub = Evaluate216(y, p, slotBasis, cRes);
-                            if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0 &&
-                                MayEnterProtectedCleanArchive(lane, y, err, cRes, in cSub))
+                            if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0)
                             {
-                                var cInfo = BuildPrecomputedCleanInfo(lane, y, p, err, cRes, in cSub);
+                                PrecomputedCleanInfo? cInfo = MayEnterProtectedCleanArchive(lane, y, err, cRes, in cSub)
+                                    ? BuildPrecomputedCleanInfo(lane, y, p, err, cRes, in cSub)
+                                    : null;
                                 outputs[s] = (y, cRes, err, abs, true, null, null, 0, cSub, cInfo);
                                 return;
                             }
@@ -228,18 +229,16 @@ internal static partial class RankGpu
                 int[] res = buf.ComputeResidual(s, y, p);
                 var sub216 = Evaluate216(y, p, slotBasis, res);
                 bool isFourLawClean = sub216.DeficientBlocks == 0 && sub216.SpanDeficientBlocks == 0 &&
-                    sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0 &&
-                    MayEnterProtectedCleanArchive(lane, y, err, res, in sub216);
-                PrecomputedCleanInfo? cleanInfo = isFourLawClean
+                    sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0;
+                PrecomputedCleanInfo? cleanInfo = isFourLawClean && MayEnterProtectedCleanArchive(lane, y, err, res, in sub216)
                     ? BuildPrecomputedCleanInfo(lane, y, p, err, res, in sub216)
                     : null;
                 if (!MayImproveAnyChampionOrPareto(lane, in sub216, err))
                 {
-                    // Protected Clean Archive updates need only sub216 and res; skip 64x64 cross-flattening
-                    // and 256x2R replacement-bound eliminations on non-champion clean plateau steps.
-                    outputs[s] = isFourLawClean
-                        ? (y, res, err, abs, true, null, null, 0, sub216, cleanInfo)
-                        : (y, null, err, abs, false, null, null, 0, null, null);
+                    // Skip background CrossFlatteningRanks, ReplacementBounds, and BuildPrecomputedCleanInfo
+                    // when currently gated out, while retaining (y, res, sub216) with feas = true so commit
+                    // reconsiders archive and champion eligibility if an intervening promotion moved the lane.
+                    outputs[s] = (y, res, err, abs, true, null, null, 0, sub216, cleanInfo);
                     return;
                 }
                 int[] cfRanks = CrossFlatteningRanks(y, p, res);
@@ -305,7 +304,7 @@ internal static partial class RankGpu
                 if (errors == 0)
                 {
                     lane.Current = lane.Best;
-                    hit ??= Lift(CompactHit(y), p, 48);
+                    hit ??= Lift(CompactHit(y), p, liveLiftCeiling);
                     totalReward += 4;
                     continue;
                 }
@@ -398,6 +397,75 @@ internal static partial class RankGpu
             }
             primeBuffers.Enqueue(pending.Buffers);
             return (hit, pending.BatchMs, totalReward);
+        }
+
+        internal (int[]? DirectHit, double DirectMs, double DirectReward) EnqueueOrFinishSyntheticPrimeForTest(
+            int slot, PrimeLane lane, int[] candidate, int candidateErrors, bool enqueuePending)
+        {
+            var plan = PlanPrimeJobsReadOnly(lane.Rank, seed: 1, batchCount: 1, trials: 64, slot: slot);
+            var prepared = BuildPreparedPrimeBatch(plan);
+            var buf = RentPrimeBuffers();
+            var pending = new PrimePending(prepared, buf, batchMs: 1.0f)
+            {
+                Results = [(candidate, null, candidateErrors, 0, false, null, null, 0, null, null)],
+                Work = Task.CompletedTask,
+            };
+            if (enqueuePending)
+            {
+                pendingPrime[slot].Enqueue(pending);
+                return (null, 1.0, 0);
+            }
+            return FinishPrimeBatch(pending);
+        }
+
+        internal bool ProbeBackgroundPrimeSlotThenCommitForTest(
+            PrimeLane lane, int[] startX, int[] candidateY, Action beforeCommit)
+        {
+            int rank = lane.Rank, p = lane.P, axis = 0;
+            var prep = PrepareModeSystem(startX, p, axis, seed: 17, trials: 64, inputKnownFeasible: true);
+            int keep = prep.Keep;
+            var sl = new PrimeSlotPlan(
+                lane, startX, startX, lane.BaselineSupport, lane.BasisInv,
+                Axis: axis, StepSeed: 17, Visit: lane.Visits,
+                Burst: false, FinishBurst: false, FreshReseed: false, NextReseeds: lane.Reseeds,
+                UseAnchor: true, PerturbAnchor: false, AnchorKnownFeasible: true,
+                CleanGuard: false, FloorGuard: false, FloorGuardMinRank: 0,
+                AtCrossFloor: false, CrossFloorTargetMinRank: 0, IsContinuation: false,
+                ExpectedGeneration: lane.CurrentGeneration);
+            var plan = new PrimeBatchPlan(rank, 17, 64, PrimeDispatches, PrimeDispatches + 1, [sl]);
+            var prepared = new PreparedPrimeBatch(plan, [startX], [prep], prep.Rank + 1, prep.Terms.Length);
+            var buf = RentPrimeBuffers();
+            PrimeTopBuffers.Ensure(ref buf.TopCounts, 16);
+            PrimeTopBuffers.Ensure(ref buf.TopScores, 16 * keep);
+            PrimeTopBuffers.Ensure(ref buf.TopDelta, 16 * keep * rank);
+            PrimeTopBuffers.Ensure(ref buf.DeltaStarts, 1);
+            buf.DeltaStarts[0] = 0;
+            Array.Fill(buf.TopScores, int.MaxValue, 0, 16 * keep);
+
+            int[] candScores = new int[16];
+            byte[] candRhs = new byte[4096];
+            FieldResidualBytesForAxis(candidateY, p, axis, candRhs, candScores);
+            for (int f = 0; f < 16; f++)
+            {
+                buf.TopCounts[f] = 1;
+                buf.TopScores[f * keep] = candScores[f];
+                int dOff = f * keep * rank;
+                for (int t = 0; t < rank; t++)
+                {
+                    int pos = Width * t + 16 * axis + f;
+                    buf.TopDelta[dOff + t] = (byte)Mod(candidateY[pos] - startX[pos], p);
+                }
+            }
+
+            var pending = new PrimePending(prepared, buf, batchMs: 1.0f)
+            {
+                Results = new (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[1],
+            };
+            ProcessPrimeSlots(pending);
+            bool skippedBackgroundPrecompute = pending.Results[0].CleanInfo == null;
+            beforeCommit();
+            _ = FinishPrimeBatch(pending);
+            return skippedBackgroundPrecompute;
         }
     }
 }
