@@ -159,6 +159,7 @@ internal static partial class RankGpu
             if (ReferenceEquals(laneCand, rawCand))
             {
                 laneErr = rawErrors;
+                laneRes = st.Residual?.For(rawCand, st.P);
             }
             else
             {
@@ -173,13 +174,19 @@ internal static partial class RankGpu
             int maxCeil = Math.Max(LiveState.CleanErrorCeiling(st.ParentRank), feasCeil);
             bool hasFeasBest = st.PrimeLane.FeasibleBest.Length == st.ParentRank * Width;
             if (hasFeasBest && laneErr > prevFeasErr && laneErr > maxCeil)
+            {
+                state.Shortlist?.Offer(fromGpuPass, "ceiling");
                 return;
+            }
             if (hasFeasBest && laneErr > prevFeasErr && laneErr > feasCeil)
             {
                 // Above feasCeil only Protected Clean Archive (0/0/0/0) can accept; fast-gate before full Evaluate216.
                 LiveState.Evaluate216FastGate(laneCand, st.P, st.PrimeLane.BasisInv, out int dFast, out int sFast);
                 if (dFast != 0 || sFast != 0)
+                {
+                    state.Shortlist?.Offer(fromGpuPass, "clean-gate");
                     return;
+                }
             }
             laneRes ??= FieldResidual(laneCand, st.P);
             long evalStart = Phases.Mark();
@@ -189,6 +196,7 @@ internal static partial class RankGpu
             LiveState.AcceptJointFeasible(st.PrimeLane, laneCand, laneErr, out bool anyRecord, residual: laneRes,
                 precheckedFeasible: true, precomputedSub216: candSub);
             Phases.Named("joint.acceptFeasible", acceptStart);
+            state.Shortlist?.Offer(fromGpuPass, anyRecord ? "retained" : "no-record");
             if (!anyRecord)
                 return;
 

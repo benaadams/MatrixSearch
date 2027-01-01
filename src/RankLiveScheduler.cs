@@ -264,6 +264,8 @@ internal static partial class RankGpu
             Visits[slot]++;
             double circuitMs = !Skip47 && verified == null && (engine == 0 || (round & 63) == 0)
                 ? GraphStep(round) : 0;
+            if (engine == 9 && !DisableJointOverlap)
+                CollectReadyPrimeForJoint(targetCeiling);
             var hit = Collect(slot, round, fresh, false, ceiling: targetCeiling);
             if (hit != null)
             {

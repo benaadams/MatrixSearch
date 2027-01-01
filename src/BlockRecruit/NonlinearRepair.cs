@@ -144,7 +144,7 @@ internal static partial class RankGpu
             out int beforeHelperWitnessesCleared, out int witnessesCleared, out bool stillObstructed,
             out (int Cell, int Weight)[][] baseWitnesses, out NonlinearRepairOutcome outcome,
             out NonlinearCoverageMetrics coverageMetrics, out bool enforcedSingleLegHelpers,
-            bool strictSingleLegHelpers = true, bool allowPartialCover = false)
+            bool strictSingleLegHelpers = true, bool allowPartialCover = false, ShortlistTrace? trace = null)
         {
             escapedX = baseX;
             nonlinearMask = 0;
@@ -175,7 +175,7 @@ internal static partial class RankGpu
 
             int[] res = FieldResidual(baseX, p);
             int initErr = res.Length - res.AsSpan().Count(0);
-            var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res);
+            var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res, retainReduction: true);
             int m = mw.Witnesses.Length;
             baseWitnesses = mw.Witnesses;
             if (mw.NormalWeight == 0 || m == 0)
@@ -421,6 +421,13 @@ internal static partial class RankGpu
             }
 
             // Leave trial generation and feedback cuts driven by the original score.
+            if (trace != null)
+            {
+                trace.Incumbent = winner.Score;
+                trace.Alternate = alternate?.Score;
+                if (!trace.UseAlternate)
+                    alternate = null;
+            }
             if (alternate is { } selected)
             {
                 winner = selected;

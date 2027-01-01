@@ -11,7 +11,7 @@ internal static partial class LiveRepair
     // Slice lanes run one solver thread each. Coupled solves reuse the same budget.
     internal static int ComputeWorkerLimit(int processors, string? setting)
     {
-        int requested = int.TryParse(setting, out int n) && n is >= 1 and <= 4 ? n : processors / 8;
+        int requested = int.TryParse(setting, out int n) && n is >= 1 and <= 4 ? n : processors / 16;
         return Math.Clamp(requested, 1, Math.Min(4, processors));
     }
 

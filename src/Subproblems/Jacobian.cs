@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 
 internal static partial class RankGpu
@@ -29,9 +30,28 @@ internal static partial class RankGpu
             (int Cell, int Weight)[][] Witnesses,
             (int Cell, int Weight)[][]? HomogeneousGuards = null)
         {
-            // Keep the sparse/dense rows reusable without pinning every elimination in the witness cache.
-            internal WeakReference<HomogeneousQuotient>? Reduction { get; init; }
+            // Truncated profiles share the same slot. A witness-only request leaves the target empty.
+            internal WeakReference<HomogeneousQuotient?>? Reduction { get; } = NormalWeight == 0 ? null : new(null);
         }
+
+        private sealed class JacobianCounters
+        {
+            internal long WitnessHits, WitnessBuilds, ReductionHits, ReductionRebuilds, CopiedBytes, DeferredBytes;
+        }
+
+        private static readonly ConcurrentDictionary<string, JacobianCounters> JacobianByCaller = new();
+        private static JacobianCounters CountersForJacobian(string caller) =>
+            JacobianByCaller.GetOrAdd(caller, static _ => new());
+
+        // Process-local. Byte counts cover the payload of the pivot arrays and parent remainder.
+        internal readonly record struct JacobianActivity(long WitnessHits, long WitnessBuilds,
+            long ReductionHits, long ReductionRebuilds, long CopiedBytes, long DeferredBytes);
+
+        internal static Dictionary<string, JacobianActivity> JacobianStats => JacobianByCaller.ToDictionary(
+            pair => pair.Key, pair => new JacobianActivity(
+                Volatile.Read(ref pair.Value.WitnessHits), Volatile.Read(ref pair.Value.WitnessBuilds),
+                Volatile.Read(ref pair.Value.ReductionHits), Volatile.Read(ref pair.Value.ReductionRebuilds),
+                Volatile.Read(ref pair.Value.CopiedBytes), Volatile.Read(ref pair.Value.DeferredBytes)));
 
         private static readonly ConditionalWeakTable<int[], JacobianWitnessProfile> ArrayWitnessCache = new();
         private static readonly ConditionalWeakTable<int[], MultiWitnessProfile> ArrayMultiWitnessCache = new();
@@ -39,12 +59,16 @@ internal static partial class RankGpu
         private static readonly Dictionary<ulong, JacobianWitnessProfile> HashWitnessCache = new(256);
         private static readonly Dictionary<ulong, MultiWitnessProfile> HashMultiWitnessCache = new(256);
 
-        internal static JacobianWitnessProfile GetJacobianObstructionWitness(int[] x, int p, int[]? precomputedResidual = null)
+        internal static JacobianWitnessProfile GetJacobianObstructionWitness(int[] x, int p, int[]? precomputedResidual = null,
+            [CallerMemberName] string caller = "")
         {
             if (!PrimeFieldSimd.IsSmallPrime(p) || x.Length == 0 || x.Length % Width != 0)
                 return new(0, p, 0, false, [], 0);
             if (ArrayWitnessCache.TryGetValue(x, out var cached) && cached.P == p)
+            {
+                Interlocked.Increment(ref CountersForJacobian(caller).WitnessHits);
                 return cached;
+            }
 
             ulong hash = 14695981039346656037UL ^ ((ulong)p << 32) ^ (ulong)x.Length;
             for (int i = 0; i < x.Length; i++)
@@ -54,12 +78,14 @@ internal static partial class RankGpu
             {
                 if (HashWitnessCache.TryGetValue(hash, out var byHash) && byHash.P == p)
                 {
+                    Interlocked.Increment(ref CountersForJacobian(caller).WitnessHits);
                     ArrayWitnessCache.AddOrUpdate(x, byHash);
                     return byHash;
                 }
             }
 
-            var builtMulti = ComputeMultiWitnessObstructionCore(x, p, hash, maxWitnesses: 24, precomputedResidual);
+            var builtMulti = ComputeMultiWitnessObstructionCore(x, p, hash, maxWitnesses: 24, precomputedResidual,
+                retainReduction: false, caller);
             var single = builtMulti.NormalWeight == 0 || builtMulti.Witnesses.Length == 0
                 ? new JacobianWitnessProfile(hash, p, builtMulti.RankJ, false, [], 0)
                 : new JacobianWitnessProfile(hash, p, builtMulti.RankJ, true, builtMulti.Witnesses[0], builtMulti.NormalWeight);
@@ -78,14 +104,18 @@ internal static partial class RankGpu
             return single;
         }
 
-        internal static MultiWitnessProfile GetMultiWitnessObstructionBasis(int[] x, int p, int maxWitnesses = 24, int[]? precomputedResidual = null)
+        internal static MultiWitnessProfile GetMultiWitnessObstructionBasis(int[] x, int p, int maxWitnesses = 24,
+            int[]? precomputedResidual = null, bool retainReduction = false, [CallerMemberName] string caller = "")
         {
             if (!PrimeFieldSimd.IsSmallPrime(p) || x.Length == 0 || x.Length % Width != 0)
                 return new(0, p, 0, 0, 0, []);
             int capW = Math.Max(1, maxWitnesses);
             if (ArrayMultiWitnessCache.TryGetValue(x, out var cached) && cached.P == p &&
                 (cached.Witnesses.Length >= capW || cached.Witnesses.Length == cached.NormalWeight))
+            {
+                Interlocked.Increment(ref CountersForJacobian(caller).WitnessHits);
                 return cached.Witnesses.Length > capW ? cached with { Witnesses = cached.Witnesses[..capW] } : cached;
+            }
 
             ulong hash = 14695981039346656037UL ^ ((ulong)p << 32) ^ (ulong)x.Length;
             for (int i = 0; i < x.Length; i++)
@@ -96,12 +126,14 @@ internal static partial class RankGpu
                 if (HashMultiWitnessCache.TryGetValue(hash, out var byHash) && byHash.P == p &&
                     (byHash.Witnesses.Length >= capW || byHash.Witnesses.Length == byHash.NormalWeight))
                 {
+                    Interlocked.Increment(ref CountersForJacobian(caller).WitnessHits);
                     ArrayMultiWitnessCache.AddOrUpdate(x, byHash);
                     return byHash.Witnesses.Length > capW ? byHash with { Witnesses = byHash.Witnesses[..capW] } : byHash;
                 }
             }
 
-            var built = ComputeMultiWitnessObstructionCore(x, p, hash, Math.Max(24, capW), precomputedResidual);
+            var built = ComputeMultiWitnessObstructionCore(x, p, hash, Math.Max(24, capW), precomputedResidual,
+                retainReduction, caller);
             ArrayMultiWitnessCache.AddOrUpdate(x, built);
             if (built.Witnesses.Length > 0 || built.NormalWeight == 0)
             {
@@ -383,16 +415,21 @@ internal static partial class RankGpu
             return witness;
         }
 
-        private static MultiWitnessProfile ComputeMultiWitnessObstructionCore(int[] x, int p, ulong hash, int maxWitnesses, int[]? precomputedResidual) =>
-            ComputeMultiWitnessObstructionCore(x, p, hash, maxWitnesses, precomputedResidual, out _);
+        internal static MultiWitnessProfile ComputeMultiWitnessObstructionCore(int[] x, int p, ulong hash, int maxWitnesses,
+            int[]? precomputedResidual, bool retainReduction, [CallerMemberName] string caller = "")
+        {
+            var counters = CountersForJacobian(caller);
+            Interlocked.Increment(ref counters.WitnessBuilds);
+            return BuildJacobianProfile(x, p, hash, maxWitnesses, precomputedResidual, retainReduction, counters, null, out _);
+        }
 
-        private static MultiWitnessProfile ComputeMultiWitnessObstructionCore(int[] x, int p, ulong hash, int maxWitnesses,
-            int[]? precomputedResidual, out HomogeneousQuotient? quotient)
+        private static MultiWitnessProfile BuildJacobianProfile(int[] x, int p, ulong hash, int maxWitnesses,
+            int[]? precomputedResidual, bool retainReduction, JacobianCounters counters, MultiWitnessProfile? existing,
+            out HomogeneousQuotient? quotient)
         {
             quotient = null;
             int n = x.Length / Width;
             var table = PrimeFieldSimd.GetSmallTable(p);
-            byte[] inv = table.Inv;
             byte[] modP = table.ModP;
 
             byte[] xModArr = ArrayPool<byte>.Shared.Rent(x.Length);
@@ -495,6 +532,41 @@ internal static partial class RankGpu
                 return new(hash, p, rkJ, 0, 0, []);
             }
 
+            var sparseSpan = sparseArena.AsSpan(0, sPos);
+            var denseSpan = denseArena.AsSpan(0, dPos);
+            // Rebuilding an evicted or deferred reduction only needs elimination, not back-substitution.
+            var profile = existing ?? ExtractJacobianWitnesses(hash, p, rkJ, maxWitnesses, table, normalPivots,
+                pivOff, pivLen, rowTouched, sparseSpan, denseSpan);
+            int bytes = (pivOff.Length + pivLen.Length) * sizeof(int) + sPos * sizeof(ushort) + dPos + work.Length;
+            if (retainReduction)
+            {
+                var rows = new JacobianPivotRows(
+                    pivOff.ToArray(), pivLen.ToArray(), sparseSpan.ToArray(), denseSpan.ToArray());
+                quotient = new HomogeneousQuotient(p, rows, work.ToArray());
+                profile.Reduction!.SetTarget(quotient);
+                Interlocked.Add(ref counters.CopiedBytes, bytes);
+            }
+            else
+            {
+                Interlocked.Add(ref counters.DeferredBytes, bytes);
+            }
+
+            ArrayPool<byte>.Shared.Return(denseArena);
+            ArrayPool<ushort>.Shared.Return(sparseArena);
+            ArrayPool<byte>.Shared.Return(workArr);
+            ArrayPool<byte>.Shared.Return(rowTouchedArr);
+            ArrayPool<int>.Shared.Return(pivLenArr);
+            ArrayPool<int>.Shared.Return(pivOffArr);
+            return profile;
+        }
+
+        private static MultiWitnessProfile ExtractJacobianWitnesses(ulong hash, int p, int rkJ, int maxWitnesses,
+            PrimeFieldSimd.SmallModTable table, List<(int Cell, byte Val, bool IsZeroRow)> normalPivots,
+            ReadOnlySpan<int> pivOff, ReadOnlySpan<int> pivLen, ReadOnlySpan<byte> rowTouched,
+            ReadOnlySpan<ushort> sparseSpan, ReadOnlySpan<byte> denseSpan)
+        {
+            byte[] inv = table.Inv;
+            int normalWeight = normalPivots.Count;
             // Order normal pivots so weight-1 zero-Jacobian-row (invisible) obstructions come first,
             // followed by low-index normal pivots (which have the fewest preceding pivot rows and sparsest back-substitutions).
             normalPivots.Sort((a, b) =>
@@ -513,9 +585,6 @@ internal static partial class RankGpu
             var builtList = new List<(int WeightLen, int Order, (int Cell, int Weight)[] Vec)>(backSubPool);
             byte[] wVecArr = ArrayPool<byte>.Shared.Rent(4096);
             Span<byte> wVec = wVecArr.AsSpan(0, 4096);
-            var sparseSpan = sparseArena.AsSpan(0, sPos);
-            var denseSpan = denseArena.AsSpan(0, dPos);
-
             for (int idx = 0; idx < backSubPool; idx++)
             {
                 var (uCell, uVal, isZeroRow) = normalPivots[idx];
@@ -603,19 +672,7 @@ internal static partial class RankGpu
             for (int i = 0; i < takeHom; i++)
                 outHomogeneous[i] = homList[i].Vec;
 
-            var retainedRows = new JacobianPivotRows(
-                pivOff.ToArray(), pivLen.ToArray(), sparseSpan.ToArray(), denseSpan.ToArray());
-            byte[] parentRemainder = work.ToArray();
-
-            ArrayPool<byte>.Shared.Return(denseArena);
-            ArrayPool<ushort>.Shared.Return(sparseArena);
-            ArrayPool<byte>.Shared.Return(workArr);
-            ArrayPool<byte>.Shared.Return(rowTouchedArr);
-            ArrayPool<int>.Shared.Return(pivLenArr);
-            ArrayPool<int>.Shared.Return(pivOffArr);
-
-            quotient = new HomogeneousQuotient(p, retainedRows, parentRemainder);
-            return new(hash, p, rkJ, normalWeight, invCount, outWitnesses, outHomogeneous) { Reduction = new(quotient) };
+            return new(hash, p, rkJ, normalWeight, invCount, outWitnesses, outHomogeneous);
         }
     }
 }

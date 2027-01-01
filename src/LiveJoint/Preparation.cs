@@ -35,6 +35,7 @@ internal static partial class RankGpu
             internal ulong StrictNonlinearMask;
             internal bool MultiNonlinearStrictCovered;
             internal bool MultiNonlinearStillObstructed;
+            internal LiveState.ShortlistTrace? Shortlist;
             internal LiveState.NonlinearCoverageMetrics MultiCoverage;
             internal int MultiWitnessesBeforeHelper;
             internal int MultiWitnessesCleared;
@@ -63,6 +64,7 @@ internal static partial class RankGpu
             internal readonly Entry Parent = job.Parent;
             internal readonly LiveState.PrimeLane? PrimeLane = job.PrimeLane;
             internal int[] X = x;
+            internal JointResidual? Residual;
             internal readonly int[] Starts = starts;
             internal readonly int[] Axes = axes;
             internal readonly int[]?[][]? Blocks = blocks;
@@ -85,18 +87,23 @@ internal static partial class RankGpu
         {
             var progress = new JointProgress[jobs.Length];
             var windows = new JointWindow[jobs.Length];
+            var preps = new JointPrepared[jobs.Length];
             void PrepareJob(int k)
             {
                 bool alive = TryPrepareJointJob(jobs[k], k, ref progress[k], out windows[k]);
                 progress[k].Alive = alive;
                 if (alive)
                 {
-                    ref readonly var st = ref windows[k];
+                    ref var st = ref windows[k];
+                    st.Residual = new(st.P);
                     ref var state = ref progress[k];
                     bool changed = state.BlockRecruitMode || state.WitnessEscaped || state.ExactSeededFirstPassViable ||
                         !SameParentFactors(st.X, st.Parent.Factors);
-                    state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P) : st.Parent.Errors;
+                    state.BeforeCudaErrors = changed ? CountJointErrors(st.X, st.P, st.Residual) : st.Parent.Errors;
                     state.PrecomputedBeforeCudaErrors = true;
+                    preps[k] = PrepareJoint(st.X, st.P, st.Starts, st.Axes, null, st.Rng.Next(), trials,
+                        blocks: st.Blocks, accept: st.Accept, knownSparseSupport: st.Perturbed ? null : st.Parent.Support,
+                        residual: st.Residual);
                 }
             }
 
@@ -105,6 +112,7 @@ internal static partial class RankGpu
             else if (jobs.Length > 1)
                 Parallel.For(0, jobs.Length, PrepareJob);
 
+            // All workers have joined. Compact their independent systems in job order.
             int count = 0;
             foreach (ref readonly var state in progress.AsSpan())
                 if (state.Alive)
@@ -113,19 +121,13 @@ internal static partial class RankGpu
             for (int k = 0, index = 0; k < jobs.Length; k++)
                 if (progress[k].Alive)
                     liveMap[index++] = k;
-
-            var preps = new JointPrepared[count];
-            void BuildPass0(int index)
+            if (count != preps.Length)
             {
-                ref readonly var st = ref windows[liveMap[index]];
-                preps[index] = PrepareJoint(st.X, st.P, st.Starts, st.Axes, null, st.Rng.Next(), trials,
-                    blocks: st.Blocks, accept: st.Accept, knownSparseSupport: st.Perturbed ? null : st.Parent.Support);
+                var live = new JointPrepared[count];
+                for (int i = 0; i < count; i++)
+                    live[i] = preps[liveMap[i]];
+                preps = live;
             }
-
-            if (count == 1)
-                BuildPass0(0);
-            else if (count > 1)
-                Parallel.For(0, count, BuildPass0);
             return new(rank, requestedCount, jobs, progress, windows, liveMap, preps);
         }
 
@@ -527,7 +529,7 @@ internal static partial class RankGpu
                     out int[] multiNlX, out ulong nonlinearMask, out int[] helperIds, out int[] helperAxes,
                     out int beforeHelperCleared, out int witCleared, out bool stillObs,
                     out var baseWits, out var nlOutcome, out var nlCov, out bool enforcedSingleLeg,
-                    strictSingleLegHelpers: strict, allowPartialCover: true))
+                    strictSingleLegHelpers: strict, allowPartialCover: true, trace: state.Shortlist))
                 {
                     x = multiNlX;
                     state.WitnessEscaped = true;

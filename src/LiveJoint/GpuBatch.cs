@@ -144,9 +144,12 @@ internal static partial class RankGpu
             emptyCheckResults.CopyTo(pending.Results, 0);
             int[] activeArr = active[..m].ToArray();
             float perMs = batchMs / m;
+            long queued = Phases.Mark();
             pending.Work = Task.Run(() =>
             {
-                long replayStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (engineForPhases == 9)
+                    Phases.Named("joint.replayQueue", queued);
+                long replayStart = Phases.Mark();
                 try
                 {
                     int[] keeps = buf.Keep;
@@ -181,6 +184,8 @@ internal static partial class RankGpu
                 {
                     pending.ProcessMs = System.Diagnostics.Stopwatch.GetElapsedTime(replayStart).TotalMilliseconds;
                     asyncJointBuffers.Enqueue(buf);
+                    if (engineForPhases == 9)
+                        Phases.Named("joint.replayAsync", replayStart);
                 }
             });
             handedOff = true;

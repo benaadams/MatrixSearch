@@ -67,8 +67,10 @@ The short job measured these per-operation costs on a Ryzen 9 9950X running .NET
 | Prepare 16 fibres | 2.67 µs | 0.09 µs | 6,712 B |
 | Absorb and refill a dependent column | 35.7 µs | 1.52 µs | 8,856 B |
 | Open three paired-rank repair steps at rank 44 | 65.54 ms | 0.374 ms | 200.7 KiB |
+| Prepare, replay and score three rotated Joint passes at rank 44 | 7.57 µs | 0.20 µs | 75.75 KiB |
+| Build rank-46 Jacobian witnesses without retaining a reduction | 2.16 ms | 0.10 ms | 39.82 KiB |
 
-Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
+Run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*JointReplayBenchmarks*' '*JacobianBenchmarks*' --job short` to reproduce the final two rows. Each mean uses three measured iterations after three warmups. Input sparsity, CPU instruction support and system load affect these costs.
 
 The [paired-rank benchmark](../benchmarks/MatrixSearch.Benchmarks/PairedDeficitBenchmarks.cs) starts with a rank-44 formula modulo 7, clears three coordinates and checks that all 216 blocks still pass activity and span. It measures three opening steps without polishing. To reproduce that row, run `dotnet run --project benchmarks/MatrixSearch.Benchmarks -c Release -- --filter '*PairedDeficitBenchmarks*' --job short`.
 
@@ -148,9 +150,9 @@ To request a stop, create a file named `stop` in the run directory. Remove it be
 
 ### Interpret the output
 
-Live search uses four persistent SAT clients. Each client budgets one worker per eight visible logical CPUs, rounded down to a minimum of one and a maximum of four. Set `MATRIX_LIVE_SAT_WORKERS` to 1, 2, 3 or 4 before launch to select a per-client limit. The solver can use fewer workers for short requests. This setting leaves process affinity unchanged.
+Live search uses four persistent SAT clients. Each client budgets one worker per 16 visible logical CPUs, rounded down to a minimum of one and a maximum of four. Set `MATRIX_LIVE_SAT_WORKERS` to 1, 2, 3 or 4 before launch to select a per-client limit. The solver can use fewer workers for short requests. This setting leaves process affinity unchanged.
 
-In a `--live --skip-47` run, the scheduler can launch a ready Prime wave during Joint replay. Set `MATRIX_DISABLE_JOINT_OVERLAP=1` to disable this scheduling option. Compare separate copies of the same stopped checkpoint and subtract the starting cumulative counters. Record worker and SAT CPU seconds, kernel time, `live.scheduler.JointOverlapPrimeWaves`, retained archive gains and SAT outcomes alongside rounds per second. Overlapped Prime waves increase the batch count within a round.
+In a `--live --skip-47` run, the scheduler can launch a ready Prime wave during Joint replay. Set `MATRIX_DISABLE_JOINT_OVERLAP=1` to disable this scheduling option. Compare separate copies of the same stopped checkpoint and subtract the starting cumulative counters. Record worker and SAT CPU seconds, kernel time, `live.scheduler.JointOverlapPrimeWaves`, retained archive gains and SAT outcomes alongside rounds per second. Overlapped Prime waves increase the batch count within a round. Check `live.scheduler.JointOverlap` for queue pressure, preparation delays, engine priority, stale inputs and lane conflicts. When comparing CPU limits, fix `MATRIX_LIVE_SAT_WORKERS` first. Then test the automatic budget with the same checkpoint and affinity. The [rank budget](rank-search.md) targets 15% of timed GPU work at rank 42 and 23% at rank 44 by default.
 
 - `status.json` reports `bestNumerical`, `boundedCandidates` and `normCandidates`. Relative error is the Frobenius norm of the tensor residual divided by 8. For a bounded candidate, each term’s three maximum absolute factor entries have a product greater than zero and at most 64. The separate norm limits constrain the sum of the product norms divided by 8. A large ratio can indicate cancellation. For ranks 45 and higher, `geometry` reports alignment between pairs of factors and opposition between whole products.
 - `coreSearch.free47.cuts` tracks the ternary search. The [selection rule](../src/RankCutArchive.cs) keeps up to nine low-error profiles and gives two of three exploratory slots priority to candidates missing the fewest independent target slices across the three orientations. A lower defect score alone does not certify a solution.
@@ -158,6 +160,18 @@ In a `--live --skip-47` run, the scheduler can launch a ready Prime wave during 
 - If the live worker rejects an invalid pending certificate, it reports the error and saves the entry in `Live.RejectedCertificates` in `checkpoint.json`. Inspect the entry there and the count in `status.json` under `live.research.RejectedCertificates`. Resume normally after the checkpoint is saved. The worker retries publication failures from `Live.PendingCertificates` and skips quarantined entries.
 
 The [GPU search guide](rank-search.md) covers the solver, symmetry trials, compression, cancellation controls and checkpoint formats. For the parameterized rank-48 identity, see the [rational coefficients](../fixtures/laurent48.json) and [symbolic verification](../README.md#exact-48-product-family).
+
+### Paired shortlist replay
+
+Run this diagnostic on a saved lower-rank checkpoint after building the solution and CUDA libraries.
+
+```sh
+dotnet tools/ChecksDefect/bin/ChecksDefect.dll --shortlist-pairs results/lower/checkpoint.json 8 4096 20270101
+```
+
+The three optional numbers specify the desired pair count, maximum planned jobs and seed. The defaults are 8, 4,096 and 20270101. Add `--cpu` to stop after helper edits and the prepared archive offer. For GPU replay, make the CUDA libraries in `bin` available on the library search path.
+
+The diagnostic takes switched jobs from a frozen set of parents. It replays both candidates with the same job seed and separate copies of the lane. It writes JSON with pre-helper and final errors, obstruction checks, offer outcomes and archive gains. The checkpoint stays unchanged. The job limit can yield fewer pairs than requested.
 
 ## Related experiments
 
