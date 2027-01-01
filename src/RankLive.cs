@@ -87,7 +87,7 @@ internal static partial class RankGpu
         public sealed record WorkerHit(int P, int[] Factors);
         public Queue<WorkerHit> PendingWorkerHits { get; set; } = new();
         internal int liveLiftCeiling = 48;
-        private void QueueWorkerHit(int[] factors, int p)
+        internal void QueueWorkerHit(int[] factors, int p)
         {
             var hit = CompactHit(factors);
             if (hit.Length == 0 || FieldResidual(hit, p).Any(v => v != 0))

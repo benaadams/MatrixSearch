@@ -282,6 +282,7 @@ internal static partial class RankGpu
             Launch(slot, seed, parents, Skip47 || verified == 47 || slot == 0, Skip47 || verified == 47);
             var watch = Stopwatch.StartNew();
             double ms;
+            double extraPrimeMs = 0, extraPrimeHostMs = 0;
             bool jointBatch = false;
             if (SimulateCpuOnlyDispatchForTest)
             {
@@ -351,15 +352,19 @@ internal static partial class RankGpu
                     case 9:
                         {
                             long gains = Defect.JointGains;
+                            double priorPrimeMs = JointOverlapPrimeMs, priorPrimeHostMs = JointOverlapPrimeHostMs;
                             var joint = Defect.ConsumeOrRunJointBatch(slot, rank,
                                 JointBatchSeed(settings.Seed, slot, Batches[index]),
                                 batchSize: 6, trials: 4096, feasibleLanes: PrimeLanes,
-                                beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot));
+                                beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot),
+                                overlap: Skip47 && !DisableJointOverlap ? this : null);
+                            extraPrimeMs = JointOverlapPrimeMs - priorPrimeMs;
+                            extraPrimeHostMs = JointOverlapPrimeHostMs - priorPrimeHostMs;
                             jointBatch = true;
                             ms = joint.Ms;
                             reward = Defect.JointGains - gains;
                             hit = Lift(joint.Hit, joint.P, verified ?? 48);
-                            DefectMs += watch.Elapsed.TotalMilliseconds;
+                            DefectMs += Math.Max(0, watch.Elapsed.TotalMilliseconds - extraPrimeHostMs);
                             break;
                         }
                     case 2:
@@ -407,7 +412,8 @@ internal static partial class RankGpu
                 LowerGpu.FixedMs += ms;
             Device[index] += ms;
             Batches[index]++;
-            double elapsed = watch.Elapsed.TotalMilliseconds;
+            // A Prime wave launched during Joint replay already has its own scheduler charge.
+            double elapsed = Math.Max(0, watch.Elapsed.TotalMilliseconds - extraPrimeHostMs);
             Wall[engine] += elapsed;
             // Correct a timing misprediction before the next dispatch.
             if (engine is 1 or 9 && hit == null)
@@ -432,8 +438,8 @@ internal static partial class RankGpu
             if (hit != null)
                 reward += 10;
             Allocation.Charge(engine, ms, elapsed, reward);
-            Phases.Step(engine, roundStart);
-            return (hit, ms + circuitMs);
+            Phases.Step(engine, roundStart, extraPrimeHostMs);
+            return (hit, ms + circuitMs + extraPrimeMs);
         }
 
         public ulong[] WalkOffers { get; set; } = [];

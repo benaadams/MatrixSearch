@@ -66,6 +66,21 @@ internal static partial class RankGpu
             return dr;
         }
 
+        // A single coordinate edit leaves 162 of the 216 working-frame restrictions unchanged.
+        // Rank trials on the original deficient set, but include newly deficient blocks at acceptance.
+        internal static int PairedDeficitGain(ReadOnlySpan<int> edited, int p, int id, bool includeRankSums,
+            ReadOnlySpan<int> inv, ReadOnlySpan<int> before, bool deficientOnly)
+        {
+            int gain = 0;
+            foreach (int b in CoordToBlocks216[id % Width])
+            {
+                if (deficientOnly && before[b] == 0)
+                    continue;
+                gain += before[b] - BlockPairedAndRankSumDeficit(edited, p, b, includeRankSums, inv);
+            }
+            return gain;
+        }
+
         // Direct nonlinear opener + private-buffer constrained descent for candidates whose 216 <2,2,2> blocks
         // pass activity (>=7) and 4D local spans (=4) yet fail 16D paired-column ranks (>=7) or >=8 local 2x2 rank sums.
         // Operates in a private buffer so transient residual increases above BlockErrorCeiling can descend before archiving.
@@ -98,31 +113,20 @@ internal static partial class RankGpu
 
             Evaluate216FastGate(baseX, p, evalBasis, out int initDef, out int initSpan);
             int[] y = baseX.ToArray();
-            var badList = new List<int>(32);
+            InlineBuf256<int> deficitBuffer = default;
+            Span<int> before = deficitBuffer[..216];
             var candIds = new HashSet<int>();
             var edits = new List<(double Score, int Delta, int Id, int Val)>(256);
             bool anyChanged = false;
 
             for (int it = 0; it < maxOpenSteps; it++)
             {
-                badList.Clear();
-                int totalNeed = 0;
-                for (int b = 0; b < 216; b++)
-                {
-                    int nd = BlockPairedAndRankSumDeficit(y, p, b, includeRankSums, inv);
-                    if (nd > 0)
-                    {
-                        badList.Add(b);
-                        totalNeed += nd;
-                    }
-                }
-                if (badList.Count == 0)
-                    break;
-
-                int[] res = FieldResidual(y, p);
                 candIds.Clear();
-                foreach (int b in badList)
+                for (int b = 0; b < before.Length; b++)
                 {
+                    before[b] = BlockPairedAndRankSumDeficit(y, p, b, includeRankSums, inv);
+                    if (before[b] == 0)
+                        continue;
                     var bc = BlockCoords216[b];
                     for (int a = 0; a < 3; a++)
                     {
@@ -150,6 +154,7 @@ internal static partial class RankGpu
                 if (candIds.Count == 0)
                     break;
 
+                int[] res = FieldResidual(y, p);
                 edits.Clear();
                 foreach (int id in candIds)
                 {
@@ -160,11 +165,8 @@ internal static partial class RankGpu
                         if (de > 28)
                             continue;
                         y[id] = v;
-                        int remOnBad = 0;
-                        foreach (int b in badList)
-                            remOnBad += BlockPairedAndRankSumDeficit(y, p, b, includeRankSums, inv);
+                        int gain = PairedDeficitGain(y, p, id, includeRankSums, inv, before, deficientOnly: true);
                         y[id] = 0;
-                        int gain = totalNeed - remOnBad;
                         if (gain > 0)
                             edits.Add(((de + 0.5 + 0.12 * rng.NextDouble()) / gain, de, id, v));
                     }
@@ -183,10 +185,7 @@ internal static partial class RankGpu
                     Evaluate216FastGate(nextY, p, evalBasis, out int dOut, out int sOut);
                     if (dOut > initDef || sOut > initSpan)
                         continue;
-                    int nextNeed = 0;
-                    for (int b = 0; b < 216; b++)
-                        nextNeed += BlockPairedAndRankSumDeficit(nextY, p, b, includeRankSums, inv);
-                    if (nextNeed >= totalNeed)
+                    if (PairedDeficitGain(nextY, p, e.Id, includeRankSums, inv, before, deficientOnly: false) <= 0)
                         continue;
                     y = nextY;
                     editedProdsMask |= 1UL << (e.Id / Width);

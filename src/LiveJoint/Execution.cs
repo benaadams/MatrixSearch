@@ -3,7 +3,8 @@ internal static partial class RankGpu
     sealed partial class LiveDefect
     {
         private (int[]? Hit, double Ms, int P) CommitAndExecuteJointBatch(PreparedJointBatch batch, int trials,
-            IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null, Action? beforeLaunch = null)
+            IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null, Action? beforeLaunch = null,
+            LiveState? overlap = null, ReadOnlySpan<LiveState.PrimeLane> jointLanes = default)
         {
             long commitStart = Phases.Mark();
             CommitJobSelections(batch, feasibleLanesForDecay);
@@ -44,7 +45,17 @@ internal static partial class RankGpu
                 JointPrepared[] preps = pass == 0 ? batch.Pass0Preps : PrepareRotatedPass(batch, slots, pass, trials);
                 Phases.Add(Phases.Rebuild, rebuildStart);
                 Phases.Named("joint.preparePass", rebuildStart);
-                var solved = JointBatchStep(preps, pass == 0 ? beforeLaunch : null);
+                (int[] X, int Errors, float Ms)[] solved;
+                if (pass == 0 && overlap != null && overlap.CanOverlapJointReplay(jointLanes))
+                {
+                    // CUDA returns before replay starts. Keep both CUDA calls on the scheduler
+                    // thread, and join the replay before mutating any window or rotating axes.
+                    var pending = LaunchJointBatchAsync(preps, 9, beforeLaunch);
+                    CompleteOverlappedPass(pending, batch, overlap, overlap.LaunchOverlappedPrime);
+                    solved = pending.Results;
+                }
+                else
+                    solved = JointBatchStep(preps, pass == 0 ? beforeLaunch : null);
                 JointSolves += slots.Length;
                 long passStart = Phases.Mark();
                 for (int i = 0; i < slots.Length; i++)
@@ -83,6 +94,53 @@ internal static partial class RankGpu
             Phases.Add(Phases.Commit, finishStart);
             Phases.Named("joint.finish", finishStart);
             return finished;
+        }
+
+        private static void CompleteOverlappedPass(JointAsyncPending pending, PreparedJointBatch batch,
+            LiveState owner, Action duringReplay)
+        {
+            try
+            {
+                CompleteJointReplay(pending.Work, duringReplay);
+            }
+            catch
+            {
+                // The replay has joined. Preserve exact endpoints from successful slots even
+                // if the other launch or a sibling failed. Only pass zero uses the full live map.
+                for (int i = 0; i < batch.LiveMap.Length; i++)
+                {
+                    if (pending.Results[i] is not { X: { } x, Errors: 0 })
+                        continue;
+                    int k = batch.LiveMap[i];
+                    ref readonly var st = ref batch.ActiveStates[k];
+                    owner.QueueWorkerHit(CompactJointHit(st, batch.Progress[k], x), st.P);
+                }
+                throw;
+            }
+        }
+
+        internal void CompleteStagedReplayForTest(int slot, JointAsyncPending pending, LiveState owner, Action duringReplay) =>
+            CompleteOverlappedPass(pending, stagedJoint[slot][0].Work.GetAwaiter().GetResult(), owner, duringReplay);
+
+        internal static void CompleteJointReplay(Task replay, Action duringReplay)
+        {
+            if (!replay.IsCompleted)
+            {
+                try
+                {
+                    duringReplay();
+                }
+                catch (Exception launchError)
+                {
+                    // A failed secondary launch must not orphan a replay or mask its fault.
+                    try { replay.GetAwaiter().GetResult(); }
+                    catch (Exception replayError) { throw new AggregateException(launchError, replayError); }
+                    throw;
+                }
+            }
+            long waitStart = Phases.Mark();
+            replay.GetAwaiter().GetResult();
+            Phases.Add(9, Phases.Process, waitStart);
         }
 
         private void OfferPreparedCandidates(PreparedJointBatch batch)

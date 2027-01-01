@@ -91,7 +91,7 @@ internal sealed class BinaryRepair
 
         // Independent windows have independent masks and solvers. Only the
         // request thread updates the cache or publishes verified candidates.
-        int lanes = Environment.ProcessorCount >= 6 && budget >= 300 ? 2 : 1;
+        int lanes = LiveRepair.WorkerLimit >= 2 && Environment.ProcessorCount >= 6 && budget >= 300 ? 2 : 1;
         var generators = Enumerable.Range(0, lanes).Select(_ => new Random(rng.Next())).ToArray();
         int[] widths = Enumerable.Repeat(12, lanes).ToArray();
         var results = new (int[]? Value, bool Coupled)[lanes];

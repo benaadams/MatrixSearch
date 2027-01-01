@@ -181,7 +181,7 @@ internal static class LoopRepair
         var solver = new CpSolver
         {
             StringParameters = FormattableString.Invariant(
-                $"num_search_workers:2 random_seed:{seed} max_time_in_seconds:{remaining / 1000.0}")
+                $"num_search_workers:{Math.Min(2, LiveRepair.WorkerLimit)} random_seed:{seed} max_time_in_seconds:{remaining / 1000.0}")
         };
         var status = solver.Solve(model);
         if (status == CpSolverStatus.ModelInvalid)

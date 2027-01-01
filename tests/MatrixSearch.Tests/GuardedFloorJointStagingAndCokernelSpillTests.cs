@@ -1432,6 +1432,43 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         Assert.True(bHigh >= bLow);
     }
 
+    /// <summary>An exact Joint slot survives a failing concurrent Prime launch and checkpoint reload.</summary>
+    [Fact]
+    public void JointReplayQueuesCompletedEndpointWhenOverlappedPrimeFails()
+    {
+        const int p = 13;
+        using var owner = new LiveState();
+        var parent = LiveState.TraceStart(46, p, new Random(12), true);
+        int errors = CountFieldErrors(parent, p);
+        var lane = new LiveState.PrimeLane
+        {
+            Rank = 46, P = p, Origin = "test/overlap", Best = parent, Current = parent,
+            Errors = errors, FeasibleBest = parent, FeasibleErrors = errors
+        };
+        owner.Defect.StagePreparedLaneJointBatchForTest(1, 46, 19, lane, parent, 0, false, true, Task.CompletedTask);
+
+        // A known rank-48 control supplies the exact slot independently of the search rank.
+        var (exact, _) = BuildExactRank48And49ControlsMod13();
+        var replay = new TaskCompletionSource();
+        var pending = new JointAsyncPending(1, 0) { Work = replay.Task };
+        var launchError = new InvalidOperationException("Prime launch failed");
+        Assert.Same(launchError, Assert.Throws<InvalidOperationException>(() =>
+            owner.Defect.CompleteStagedReplayForTest(1, pending, owner, () =>
+            {
+                pending.Results[0] = (exact, 0, 0);
+                replay.SetResult();
+                throw launchError;
+            })));
+
+        var options = new Options(7, 0, 0, [46], null, Portfolio: true);
+        byte[] data = JsonSerializer.SerializeToUtf8Bytes(new Checkpoint(options, 1, [[]], 50, Live: owner));
+        using var restored = JsonSerializer.Deserialize<Checkpoint>(data)!.Live!;
+        var hit = Assert.Single(restored.PendingWorkerHits);
+        Assert.Equal(p, hit.P);
+        Assert.Equal(exact, hit.Factors);
+        Assert.Equal(0, CountFieldErrors(hit.Factors, p));
+    }
+
     private static (int[] X48, int[] X49) BuildExactRank48And49ControlsMod13()
     {
         const int p = 13;

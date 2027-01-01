@@ -25,13 +25,18 @@ internal static partial class RankGpu
             int ProjectedReselections = 0,
             bool AlternatingCokernelTried = false,
             bool AlternatingCokernelQuiet = false,
-            bool EnforcedSingleLegHelpers = false);
+            bool EnforcedSingleLegHelpers = false,
+            bool ShortlistSwitched = false);
 
-        private readonly record struct NonlinearScore(int Errors, int Invisible, int Cold, int Cleared,
+        private readonly record struct NonlinearTrial(NonlinearScore Score, ulong Mask, bool AdaptivePivot, bool FromAlt);
+
+        internal readonly record struct NonlinearScore(int Errors, int Invisible, int Cold, int Cleared,
             bool FullCover, int Covered, int Exact, HomogeneousCheck Check)
         {
             internal bool Improves(NonlinearScore best, int target)
             {
+                if (best.Errors == 0)
+                    return false;
                 if (Errors == 0)
                     return true;
                 if (FullCover != best.FullCover)
@@ -43,6 +48,22 @@ internal static partial class RankGpu
                 if (Cold != best.Cold)
                     return Cold < best.Cold;
                 return Cost(target) < best.Cost(target);
+            }
+
+            // Keep one alternative that reduces the full parent-quotient discrepancy.
+            // Allow the same four-error margin as the early exit and preserve the
+            // incumbent's progress up to the witness target.
+            internal bool ShortlistAgainst(NonlinearScore incumbent, NonlinearScore? other, int target)
+            {
+                if (incumbent.Errors == 0 || Errors > incumbent.Errors + 4 ||
+                    FullCover != incumbent.FullCover || Covered != incumbent.Covered ||
+                    Check.LinearCompatible != incumbent.Check.LinearCompatible ||
+                    Cold > incumbent.Cold || Invisible > incumbent.Invisible ||
+                    Exact < incumbent.Exact || Cleared < Math.Min(incumbent.Cleared, target) ||
+                    Check.Violations >= incumbent.Check.Violations)
+                    return false;
+                return other is not { } rival || Check.Violations < rival.Check.Violations ||
+                    (Check.Violations == rival.Check.Violations && Improves(rival, target));
             }
 
             // The discrepancy count depends on pivot order. After checking actual
@@ -230,14 +251,13 @@ internal static partial class RankGpu
             bool checkFullSub = initClean || initSub.PairedDeficientBlocks <= 8;
             int[]? bestCand = null;
             int[]? bestRes = null;
-            ulong bestUsedMask = 0;
-            NonlinearScore best = default;
+            NonlinearTrial winner = default;
+            NonlinearTrial? alternate = null;
             HomogeneousQuotient? solveQuotient = (initClean || support.FinalProjectedCompatible) && PrimeFieldSimd.IsSmallPrime(p)
                 ? ParentReduction(mw, baseX, res)
                 : null;
             HomogeneousQuotient? evalQuotient = solveQuotient;
-            bool adaptiveTried = false, adaptiveKept = false;
-            bool altCokernelTried = false, bestFromAlt = false, bestAltQuietBeforeHelpers = false;
+            bool adaptiveTried = false, altCokernelTried = false;
             int[] altCand = new int[baseX.Length];
             int[] altRes = new int[4096];
             int[]? lockedExactArr = lockedExactBlocks.IsEmpty ? null : lockedExactBlocks.ToArray();
@@ -251,7 +271,7 @@ internal static partial class RankGpu
                     : useSparsePivots
                         ? sparseMSolve
                         : primaryMSolve;
-                int errCap = (!allowPartialCover && trial >= 10 && !best.FullCover)
+                int errCap = (!allowPartialCover && trial >= 10 && !winner.Score.FullCover)
                     ? 4096
                     : initErr + 64 * Math.Max(mSolve, k) + 128;
 
@@ -354,18 +374,33 @@ internal static partial class RankGpu
                 }
 
                 var score = new NonlinearScore(cErr, invNow, coldNow, cleared, candComplete, actualContrib, exactCleared, check);
-                if (bestCand != null && !score.Improves(best, primaryMSolve))
+                var current = new NonlinearTrial(score, activeNlMask, adaptivePivot, trialFromAlt);
+                // The first two trials borrow altCand/altRes for alternating refinement.
+                // A second finalist can first exist after both refinements have finished.
+                if (bestCand != null && !score.Improves(winner.Score, primaryMSolve))
+                {
+                    if (activeNlMask != 0 && score.ShortlistAgainst(winner.Score, alternate?.Score, primaryMSolve))
+                    {
+                        cand.CopyTo(altCand, 0);
+                        cRes.CopyTo(altRes, 0);
+                        alternate = current;
+                    }
                     continue;
+                }
 
+                if (alternate is { } saved && !saved.Score.ShortlistAgainst(score, null, primaryMSolve))
+                    alternate = null;
+                if (bestCand != null && winner.Mask != 0 && winner.Score.ShortlistAgainst(score, alternate?.Score, primaryMSolve))
+                {
+                    (bestCand, altCand) = (altCand, bestCand);
+                    (bestRes, altRes) = (altRes, bestRes!);
+                    alternate = winner;
+                }
                 bestCand ??= new int[cand.Length];
                 cand.CopyTo(bestCand, 0);
                 bestRes ??= new int[cRes.Length];
                 cRes.CopyTo(bestRes, 0);
-                bestUsedMask = activeNlMask;
-                best = score;
-                adaptiveKept = adaptivePivot;
-                bestFromAlt = trialFromAlt;
-                bestAltQuietBeforeHelpers = trialFromAlt && check.Quiet;
+                winner = current;
                 if (cErr == 0 || (check.Quiet && candComplete && cleared >= mSolve && invNow == 0 && cErr <= initErr + 4))
                     break;
 
@@ -385,7 +420,15 @@ internal static partial class RankGpu
                 }
             }
 
-            if (bestCand == null || bestRes == null || bestUsedMask == 0)
+            // Leave trial generation and feedback cuts driven by the original score.
+            if (alternate is { } selected)
+            {
+                winner = selected;
+                bestCand = altCand;
+                bestRes = altRes;
+            }
+            var best = winner.Score;
+            if (bestCand == null || bestRes == null || winner.Mask == 0)
             {
                 coverageMetrics = new(initCover.InvisibleErrors, initCover.ColdErrors, selectedSupportCovered, 0, 0,
                     ProjectedTested: support.ProjectedTested, ProjectedInitialCompatible: support.InitialProjectedCompatible,
@@ -401,7 +444,7 @@ internal static partial class RankGpu
                 return false;
             }
 
-            nonlinearMask = bestUsedMask;
+            nonlinearMask = winner.Mask;
             beforeHelperWitnessesCleared = Math.Max(0, best.Cleared);
 
             bool enforceSingleLegHelpers = strictSingleLegHelpers || best.Check.LinearCompatible || best.Check.Violations <= 8;
@@ -418,11 +461,11 @@ internal static partial class RankGpu
                 finalActualContrib == initCover.InvisibleErrors;
             var finalFullCheck = evalQuotient!.Check(bestRes);
             coverageMetrics = new(initCover.InvisibleErrors, initCover.ColdErrors, selectedSupportCovered,
-                finalActualContrib, finalExactCleared, finalHomQuiet, finalFullCheck, adaptiveTried, adaptiveKept,
+                finalActualContrib, finalExactCleared, finalHomQuiet, finalFullCheck, adaptiveTried, winner.AdaptivePivot,
                 support.ProjectedTested, support.InitialProjectedCompatible, support.FinalProjectedCompatible,
                 support.ProjectedReselections, altCokernelTried,
-                bestFromAlt && (bestAltQuietBeforeHelpers || finalFullCheck.Quiet),
-                enforceSingleLegHelpers);
+                winner.FromAlt && (best.Check.Quiet || finalFullCheck.Quiet),
+                enforceSingleLegHelpers, ShortlistSwitched: alternate.HasValue);
             if (!allowPartialCover && !finalComplete)
             {
                 escapedX = baseX;
