@@ -347,10 +347,23 @@ internal static partial class RankGpu
             out List<ulong>? survivingFlats, out List<ulong>? guideFlats, out SubproblemSummary sub216Out,
             int screenMaxSets, LiveDefect.Entry? cachedEntry, int maxUsefulBound = 64,
             int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null,
+            long? flatBudgetStartTimestamp = null, double? flatInlineBudgetMs = null) =>
+            AnalyzeThreeModeReplacementCore(x, p, res, precomputedCfMin, quotient, residualRowTouch,
+                out survivingFlats, out guideFlats, out sub216Out, out _,
+                screenMaxSets, cachedEntry, maxUsefulBound, basisInv48, precomputedSub216,
+                flatBudgetStartTimestamp, flatInlineBudgetMs);
+
+        private static int AnalyzeThreeModeReplacementCore(int[] x, int p, int[] res, int? precomputedCfMin,
+            QuotientMode[]? quotient, int[]? residualRowTouch,
+            out List<ulong>? survivingFlats, out List<ulong>? guideFlats, out SubproblemSummary sub216Out,
+            out bool anyUnsettled,
+            int screenMaxSets, LiveDefect.Entry? cachedEntry, int maxUsefulBound = 64,
+            int[]? basisInv48 = null, SubproblemSummary? precomputedSub216 = null,
             long? flatBudgetStartTimestamp = null, double? flatInlineBudgetMs = null)
         {
             survivingFlats = null;
             guideFlats = null;
+            anyUnsettled = false;
             int n = x.Length / Width;
             var sub216 = precomputedSub216 ?? Evaluate216(x, p, basisInv48, res);
             sub216Out = sub216;
@@ -432,12 +445,13 @@ internal static partial class RankGpu
                                     viable.Add(sub);
                             }
                             // Drop sets the exact solver has settled leave here; the rest are queued for it.
-                            ResolveExactFlats(x, p, viable, sharedFlatStart, flatInlineBudgetMs);
+                            ResolveExactFlats(x, p, viable, out bool stepUnsettled, sharedFlatStart, flatInlineBudgetMs);
                             if (viable.Count == 0)
                             {
                                 bound++;
                                 continue;
                             }
+                            anyUnsettled = stepUnsettled;
                             survivingFlats = viable;
                             guideFlats = viable;
                             break;
@@ -1136,24 +1150,40 @@ internal static partial class RankGpu
                 }
             }
 
-            long queuedBefore = Volatile.Read(ref FlatExactQueued);
             int result = AnalyzeThreeModeReplacementCore(x, p, residual, precomputedCfMin, null, null,
-                out _, out _, out _, screenMaxSets: screenMaxSets, cachedEntry: null, maxUsefulBound: maxUsefulBound,
+                out _, out _, out _, out bool anyUnsettled,
+                screenMaxSets: screenMaxSets, cachedEntry: null, maxUsefulBound: maxUsefulBound,
                 basisInv48: basisInv48, precomputedSub216: precomputedSub216,
                 flatBudgetStartTimestamp: flatBudgetStartTimestamp, flatInlineBudgetMs: flatInlineBudgetMs);
 
-            if (Volatile.Read(ref FlatExactQueued) == queuedBefore)
+            if (!anyUnsettled)
             {
+                int effChecked = result <= maxUsefulBound ? 64 : maxUsefulBound;
                 if (repBoundCache.Count > RepBoundCacheCapacity)
                     repBoundCache.Clear();
                 repBoundCache.AddOrUpdate(
                     key,
-                    (maxUsefulBound, result),
-                    (_, prev) => maxUsefulBound >= prev.CheckedMaxUseful || result <= maxUsefulBound
-                        ? (Math.Max(prev.CheckedMaxUseful, maxUsefulBound), result)
+                    (effChecked, result),
+                    (_, prev) => effChecked >= prev.CheckedMaxUseful
+                        ? (effChecked, Math.Max(prev.Bound, result))
                         : prev);
             }
             return result;
+        }
+
+        internal static bool TryGetCachedReplacementBoundForTest(
+            int[] x, int p, int[]? basisInv48, int screenMaxSets, out int checkedMaxUseful, out int bound)
+        {
+            var (h1, h2) = HashReplacementCandidate128(x, basisInv48);
+            if (repBoundCache.TryGetValue((h1, h2, p, screenMaxSets), out var entry))
+            {
+                checkedMaxUseful = entry.CheckedMaxUseful;
+                bound = entry.Bound;
+                return true;
+            }
+            checkedMaxUseful = 0;
+            bound = 0;
+            return false;
         }
     }
 }

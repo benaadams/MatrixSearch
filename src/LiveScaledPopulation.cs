@@ -296,7 +296,9 @@ internal static partial class RankGpu
 
             Lane lane = Lanes[(47 - rank) * 3 + idx];
             long beforeAdmissions = lane.Admissions;
+            long beforeDepth = lane.DepthAdmissions;
             int beforePending = lane.Pending.Count;
+            long beforeLiftable = lane.Liftable;
             RecordFrontier(lane, modOut, q, score);
             Retain(lane, new(bytes, score, support, modOut) { Precision = precision }, q);
             if (score < lane.DeletionBest)
@@ -307,7 +309,10 @@ internal static partial class RankGpu
             }
             if (score == 0)
                 Enqueue(lane, norm, 2 * q, q);
-            return lane.Admissions > beforeAdmissions || lane.Pending.Count > beforePending;
+            return lane.Admissions > beforeAdmissions ||
+                lane.DepthAdmissions > beforeDepth ||
+                lane.Pending.Count > beforePending ||
+                lane.Liftable > beforeLiftable;
         }
 
         // A blank slice accounts for all four errors only when these are

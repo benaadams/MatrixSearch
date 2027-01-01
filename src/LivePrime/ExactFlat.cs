@@ -338,8 +338,13 @@ internal static partial class RankGpu
         // stays within a small time budget; the rest are queued for the worker, so the bound of a
         // candidate with many subsets tightens on a later call.
         private static void ResolveExactFlats(int[] x, int p, List<ulong> viable,
-            long? budgetStartTimestamp = null, double? budgetMs = null)
+            long? budgetStartTimestamp = null, double? budgetMs = null) =>
+            ResolveExactFlats(x, p, viable, out _, budgetStartTimestamp, budgetMs);
+
+        private static void ResolveExactFlats(int[] x, int p, List<ulong> viable,
+            out bool anyUnsettled, long? budgetStartTimestamp = null, double? budgetMs = null)
         {
+            anyUnsettled = false;
             long phaseStart = Stopwatch.GetTimestamp();
             long checkStart = budgetStartTimestamp ?? phaseStart;
             double maxInlineMs = budgetMs ?? FlatInlineBudgetMs;
@@ -353,13 +358,22 @@ internal static partial class RankGpu
                 if (!flatVerdicts.TryGetValue(key, out FlatVerdict verdict))
                 {
                     if (!flatVerdicts.TryAdd(key, FlatVerdict.Queued))
+                    {
+                        anyUnsettled = true;
                         continue;
+                    }
                     if (Stopwatch.GetElapsedTime(checkStart).TotalMilliseconds > maxInlineMs)
                     {
                         QueueExactFlat(x, p, set, key);
+                        anyUnsettled = true;
                         continue;
                     }
                     verdict = SettleExactFlat(x, set, p, key);
+                }
+                if (verdict == FlatVerdict.Queued)
+                {
+                    anyUnsettled = true;
+                    continue;
                 }
                 if (verdict != FlatVerdict.Dead)
                     continue;

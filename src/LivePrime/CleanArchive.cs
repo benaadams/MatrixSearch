@@ -138,7 +138,7 @@ internal static partial class RankGpu
             if (targetHoles < lane.CleanBestTargetHoles || exactBlocks > lane.CleanBestExactBlocks ||
                 maxResRank < lane.CleanBestMaxResidualRank)
                 return true;
-            return lane.CleanBestShearFailures > 0 &&
+            return (lane.CleanBestShearFailures > 0 || lane.CleanBestPlaneCutFailures > 0) &&
                 (lane.CleanStructBest.Length != w ||
                  targetHoles <= lane.CleanStructTargetHoles);
         }

@@ -28,7 +28,7 @@ internal static partial class RankGpu
             internal readonly PreparedPrimeBatch Batch = batch;
             internal readonly PrimeTopBuffers Buffers = buffers;
             internal readonly float BatchMs = batchMs;
-            internal (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[] Results = [];
+            internal (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[] Results = [];
             internal double ProcessMs;
             internal Task Work = Task.CompletedTask;
         }
@@ -147,7 +147,7 @@ internal static partial class RankGpu
 
             var pending = new PrimePending(batch, buf, batchMs)
             {
-                Results = new (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[count]
+                Results = new (int[] Y, int[]? Res, int Errors, int Absorbed, bool Feas, int[]? CfRanks, int? RepBound, int RepBoundCheckedMax, SubproblemSummary? Sub216, PrecomputedCleanInfo? CleanInfo)[count]
             };
             pending.Work = Task.Run(() => ProcessPrimeSlots(pending));
             return pending;
@@ -171,6 +171,7 @@ internal static partial class RankGpu
             {
                 var sl = slots[s];
                 var lane = sl.Lane;
+                int[] slotBasis = sl.BasisInv;
                 int p = lane.P, kp = preps[s].Keep, r = preps[s].Rank;
                 var (y, err, abs, preFeas) = PostProcessModeSystemTop(
                     preps[s],
@@ -185,14 +186,14 @@ internal static partial class RankGpu
                 }
                 if (err == 0)
                 {
-                    outputs[s] = (y, null, 0, abs, false, null, 0, null, null);
+                    outputs[s] = (y, null, 0, abs, false, null, 0, 64, null, null);
                     return;
                 }
                 bool changedPerturbedAnchor = sl.PerturbAnchor && (sl.CleanGuard || sl.FloorGuard || sl.AtCrossFloor) &&
                     !y.AsSpan().SequenceEqual(sl.AnchorFactors);
                 if (abs == 0 && !changedPerturbedAnchor && (ReferenceEquals(y, inputs[s]) || y.AsSpan().SequenceEqual(inputs[s])))
                 {
-                    outputs[s] = (y, null, err, abs, false, null, null, null, null);
+                    outputs[s] = (y, null, err, abs, false, null, null, 0, null, null);
                     return;
                 }
                 int maxCeil = Math.Max(BlockErrorCeiling(r), Math.Max(CrossErrorCeiling(r), Math.Max(RepairErrorCeiling(r), 48)));
@@ -202,30 +203,30 @@ internal static partial class RankGpu
                 {
                     if (err <= cleanCeil)
                     {
-                        Evaluate216FastGate(y, p, lane.BasisInv, out int dFast, out int sFast);
+                        Evaluate216FastGate(y, p, slotBasis, out int dFast, out int sFast);
                         if (dFast == 0 && sFast == 0 && (preFeas || FullFeasible(y, p)))
                         {
                             int[] cRes = buf.ComputeResidual(s, y, p);
-                            var cSub = Evaluate216(y, p, lane.BasisInv, cRes);
+                            var cSub = Evaluate216(y, p, slotBasis, cRes);
                             if (cSub.PairedDeficientBlocks == 0 && cSub.LocalRankSumDeficientBlocks == 0 &&
                                 MayEnterProtectedCleanArchive(lane, y, err, cRes, in cSub))
                             {
                                 var cInfo = BuildPrecomputedCleanInfo(lane, y, p, err, cRes, in cSub);
-                                outputs[s] = (y, cRes, err, abs, true, null, null, cSub, cInfo);
+                                outputs[s] = (y, cRes, err, abs, true, null, null, 0, cSub, cInfo);
                                 return;
                             }
                         }
                     }
-                    outputs[s] = (y, null, err, abs, false, null, null, null, null);
+                    outputs[s] = (y, null, err, abs, false, null, null, 0, null, null);
                     return;
                 }
                 if (!preFeas && !FullFeasible(y, p))
                 {
-                    outputs[s] = (y, null, err, abs, false, null, null, null, null);
+                    outputs[s] = (y, null, err, abs, false, null, null, 0, null, null);
                     return;
                 }
                 int[] res = buf.ComputeResidual(s, y, p);
-                var sub216 = Evaluate216(y, p, lane.BasisInv, res);
+                var sub216 = Evaluate216(y, p, slotBasis, res);
                 bool isFourLawClean = sub216.DeficientBlocks == 0 && sub216.SpanDeficientBlocks == 0 &&
                     sub216.PairedDeficientBlocks == 0 && sub216.LocalRankSumDeficientBlocks == 0 &&
                     MayEnterProtectedCleanArchive(lane, y, err, res, in sub216);
@@ -237,8 +238,8 @@ internal static partial class RankGpu
                     // Protected Clean Archive updates need only sub216 and res; skip 64x64 cross-flattening
                     // and 256x2R replacement-bound eliminations on non-champion clean plateau steps.
                     outputs[s] = isFourLawClean
-                        ? (y, res, err, abs, true, null, null, sub216, cleanInfo)
-                        : (y, null, err, abs, false, null, null, null, null);
+                        ? (y, res, err, abs, true, null, null, 0, sub216, cleanInfo)
+                        : (y, null, err, abs, false, null, null, 0, null, null);
                     return;
                 }
                 int[] cfRanks = CrossFlatteningRanks(y, p, res);
@@ -248,11 +249,25 @@ internal static partial class RankGpu
                 int fastLb = Math.Max(1, Math.Max((64 - cfMin + 3) / 4,
                     Math.Max(sub216.DeficientBlocks > 0 ? 7 - sub216.MinActive : 0, sub216.MaxCoLoopNeed)));
                 int screenCap = err <= lane.RepairErrors || err <= lane.FeasibleErrors + 2 ? 256 : 64;
-                int? rep = maxUseful <= 0 ? null
-                    : maxUseful < 48 && fastLb > maxUseful ? fastLb
-                    : MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216,
+                int? rep;
+                int repCheckedMax;
+                if (maxUseful <= 0)
+                {
+                    rep = null;
+                    repCheckedMax = 0;
+                }
+                else if (maxUseful < 48 && fastLb > maxUseful)
+                {
+                    rep = fastLb;
+                    repCheckedMax = fastLb - 1;
+                }
+                else
+                {
+                    rep = MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, slotBasis, sub216,
                         flatInlineBudgetMs: 0.75, screenMaxSets: screenCap);
-                outputs[s] = (y, res, err, abs, true, cfRanks, rep, sub216, cleanInfo);
+                    repCheckedMax = maxUseful;
+                }
+                outputs[s] = (y, res, err, abs, true, cfRanks, rep, repCheckedMax, sub216, cleanInfo);
             }
             if (count == 1)
                 ProcessSlot(0);
@@ -277,7 +292,8 @@ internal static partial class RankGpu
             {
                 var lane = slots[s].Lane;
                 int p = lane.P, r = lane.Rank;
-                var (y, res, errors, absorbed, feas, cfRanks, repBound, sub216, cleanInfo) = outputs[s];
+                var (y, res, errors, absorbed, feas, cfRanks, repBound, repCheckedMax, sub216, cleanInfo) = outputs[s];
+                bool sameBasis = slots[s].BasisInv.AsSpan().SequenceEqual(lane.BasisInv);
                 lane.Absorptions += absorbed;
                 lane.Current = y;
                 lane.KernelMs += perMs;
@@ -296,8 +312,12 @@ internal static partial class RankGpu
 
                 bool feasRecord = false;
                 double stepReward = feas
-                    ? UpdateFeasibleChampions(lane, y, errors, out feasRecord, res, true, cfRanks, repBound, sub216,
-                        precomputedClean: cleanInfo)
+                    ? UpdateFeasibleChampions(
+                        lane, y, errors, out feasRecord, res, true, cfRanks,
+                        sameBasis ? repBound : null,
+                        sameBasis ? sub216 : null,
+                        precomputedClean: sameBasis ? cleanInfo : null,
+                        precomputedRepBoundCheckedMax: sameBasis ? repCheckedMax : 0)
                     : 0;
                 if (feasRecord && p == 7 && r >= 46 && errors <= 64)
                 {

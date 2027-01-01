@@ -33,6 +33,26 @@ internal static partial class RankGpu
             UInt128 coveredInvisible = UInt128.Zero;
             using var projState = new IncrementalProjectionState(baseX, p, res);
 
+            UInt128 ComputeLegalCoverMask(int prod, int fixedAx, ReadOnlySpan<bool> cols)
+            {
+                if (initCover.SlotSupportMasks == null)
+                    return UInt128.Zero;
+                int a1 = (fixedAx + 1) % 3, a2 = (fixedAx + 2) % 3;
+                UInt128 rawMask = initCover.SlotSupportMasks[3 * prod + fixedAx];
+                UInt128 legalMask = UInt128.Zero;
+                int sh1 = 8 - 4 * a1, sh2 = 8 - 4 * a2;
+                for (UInt128 z = rawMask; z != UInt128.Zero; z &= z - 1)
+                {
+                    int b = (int)UInt128.TrailingZeroCount(z);
+                    if ((uint)b >= (uint)invCount)
+                        continue;
+                    int cell = invCells[b];
+                    if (!cols[16 * a1 + ((cell >> sh1) & 15)] && !cols[16 * a2 + ((cell >> sh2) & 15)])
+                        legalMask |= UInt128.One << b;
+                }
+                return legalMask;
+            }
+
             foreach (var (prod, fixedAx) in initCover.SelectedCover)
             {
                 if (chosen.Count >= targetK)
@@ -51,18 +71,7 @@ internal static partial class RankGpu
                 if (!hasFreeA1 || !hasFreeA2)
                     continue;
 
-                UInt128 rawMask = initCover.SlotSupportMasks != null ? initCover.SlotSupportMasks[3 * prod + fixedAx] : UInt128.Zero;
-                UInt128 legalMask = UInt128.Zero;
-                int sh1 = 8 - 4 * a1, sh2 = 8 - 4 * a2;
-                for (UInt128 z = rawMask; z != UInt128.Zero; z &= z - 1)
-                {
-                    int b = (int)UInt128.TrailingZeroCount(z);
-                    if ((uint)b >= (uint)invCount)
-                        continue;
-                    int cell = invCells[b];
-                    if (!lockedCol48[16 * a1 + ((cell >> sh1) & 15)] && !lockedCol48[16 * a2 + ((cell >> sh2) & 15)])
-                        legalMask |= UInt128.One << b;
-                }
+                UInt128 legalMask = ComputeLegalCoverMask(prod, fixedAx, lockedCol48);
                 chosen.Add(new(prod, fixedAx, legalMask));
                 usedProds |= 1UL << prod;
                 coveredInvisible |= legalMask;
@@ -341,8 +350,8 @@ internal static partial class RankGpu
                                 }
                             }
                             usedProds &= ~(1UL << chosen[weakIdx].Prod);
-                            UInt128 repMask = weakIdx < reqCoverSlots && initCover.SlotSupportMasks != null
-                                ? initCover.SlotSupportMasks[3 * bestT + bestFixed]
+                            UInt128 repMask = weakIdx < reqCoverSlots
+                                ? ComputeLegalCoverMask(bestT, bestFixed, lockedCol48)
                                 : UInt128.Zero;
                             chosen[weakIdx] = new(bestT, bestFixed, repMask);
                             usedProds |= 1UL << bestT;
@@ -388,6 +397,14 @@ internal static partial class RankGpu
                 finally
                 {
                     rebuiltProj?.Dispose();
+                }
+
+                if (minReplaceSlot < reqCoverSlots)
+                {
+                    coveredInvisible = UInt128.Zero;
+                    for (int sl = 0; sl < reqCoverSlots && sl < chosen.Count; sl++)
+                        coveredInvisible |= chosen[sl].LegalMask;
+                    selectedSupportCovered = (int)UInt128.PopCount(coveredInvisible);
                 }
             }
 

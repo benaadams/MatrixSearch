@@ -116,11 +116,15 @@ public sealed class OpenAiTensorGeometrySearchTests
         Assert.Equal(4, c000);
         Assert.Equal(10, c100);
 
-        // End-to-end LiveState clean cross-prime transfer records CrossPrimeAdelicLowHeightHits on CRT syntheses.
+        // End-to-end LiveState clean cross-prime transfer records CrossPrimeAdelicLowHeightHits > 0 on aligned low-height CRT syntheses.
         using var state = new LiveState();
         state.Allocation.Skip47 = true;
         int[] clean46F7 = LoadFrontierCleanFixture(46, 7);
-        int[] clean46F11 = LoadFrontierCleanFixture(46, 11);
+        Assert.True(LiveState.TransferWeightedSamplesAcrossPrimes(clean46F7, 7, 11, out int[] xfer46F11));
+        Assert.True(LiveState.PolishCleanRecordCpu(
+            xfer46F11, 11, null, seed: 20270111, out int[] clean46F11Aligned, out int err46F11,
+            maxDescentSteps: 24, maxPlateauSteps: 12));
+        Assert.False(xfer46F11.AsSpan().SequenceEqual(clean46F11Aligned));
         var lane7 = new LiveState.PrimeLane
         {
             Rank = 46,
@@ -139,11 +143,11 @@ public sealed class OpenAiTensorGeometrySearchTests
             Rank = 46,
             P = 11,
             Origin = "clean/split",
-            Best = clean46F11,
-            Current = clean46F11,
-            Errors = CountFieldErrors(clean46F11, 11),
-            CleanBest = clean46F11,
-            CleanBestErrors = CountFieldErrors(clean46F11, 11),
+            Best = clean46F11Aligned,
+            Current = clean46F11Aligned,
+            Errors = err46F11,
+            CleanBest = clean46F11Aligned,
+            CleanBestErrors = err46F11,
             CleanBestShearFailures = 0,
             CleanBestTargetHoles = 0,
         };
@@ -151,8 +155,9 @@ public sealed class OpenAiTensorGeometrySearchTests
         state.PrimeLanes.Add(lane11);
         state.TryTransferCleanRecordAcrossPrimes(lane7, clean46F7);
         Assert.True(state.CrossPrimeCrtTried > 0);
-        if (state.CrossPrimeCrtPreserved > 0)
-            Assert.True(state.CrossPrimeAdelicLowHeightHits >= 0);
+        Assert.True(state.CrossPrimeCrtPreserved > 0);
+        Assert.True(state.CrossPrimeAdelicLowHeightHits > 0);
+        Assert.True(state.CrossPrimeCrtPreserved <= state.CrossPrimeCrtTried);
     }
 
     private static int[] LoadExactRank48ModScrambled(int p, Random rng)
@@ -539,5 +544,157 @@ public sealed class OpenAiTensorGeometrySearchTests
             Assert.Equal(l.Rank * Width, l.FeasibleBest.Length);
             Assert.True(LiveState.FullFeasible(l.FeasibleBest, l.P));
         });
+    }
+
+    /// <summary>
+    /// Verifies PR 26 review safeguards: precomputedRepBoundCheckedMax prevents truncated bounds from entering
+    /// ParetoFrontier, ParetoWeakDominates clamps legacy RepairBound &gt; 22 symmetrically, MayNeedCleanShearPanel
+    /// stays active when CleanBestShearFailures == 0 and CleanBestPlaneCutFailures &gt; 0, and dyadic synthesis
+    /// preserves mod-2q parity on even-integer product weights without 32-bit overflow.
+    /// </summary>
+    [Fact]
+    public void ReviewSafeguardsProtectParetoBoundsLegacyClampingPlaneCutGateAndEvenDyadicWeights()
+    {
+        // 1. Legacy ParetoPoint.RepairBound > 22 must clamp symmetrically in ParetoWeakDominates:
+        int[] fA = [1, 2, 3];
+        int[] fB = [1, 2, 4];
+        var legacy30 = new LiveState.PrimeLane.ParetoPoint(fA, 25, 60, 30, 0, 0, 4, 0, 90, 0, 0);
+        var clamped22 = new LiveState.PrimeLane.ParetoPoint(fB, 25, 60, 22, 0, 0, 4, 0, 90, 0, 0);
+        Assert.True(LiveState.ParetoWeakDominates(in legacy30, in clamped22));
+        Assert.True(LiveState.ParetoWeakDominates(in clamped22, in legacy30));
+        // Lexicographically smaller Factors (fA < fB) wins the tie cleanly instead of clamped22 falsely dominating legacy30:
+        Assert.True(LiveState.ParetoDominates(in legacy30, in clamped22));
+        Assert.False(LiveState.ParetoDominates(in clamped22, in legacy30));
+
+        // 2. Truncated precomputedRepBound (rep = 11 checked only up to checkedMax = 10) must NOT pollute ParetoFrontier
+        // when the lane's actual maxUseful is 21 and the candidate's true replacement bound is > 11:
+        int[] clean45 = LoadFrontierCleanFixture(45, 7);
+        int err45 = CountFieldErrors(clean45, 7);
+        int[] res45 = FieldResidual(clean45, 7);
+        var sub45 = LiveState.Evaluate216(clean45, 7, null, res45);
+        int cf45 = LiveState.CrossFlatteningRanks(clean45, 7, res45).Min();
+        int trueBound45 = LiveState.MinReplacementBoundBounded(
+            clean45, 7, res45, cf45, maxUsefulBound: 21, flatInlineBudgetMs: 250.0, screenMaxSets: 64);
+        Assert.True(trueBound45 >= 14);
+
+        var paretoLane = new LiveState.PrimeLane
+        {
+            Rank = 45,
+            P = 7,
+            Origin = "test/truncated-rep",
+            Best = clean45,
+            Current = clean45,
+            Errors = err45,
+        };
+        LiveState.UpdateFeasibleChampions(
+            paretoLane, clean45, err45, out bool pRec,
+            residual: res45, precheckedFeasible: true,
+            precomputedRepBound: 11, precomputedSub216: sub45,
+            allowCrossPrimeTransfer: false, precomputedRepBoundCheckedMax: 10);
+        Assert.True(pRec);
+        Assert.Single(paretoLane.ParetoFrontier);
+        Assert.Equal(Math.Min(trueBound45, LiveState.ParetoRepairBoundCap), paretoLane.ParetoFrontier[0].RepairBound);
+
+        // 3. MayNeedCleanShearPanel remains true when CleanBest has saturated 0/8 on ShearPanel8
+        // while CleanBestPlaneCutFailures > 0 so CleanStructBest can still admit plane-cut improvements:
+        paretoLane.CleanBest = clean45;
+        paretoLane.CleanBestErrors = err45;
+        paretoLane.CleanBestTargetHoles = LiveState.CountTargetHoles(res45);
+        paretoLane.CleanBestExactBlocks = sub45.ExactBlocks;
+        paretoLane.CleanBestMaxResidualRank = LiveState.ComputeResidualMaxModeRank(res45, 7, out _);
+        paretoLane.CleanBestShearFailures = 0;
+        paretoLane.CleanBestPlaneCutFailures = 5;
+        Assert.True(LiveState.MayNeedCleanShearPanel(
+            paretoLane, err45 + 2, paretoLane.CleanBestTargetHoles,
+            paretoLane.CleanBestExactBlocks, paretoLane.CleanBestMaxResidualRank));
+
+        // 4. Unsettled replacement-bound evaluations (inline budget expired -> queued) must NEVER be cached in repBoundCache,
+        // whereas settled evaluations are cached cleanly:
+        int[] unsettledCand = LoadExactRank48ModScrambled(7, new Random(20270991));
+        for (int t = 0; t < 3; t++)
+            unsettledCand[Width * t] = (unsettledCand[Width * t] + 1) % 7;
+        int[] unsettledRes = FieldResidual(unsettledCand, 7);
+        Assert.True(unsettledRes.AsSpan().ContainsAnyExcept(0));
+        var unsettledSub = LiveState.Evaluate216(unsettledCand, 7, null, unsettledRes);
+        int unsettledCf = LiveState.CrossFlatteningRanks(unsettledCand, 7, unsettledRes).Min();
+        _ = LiveState.MinReplacementBoundBounded(
+            unsettledCand, 7, unsettledRes, unsettledCf, maxUsefulBound: 10,
+            precomputedSub216: unsettledSub, flatInlineBudgetMs: -1.0, screenMaxSets: 256);
+        Assert.False(LiveState.TryGetCachedReplacementBoundForTest(unsettledCand, 7, null, 256, out _, out _));
+
+        using (var drain = new LiveState())
+            drain.CollectPrimeWorkers(finish: true);
+
+        int settled48 = LiveState.MinReplacementBoundBounded(
+            unsettledCand, 7, unsettledRes, unsettledCf, maxUsefulBound: 10,
+            precomputedSub216: unsettledSub, flatInlineBudgetMs: 250.0, screenMaxSets: 256);
+        Assert.True(LiveState.TryGetCachedReplacementBoundForTest(unsettledCand, 7, null, 256, out int cachedMax48, out int cachedBound48));
+        Assert.True(cachedMax48 >= 10);
+        Assert.Equal(settled48, cachedBound48);
+
+        // 5. Even-integer product weights (+2 on Product A alongside -1/4 on Product B and +1/4 on Product C,
+        // summing identically to e_0 \otimes e_0 \otimes e_0 while the remaining 63 target monomials complete T_4)
+        // recover exact Z[1/2] over (11, 13), and when non-exact on one unrelated cell distribute 2^3 = 8 = 2 * 2 * 2
+        // across all three legs of Product A without forcing a spurious -q congruence error mod 2q = 8:
+        static int[] BuildEvenWeightExact66Mod(int p, bool perturbLastCell)
+        {
+            int[] x = new int[66 * Width];
+            // Product 0 (A): +2 * (e_0 + e_2) \otimes e_0 \otimes e_0
+            x[0] = 1;
+            x[2] = 1;
+            x[16] = 2;
+            x[32] = 1;
+            // Product 1 (B): (-1/4) * (4 e_0 + e_1) \otimes e_0 \otimes e_0
+            x[Width + 0] = 4;
+            x[Width + 1] = 1;
+            x[Width + 16] = Mod(-Reciprocal(4, p), p);
+            x[Width + 32] = 1;
+            // Product 2 (C): (+1/4) * (e_1 - 8 e_2) \otimes e_0 \otimes e_0
+            x[2 * Width + 1] = 1;
+            x[2 * Width + 2] = Mod(-8, p);
+            x[2 * Width + 16] = Reciprocal(4, p);
+            x[2 * Width + 32] = 1;
+
+            int slot = 3;
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (i == 0 && j == 0 && k == 0)
+                            continue;
+                        int bt = slot++ * Width;
+                        x[bt + 4 * i + j] = 1;
+                        x[bt + 16 + 4 * j + k] = 1;
+                        x[bt + 32 + 4 * k + i] = perturbLastCell && slot == 66 ? 2 : 1;
+                    }
+            return x;
+        }
+
+        int[] ex11 = BuildEvenWeightExact66Mod(11, perturbLastCell: false);
+        int[] ex13 = BuildEvenWeightExact66Mod(13, perturbLastCell: false);
+        Assert.Equal(0, CountFieldErrors(ex11, 11));
+        Assert.Equal(0, CountFieldErrors(ex13, 13));
+        Assert.True(LiveState.TrySynthesizeDyadicCenteredCandidate(
+            ex11, 11, ex13, 13,
+            out _, out int exQ, out _, out _, out _, out _, out int[]? exScaled, out _));
+        Assert.Equal(4, exQ);
+        Assert.NotNull(exScaled);
+        Assert.True(Exact(exScaled!));
+
+        // Perturb only the 66th product on F_13 so rawZ is non-exact and enters the mod-2q centering path:
+        // cells (0, 0, 0) and (2, 0, 0) governed by Product A (+2 * 4 = 8 == 0 mod 8) must still have 0 error mod 8!
+        int[] pert13 = BuildEvenWeightExact66Mod(13, perturbLastCell: true);
+        Assert.True(LiveState.TrySynthesizeDyadicCenteredCandidate(
+            ex11, 11, pert13, 13,
+            out int[] centered66, out int pertQ,
+            out _, out _, out int pertMod8Err, out _, out _, out long pertHeight));
+        Assert.Equal(4, pertQ);
+        Assert.True(HasProducts(centered66));
+        Assert.True(pertMod8Err <= 1);
+        Assert.True(pertHeight < LiveState.LowAdelicProductHeightCutoffMilli);
+        int[] checkRes = new int[4096];
+        LiveState.EvaluateDyadicCenteredResidual(centered66, 4, checkRes, out _, out _, out _, out _, out _);
+        Assert.Equal(0, checkRes[0] & 7);
+        Assert.Equal(0, checkRes[2 << 8] & 7);
     }
 }

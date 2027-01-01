@@ -146,12 +146,12 @@ internal static partial class RankGpu
                     alpha = 1 + (t % (p - 1));
 
                 // G_t = [[a, b], [c, d]] = [[1 + alpha * beta, alpha], [beta, 1]] in SL_2(F_p), det(G_t) == 1 (mod p).
-                int a = (1 + alpha * beta) % p;
-                int b = alpha;
-                int c = beta;
-                const int d = 1;
-                int negB = (p - b) % p;
-                int negC = (p - c) % p;
+                long a = (1L + (long)alpha * beta) % p;
+                long b = alpha;
+                long c = beta;
+                const long d = 1;
+                long negB = (p - b) % p;
+                long negC = (p - c) % p;
 
                 int bTop = t * Width;
                 int bBot = (26 + t) * Width;
@@ -162,10 +162,10 @@ internal static partial class RankGpu
 
                 for (int k = 0; k < 16; k++)
                 {
-                    f[bTop + k] = (a * u0[k] + c * u1[k]) % p;
-                    f[bBot + k] = (b * u0[k] + d * u1[k]) % p;
-                    f[bTop + 32 + k] = (d * w0[k] + negB * w1[k]) % p;
-                    f[bBot + 32 + k] = (negC * w0[k] + a * w1[k]) % p;
+                    f[bTop + k] = (int)((a * u0[k] + c * u1[k]) % p);
+                    f[bBot + k] = (int)((b * u0[k] + d * u1[k]) % p);
+                    f[bTop + 32 + k] = (int)((d * w0[k] + negB * w1[k]) % p);
+                    f[bBot + 32 + k] = (int)((negC * w0[k] + a * w1[k]) % p);
                 }
             }
 
@@ -240,17 +240,19 @@ internal static partial class RankGpu
                     int errAfterDrop = curErr;
                     for (int i0 = 0; i0 < n0; i0++)
                     {
-                        int c0 = nz0[i0], v0 = curX[bd + c0];
+                        int c0 = nz0[i0];
+                        long v0 = curX[bd + c0];
                         for (int i1 = 0; i1 < n1; i1++)
                         {
-                            int c1 = nz1[i1], v01 = v0 * curX[bd + 16 + c1] % p;
+                            int c1 = nz1[i1];
+                            long v01 = v0 * curX[bd + 16 + c1] % p;
                             int baseH = (c0 << 8) | (c1 << 4);
                             for (int i2 = 0; i2 < n2; i2++)
                             {
                                 int c2 = nz2[i2];
                                 int h = baseH | c2;
                                 int oldR = curRes[h];
-                                int newR = (oldR + v01 * curX[bd + 32 + c2]) % p;
+                                int newR = (int)((oldR + v01 * curX[bd + 32 + c2]) % p);
                                 curRes[h] = newR;
                                 if (oldR == 0 && newR != 0)
                                     errAfterDrop++;
@@ -289,16 +291,16 @@ internal static partial class RankGpu
                             int bs = Width * s;
                             int cb = BitOperations.TrailingZeroCount(overlapB);
                             int cc = BitOperations.TrailingZeroCount(overlapC);
-                            int dBC = curX[bd + 16 * b + cb] * curX[bd + 16 * c + cc] % p;
-                            int sBC = curX[bs + 16 * b + cb] * curX[bs + 16 * c + cc] % p;
-                            int lambda = dBC * inv[sBC] % p;
+                            long dBC = (long)curX[bd + 16 * b + cb] * curX[bd + 16 * c + cc] % p;
+                            long sBC = (long)curX[bs + 16 * b + cb] * curX[bs + 16 * c + cc] % p;
+                            int lambda = (int)(dBC * inv[(int)sBC] % p);
                             if (lambda == 0)
                                 continue;
 
                             bool nonZeroLeg = false;
                             for (int k = 0; k < 16; k++)
                             {
-                                if ((curX[bs + 16 * a + k] + lambda * curX[bd + 16 * a + k]) % p != 0)
+                                if ((curX[bs + 16 * a + k] + (long)lambda * curX[bd + 16 * a + k]) % p != 0)
                                 {
                                     nonZeroLeg = true;
                                     break;
@@ -320,11 +322,11 @@ internal static partial class RankGpu
                             for (int ia = 0; ia < na; ia++)
                             {
                                 int ca = nza[ia];
-                                int va = lambda * curX[bd + 16 * a + ca] % p;
+                                long va = (long)lambda * curX[bd + 16 * a + ca] % p;
                                 for (int ib = 0; ib < sbLen; ib++)
                                 {
                                     int cB = s1Idx[ib];
-                                    int vab = va * curX[bs + 16 * b + cB] % p;
+                                    long vab = va * curX[bs + 16 * b + cB] % p;
                                     for (int ic = 0; ic < scLen; ic++)
                                     {
                                         int cC = s2Idx[ic];
@@ -334,7 +336,7 @@ internal static partial class RankGpu
                                                 ? (cC << 8) | (ca << 4) | cB
                                                 : (cB << 8) | (cC << 4) | ca;
                                         int r0 = curRes[h];
-                                        int r1 = r0 - vab * curX[bs + 16 * c + cC] % p;
+                                        int r1 = r0 - (int)(vab * curX[bs + 16 * c + cC] % p);
                                         if (r1 < 0)
                                             r1 += p;
                                         if (r0 == 0 && r1 != 0)
@@ -361,16 +363,18 @@ internal static partial class RankGpu
                     // Restore curRes by subtracting U_d (x) V_d (x) W_d.
                     for (int i0 = 0; i0 < n0; i0++)
                     {
-                        int c0 = nz0[i0], v0 = curX[bd + c0];
+                        int c0 = nz0[i0];
+                        long v0 = curX[bd + c0];
                         for (int i1 = 0; i1 < n1; i1++)
                         {
-                            int c1 = nz1[i1], v01 = v0 * curX[bd + 16 + c1] % p;
+                            int c1 = nz1[i1];
+                            long v01 = v0 * curX[bd + 16 + c1] % p;
                             int baseH = (c0 << 8) | (c1 << 4);
                             for (int i2 = 0; i2 < n2; i2++)
                             {
                                 int c2 = nz2[i2];
                                 int h = baseH | c2;
-                                int r = curRes[h] - v01 * curX[bd + 32 + c2] % p;
+                                int r = curRes[h] - (int)(v01 * curX[bd + 32 + c2] % p);
                                 curRes[h] = r < 0 ? r + p : r;
                             }
                         }
@@ -382,7 +386,7 @@ internal static partial class RankGpu
                     int bSrc = Width * bestDrop + 16 * bestLeg;
                     int bDst = Width * bestPartner + 16 * bestLeg;
                     for (int k = 0; k < 16; k++)
-                        curX[bDst + k] = (curX[bDst + k] + bestLambda * curX[bSrc + k]) % p;
+                        curX[bDst + k] = (int)((curX[bDst + k] + (long)bestLambda * curX[bSrc + k]) % p);
                 }
 
                 int nextRank = curRank - 1;
@@ -452,8 +456,20 @@ internal static partial class RankGpu
                 }
             }
             CanonicalizeProductGaugeHeight(fx, p);
+            int[] fxCanonRes = FieldResidual(fx, p);
             feasibleX = fx;
-            feasibleErrors = CountFieldErrors(fx, p);
+            feasibleErrors = fxCanonRes.Length - fxCanonRes.AsSpan().Count(0);
+
+            if (feasibleErrors <= CleanErrorCeiling(targetRank))
+            {
+                var fxSub = Evaluate216(fx, p, null, fxCanonRes);
+                if (fxSub.DeficientBlocks == 0 && fxSub.SpanDeficientBlocks == 0 &&
+                    fxSub.PairedDeficientBlocks == 0 && fxSub.LocalRankSumDeficientBlocks == 0)
+                {
+                    cleanX = fx;
+                    cleanErrors = feasibleErrors;
+                }
+            }
 
             if (TrySimultaneousFourLawGrowAndSwap(
                 fx, p, null, maxGrowSteps: 20, maxSwapSteps: 12, rng, out int[] candClean, out _) &&
@@ -467,7 +483,7 @@ internal static partial class RankGpu
                     feasibleErrors = 0;
                     return true;
                 }
-                if (cErr <= CleanErrorCeiling(targetRank))
+                if (cErr <= CleanErrorCeiling(targetRank) && cErr < cleanErrors)
                 {
                     var sub = Evaluate216(candClean, p, null, cRes);
                     if (sub.DeficientBlocks == 0 && sub.SpanDeficientBlocks == 0 &&
@@ -550,6 +566,12 @@ internal static partial class RankGpu
                         UpdateProtectedCleanArchive(lane, cx, ce, cRes, in cSub, isRefresh: true, out bool seeded, allowCrossPrimeTransfer: false);
                         if (seeded && lane.CleanExploreBudget == 0)
                             lane.CleanExploreBudget = 16;
+                        if (ce <= BlockErrorCeiling(r))
+                        {
+                            UpdateFeasibleChampions(lane, cx, ce, out _, residual: cRes,
+                                precheckedFeasible: true, precomputedSub216: cSub, isRefresh: true,
+                                allowCrossPrimeTransfer: false);
+                        }
                     }
                 }
             }

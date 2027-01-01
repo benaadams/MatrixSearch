@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Runtime.CompilerServices;
 
 internal static partial class RankGpu
@@ -854,7 +853,8 @@ internal static partial class RankGpu
                     if (TrySynthesizeDyadicCenteredCandidate(
                         stdFactors, pSrc, auxStd, pAux,
                         out int[] dyadicY, out int dyadicQ,
-                        out int mod2Err, out _, out _, out _, out int[]? exactDyadic))
+                        out int mod2Err, out _, out _, out _,
+                        out int[]? exactDyadic, out long dyadicHeightMilli))
                     {
                         if (exactDyadic != null)
                             exactRationalProof ??= exactDyadic;
@@ -871,10 +871,10 @@ internal static partial class RankGpu
                             if (!dupDyadic)
                             {
                                 qSeen.Add(dyadicCanon);
-                                long dyadicHeightMilli = (long)BitOperations.Log2((uint)dyadicQ) * 1000L + 2000L;
+                                tried++;
                                 if (TryPrepareTransferredCleanCandidate(
                                     rank, itemOrigin, itemGroup, q, dyadicModQ,
-                                    fromMultiPrimeCrt: true, out var dyadicCand, dyadicHeightMilli, fromDyadicBridge: true))
+                                    fromMultiPrimeCrt: false, out var dyadicCand, dyadicHeightMilli, fromDyadicBridge: true))
                                 {
                                     prepared.Add(dyadicCand);
                                     if (dyadicCand.Errors > 0 &&
@@ -1086,10 +1086,11 @@ internal static partial class RankGpu
             if (cand.FromDyadicBridge)
                 DyadicCrtBridgesPreserved++;
             if (cand.FromMultiPrimeCrt)
-            {
                 CrossPrimeCrtPreserved++;
-                if (cand.AvgAdelicHeightMilli <= LowAdelicProductHeightCutoffMilli)
-                    CrossPrimeAdelicLowHeightHits++;
+            if ((cand.FromMultiPrimeCrt || cand.FromDyadicBridge) &&
+                cand.AvgAdelicHeightMilli <= LowAdelicProductHeightCutoffMilli)
+            {
+                CrossPrimeAdelicLowHeightHits++;
             }
             if (cand.Errors == 0)
             {

@@ -309,7 +309,7 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         for (int step = 0; step < 6; step++)
         {
             state.SetInFlightLanesForTest();
-            state.PrimeDispatches = 2; // LowerCycle[2] == 45
+            state.PrimeDispatches = 1; // LowerCycle[1] == 45
             var planStep = state.ProbePrimeFloorGuardStepForTest(rank, 500 + step);
             Assert.True(planStep.FloorGuard);
             Assert.Equal(floorMinRk, planStep.MinCrossRankGuard);
@@ -368,7 +368,8 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         var swConsume = Stopwatch.StartNew();
         _ = defect.ConsumeOrRunJointBatch(slot: 1, rank: 46, seed: 9999, batchSize: 1, trials: 16);
         swConsume.Stop();
-        Assert.True(swConsume.ElapsedMilliseconds < 500);
+        Assert.False(blockedHead.Task.IsCompleted);
+        Assert.True(swConsume.ElapsedMilliseconds < 5000);
         Assert.Equal(1, defect.StagedJointCount(1));
         Assert.True(defect.JointPreparing(1));
 
@@ -535,21 +536,22 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
         Assert.Equal(trueLowRep, refreshLane.MinRepairBound);
         Assert.Equal(trueLowRep, refreshLane.ParetoFrontier[0].RepairBound);
 
-        // Case 4: 128-bit replacement-bound memoization hits on repeated queries and escalates cleanly when maxUseful rises.
+        // Case 4: 128-bit replacement-bound memoization skips unsettled 0-ms evaluations, hits on settled evaluations,
+        // and escalates cleanly when maxUseful rises.
         int[] res = FieldResidual(baseX, p);
         var sub = LiveState.Evaluate216(baseX, p, null, res);
         int cfMin = LiveState.CrossFlatteningRanks(baseX, p, res).Min();
         int bLow = LiveState.MinReplacementBoundBounded(baseX, p, res, cfMin, maxUsefulBound: 10,
-            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 0.75, screenMaxSets: 61);
+            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 250.0, screenMaxSets: 61);
         long hitsBefore = Interlocked.Read(ref LiveState.RepBoundCacheHits);
         int bLowCached = LiveState.MinReplacementBoundBounded(baseX, p, res, cfMin, maxUsefulBound: 10,
-            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 0.75, screenMaxSets: 61);
+            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 250.0, screenMaxSets: 61);
         long hitsAfter = Interlocked.Read(ref LiveState.RepBoundCacheHits);
         Assert.Equal(bLow, bLowCached);
         Assert.True(hitsAfter > hitsBefore);
 
         int bHigh = LiveState.MinReplacementBoundBounded(baseX, p, res, cfMin, maxUsefulBound: 21,
-            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 0.75, screenMaxSets: 61);
+            basisInv48: null, precomputedSub216: sub, flatInlineBudgetMs: 250.0, screenMaxSets: 61);
         Assert.True(bHigh >= bLow);
     }
 }

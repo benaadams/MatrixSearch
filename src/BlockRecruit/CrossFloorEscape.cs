@@ -54,7 +54,9 @@ internal static partial class RankGpu
             for (int v = 1; v < p; v++)
                 inv[v] = Reciprocal(v, p);
 
-            int[] workX = baseX.ToArray();
+            int[] workX = new int[baseX.Length];
+            for (int i = 0; i < baseX.Length; i++)
+                workX[i] = Mod(baseX[i], p);
             InlineBuf4<int> liftedProds = default;
             int liftedProdCount = 0;
             InlineBuf16<int> candidateCells = default;
@@ -117,26 +119,71 @@ internal static partial class RankGpu
                     candidateCells[i] = nullDiag[i];
 
                 // Supplement with off-diagonal cells directly inside LeftRowMask[bMode] x RightColMask[bMode]
-                // (preferring nonzero off-target error cells first so cancelling the error injects nullspace rank)
-                // whenever fewer than 8 diagonal targets hit the bottleneck nullspace or all 64 targets are already satisfied.
+                // (rotating across all tied bottleneck modes and row/column supports with rng, and preferring
+                // multi-mode intersections and nonzero off-target error cells first).
                 if (candCount < 12)
                 {
-                    int bMode = cfRanks[0] == curMinCf ? 0 : (cfRanks[1] == curMinCf ? 1 : 2);
-                    ulong lMask = leftMasks[bMode], rMask = rightMasks[bMode];
-                    var invMap = CrossInvMap4096[bMode];
-                    for (int pass = 0; pass < 2 && candCount < 12; pass++)
+                    InlineBuf4<int> tiedModes = default;
+                    int tiedCount = 0;
+                    int modeStart = rng.Next(3);
+                    for (int k = 0; k < 3; k++)
                     {
-                        bool wantNzRes = pass == 0;
-                        for (ulong lb = lMask; lb != 0 && candCount < 12; lb &= lb - 1)
+                        int a = (modeStart + k) % 3;
+                        if (cfRanks[a] == curMinCf)
+                            tiedModes[tiedCount++] = a;
+                    }
+
+                    InlineBuf64<int> rowBits = default;
+                    InlineBuf64<int> colBits = default;
+                    for (int pass = 0; pass < 4 && candCount < 12; pass++)
+                    {
+                        bool requireMultiMode = (pass & 1) == 0 && tiedCount > 1;
+                        if ((pass & 1) == 0 && tiedCount <= 1)
+                            continue;
+                        bool wantNzRes = pass < 2;
+
+                        for (int mi = 0; mi < tiedCount && candCount < 12; mi++)
                         {
-                            int r64 = BitOperations.TrailingZeroCount(lb);
-                            for (ulong rb = rMask; rb != 0 && candCount < 12; rb &= rb - 1)
+                            int bMode = tiedModes[mi];
+                            ulong lMask = leftMasks[bMode], rMask = rightMasks[bMode];
+                            if (lMask == 0 || rMask == 0)
+                                continue;
+                            int rowCount = 0, colCount = 0;
+                            for (ulong lb = lMask; lb != 0; lb &= lb - 1)
+                                rowBits[rowCount++] = BitOperations.TrailingZeroCount(lb);
+                            for (ulong rb = rMask; rb != 0; rb &= rb - 1)
+                                colBits[colCount++] = BitOperations.TrailingZeroCount(rb);
+
+                            var invMap = CrossInvMap4096[bMode];
+                            int totalPairs = rowCount * colCount;
+                            int rStart = rng.Next(rowCount), cStart = rng.Next(colCount);
+                            for (int s = 0; s < totalPairs && candCount < 12; s++)
                             {
-                                int c64 = BitOperations.TrailingZeroCount(rb);
+                                int r64 = rowBits[(rStart + s) % rowCount];
+                                int c64 = colBits[(cStart + (s / rowCount) + s * 7) % colCount];
                                 int cell = invMap[(r64 << 6) | c64];
                                 bool isNz = Mod(workRes[cell], p) != 0;
                                 if (isNz != wantNzRes)
                                     continue;
+                                if (requireMultiMode)
+                                {
+                                    bool hitsOther = false;
+                                    for (int mj = 0; mj < tiedCount; mj++)
+                                    {
+                                        if (mj == mi)
+                                            continue;
+                                        int om = tiedModes[mj];
+                                        int oflat = CrossMap4096[om][cell];
+                                        if (((leftMasks[om] >> (oflat >> 6)) & 1UL) != 0 &&
+                                            ((rightMasks[om] >> (oflat & 63)) & 1UL) != 0)
+                                        {
+                                            hitsOther = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!hitsOther)
+                                        continue;
+                                }
                                 bool dup = false;
                                 for (int q = 0; q < candCount; q++)
                                     if (candidateCells[q] == cell)
@@ -203,7 +250,7 @@ internal static partial class RankGpu
                         }
 
                         int cf = MinCrossFlatteningRank(workX, p, workRes);
-                        if (cf > curMinCf)
+                        if (cf > curMinCf && FullFeasible(workX, p))
                         {
                             int e = workRes.Length - workRes.AsSpan().Count(0);
                             int sc = e - 4 * (cf - curMinCf);

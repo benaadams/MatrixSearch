@@ -643,14 +643,17 @@ internal static partial class RankGpu
                                 rawCol[rawLen++] = (ushort)((cell << 4) | prodVal);
                             }
                         }
-                        int avail = maxPoolLen - poolCur;
-                        if (avail >= 4096)
+                        if (qPool.Length - poolCur < 4096)
                         {
-                            poolCur += quotient.ReduceSparseColumn(
-                                ((ReadOnlySpan<ushort>)rawCol)[..rawLen],
-                                colScratch,
-                                qPool.AsSpan(poolCur, 4096));
+                            ushort[] grown = ArrayPool<ushort>.Shared.Rent(Math.Max(qPool.Length * 2, poolCur + 16384));
+                            qPool.AsSpan(0, poolCur).CopyTo(grown);
+                            ArrayPool<ushort>.Shared.Return(qPool);
+                            qPool = grown;
                         }
+                        poolCur += quotient.ReduceSparseColumn(
+                            ((ReadOnlySpan<ushort>)rawCol)[..rawLen],
+                            colScratch,
+                            qPool.AsSpan(poolCur, 4096));
                     }
                 }
                 colStarts[colsB] = poolCur;

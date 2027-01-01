@@ -146,6 +146,7 @@ internal static partial class RankGpu
             lane.CleanBestInvisibleErrors = 4097;
             lane.CleanBestNonlinearCover = 99;
             lane.CleanBestNormalWeight = 4097;
+            lane.CleanBestMaxResidualRank = 17;
             lane.CleanBestShearFailures = 9;
             lane.CleanFirstFailingShear = -1;
             lane.CleanBestPlaneCutFailures = 13;
@@ -154,14 +155,19 @@ internal static partial class RankGpu
             lane.CleanStructErrors = 4097;
             lane.CleanStructTargetHoles = 64;
             lane.CleanStructExactBlocks = 0;
+            lane.CleanStructMaxResidualRank = 17;
             lane.CleanStructShearFailures = 9;
             lane.CleanStructPlaneCutFailures = 13;
             lane.CleanAlt = [];
             lane.CleanAltErrors = 4097;
             lane.CleanAltExactBlocks = 0;
             lane.CleanAltNonlinearCover = 99;
-            var prevPareto = lane.ParetoFrontier.ToArray();
-            lane.ParetoFrontier.Clear();
+            PrimeLane.ParetoPoint[] prevPareto;
+            lock (lane.windowGate)
+            {
+                prevPareto = lane.ParetoFrontier.ToArray();
+                lane.ParetoFrontier.Clear();
+            }
             long savedFeasGains = lane.FeasibleGains, savedFloorGains = lane.FloorEscapeGains, savedCrossGains = lane.CrossRankGains;
             long savedTargetGains = lane.TargetRecoveryGains, savedBlockGains = lane.BlockGains;
             long savedExactGains = lane.ExactBlockGains, savedCleanGains = lane.CleanGains;
@@ -181,9 +187,8 @@ internal static partial class RankGpu
                 if (pt.Factors.Length != w)
                     continue;
                 int[] cRes = FieldResidual(pt.Factors, p);
-                int? prevRep = pt.RepairBound is > 0 and < ParetoRepairBoundCap ? pt.RepairBound : null;
                 UpdateFeasibleChampions(lane, pt.Factors, cRes.Count(v => v != 0), out _,
-                    residual: cRes, precomputedRepBound: prevRep, isRefresh: true);
+                    residual: cRes, isRefresh: true);
             }
             lane.FeasibleGains = savedFeasGains;
             lane.FloorEscapeGains = savedFloorGains;

@@ -118,7 +118,7 @@ internal static partial class RankGpu
         internal static bool ParetoWeakDominates(in PrimeLane.ParetoPoint a, in PrimeLane.ParetoPoint b) =>
             a.Errors <= b.Errors &&
             a.MinCrossRank >= b.MinCrossRank &&
-            a.RepairBound <= b.RepairBound &&
+            Math.Min(a.RepairBound, ParetoRepairBoundCap) <= Math.Min(b.RepairBound, ParetoRepairBoundCap) &&
             a.DeficientBlocks <= b.DeficientBlocks &&
             a.BlockDeficit <= b.BlockDeficit &&
             a.SpanDeficientBlocks <= b.SpanDeficientBlocks &&
@@ -198,7 +198,8 @@ internal static partial class RankGpu
         internal static double UpdateFeasibleChampions(PrimeLane lane, int[] y, int errors, out bool anyRecord,
             int[]? residual = null, bool? precheckedFeasible = null, int[]? precomputedCfRanks = null,
             int? precomputedRepBound = null, SubproblemSummary? precomputedSub216 = null, bool isRefresh = false,
-            PrecomputedCleanInfo? precomputedClean = null, bool allowCrossPrimeTransfer = true)
+            PrecomputedCleanInfo? precomputedClean = null, bool allowCrossPrimeTransfer = true,
+            int precomputedRepBoundCheckedMax = 64)
         {
             anyRecord = false;
             int blockCeil = BlockErrorCeiling(lane.Rank);
@@ -371,15 +372,27 @@ internal static partial class RankGpu
 
             // (2) Independent minimum replacement-bound champion (never gated by FeasibleBest).
             int? computedRep = precomputedRepBound;
+            int computedRepCheckedMax = precomputedRepBound.HasValue ? precomputedRepBoundCheckedMax : 0;
             if (errors <= repCeil)
             {
                 int maxUseful = lane.ComputeMaxUsefulRepairBound(errors, cfMin, in sub216, targetHoles);
                 long tR = Phases.Mark();
-                int repBound = computedRep ?? (maxUseful > 0
-                    ? MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216, flatInlineBudgetMs: 0.75)
-                    : lane.MinRepairBound + 1);
+                int repBound;
+                if (computedRep is { } cRep && (cRep <= computedRepCheckedMax || computedRepCheckedMax >= maxUseful))
+                {
+                    repBound = cRep;
+                }
+                else if (maxUseful > 0)
+                {
+                    repBound = MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216, flatInlineBudgetMs: 0.75);
+                    computedRep = repBound;
+                    computedRepCheckedMax = repBound <= maxUseful ? 64 : maxUseful;
+                }
+                else
+                {
+                    repBound = lane.MinRepairBound + 1;
+                }
                 Phases.Named("champ.replacementBound", tR);
-                computedRep = repBound;
                 if (lane.RepairBest.Length != lane.Rank * Width ||
                     repBound < lane.MinRepairBound ||
                     (repBound == lane.MinRepairBound && errors < lane.RepairErrors))
@@ -495,8 +508,10 @@ internal static partial class RankGpu
                 {
                     long tR2 = Phases.Mark();
                     int paretoScreenCap = errors <= lane.RepairErrors || errors <= lane.FeasibleErrors + 2 ? 256 : 64;
-                    int repForPareto = computedRep ?? MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216,
-                        flatInlineBudgetMs: 0.75, screenMaxSets: paretoScreenCap);
+                    int repForPareto = computedRep is { } cRep2 && (cRep2 <= computedRepCheckedMax || computedRepCheckedMax >= maxUseful)
+                        ? cRep2
+                        : MinReplacementBoundBounded(y, p, res, cfMin, maxUseful, lane.BasisInv, sub216,
+                            flatInlineBudgetMs: 0.75, screenMaxSets: paretoScreenCap);
                     Phases.Named("champ.replacementBound", tR2);
                     long tP = Phases.Mark();
                     bool inserted = TryInsertParetoPoint(lane, new(y, errors, cfMin, repForPareto, defBlocks, blockDeficit, targetHoles, spanDefBlocks, exactBlocks, pairedDefBlocks, rankSumDefBlocks));

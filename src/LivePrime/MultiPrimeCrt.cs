@@ -868,41 +868,52 @@ internal static partial class RankGpu
             ReadOnlySpan<int> y, int q, Span<int> intResidual,
             out int mod2Errors, out int modQErrors, out int mod2QErrors, out long centeredNormSq, out bool exactOverZ)
         {
-            intResidual[..4096].Clear();
+            mod2Errors = 4097;
+            modQErrors = 4097;
+            mod2QErrors = 4097;
+            centeredNormSq = long.MaxValue;
+            exactOverZ = false;
+            if (q is not (2 or 4 or 8) || y.Length == 0 || y.Length % Width != 0 || intResidual.Length < 4096)
+                return;
+
+            long[] exactRes = new long[4096];
             for (int i = 0; i < 4; i++)
                 for (int j = 0; j < 4; j++)
                     for (int k = 0; k < 4; k++)
-                        intResidual[(4 * i + j) * 256 + (4 * j + k) * 16 + 4 * k + i] = q;
+                        exactRes[(4 * i + j) * 256 + (4 * j + k) * 16 + 4 * k + i] = q;
 
             for (int t = 0; t < y.Length; t += Width)
             {
                 for (int a = 0; a < 16; a++)
                 {
-                    int va = y[t + a];
+                    long va = y[t + a];
                     if (va == 0)
                         continue;
                     for (int b = 0; b < 16; b++)
                     {
-                        int ab = va * y[t + 16 + b];
+                        long ab = va * y[t + 16 + b];
                         if (ab == 0)
                             continue;
                         int baseIdx = 256 * a + 16 * b;
                         for (int c = 0; c < 16; c++)
-                            intResidual[baseIdx + c] -= ab * y[t + 32 + c];
+                            exactRes[baseIdx + c] -= ab * y[t + 32 + c];
                     }
                 }
             }
 
-            int m = 2 * q, mMask = m - 1, qMask = q - 1;
+            int m = 2 * q;
+            long mMask = m - 1, qMask = q - 1;
             int e2 = 0, eq = 0, e2q = 0;
             long normSq = 0;
             bool allZeroZ = true;
             for (int h = 0; h < 4096; h++)
             {
-                int r = intResidual[h];
+                long r = exactRes[h];
                 if (r != 0)
                     allZeroZ = false;
-                int u = r & mMask;
+                int u = (int)(r & mMask);
+                int c = u >= q ? u - m : u;
+                intResidual[h] = (int)Math.Clamp(r, int.MinValue / 2, int.MaxValue / 2);
                 if (u != 0)
                 {
                     e2q++;
@@ -910,7 +921,6 @@ internal static partial class RankGpu
                         e2++;
                     if ((u & qMask) != 0)
                         eq++;
-                    int c = u >= q ? u - m : u;
                     normSq += (long)c * c;
                 }
             }
@@ -921,6 +931,40 @@ internal static partial class RankGpu
             exactOverZ = allZeroZ;
         }
 
+        private static bool TryConvertCrtCandidatesToExactScaled(
+            ReadOnlySpan<CrtProductCandidate> chosen, out int[] scaledRational)
+        {
+            scaledRational = [];
+            int rank = chosen.Length;
+            if (rank == 0)
+                return false;
+            int[] scaled = new int[rank * Width];
+            for (int t = 0; t < rank; t++)
+            {
+                var c = chosen[t];
+                if (c.Den <= 0 || Scale % c.Den != 0)
+                    return false;
+                int p0Max = c.L0.Max(Math.Abs), p1Max = c.L1.Max(Math.Abs), p2Max = c.L2.Max(Math.Abs);
+                int carry = p0Max <= p1Max && p0Max <= p2Max ? 0 : (p1Max <= p2Max ? 1 : 2);
+                for (int a = 0; a < 3; a++)
+                {
+                    int[] leg = a == 0 ? c.L0 : (a == 1 ? c.L1 : c.L2);
+                    long factor = a == carry ? (long)c.Num * (Scale / c.Den) : Scale;
+                    for (int j = 0; j < 16; j++)
+                    {
+                        long val = factor * leg[j];
+                        if (Math.Abs(val) > int.MaxValue / 2)
+                            return false;
+                        scaled[Width * t + 16 * a + j] = (int)val;
+                    }
+                }
+            }
+            if (!HasProducts(scaled) || !Exact(scaled))
+                return false;
+            scaledRational = scaled;
+            return true;
+        }
+
         private static bool TryConvertExactDyadicToScaledRational(ReadOnlySpan<int> y, int q, out int[] scaledRational)
         {
             scaledRational = [];
@@ -928,18 +972,74 @@ internal static partial class RankGpu
                 return false;
 
             int[] scaled = new int[y.Length];
-            int leg0Scale = Scale / q;
+            long reducedScale = Scale / q;
             for (int t = 0; t < y.Length; t += Width)
             {
+                int m0 = 0, m1 = 0, m2 = 0;
                 for (int c = 0; c < 16; c++)
-                    scaled[t + c] = y[t + c] * leg0Scale;
-                for (int c = 16; c < Width; c++)
-                    scaled[t + c] = y[t + c] * Scale;
+                {
+                    m0 = Math.Max(m0, Math.Abs(y[t + c]));
+                    m1 = Math.Max(m1, Math.Abs(y[t + 16 + c]));
+                    m2 = Math.Max(m2, Math.Abs(y[t + 32 + c]));
+                }
+                // Place the smaller multiplier Scale / q on the highest-peak leg to maximize overflow headroom.
+                int carry = m0 >= m1 && m0 >= m2 ? 0 : (m1 >= m2 ? 1 : 2);
+                for (int a = 0; a < 3; a++)
+                {
+                    long mul = a == carry ? reducedScale : Scale;
+                    for (int c = 0; c < 16; c++)
+                    {
+                        long val = mul * y[t + 16 * a + c];
+                        if (Math.Abs(val) > int.MaxValue / 2)
+                            return false;
+                        scaled[t + 16 * a + c] = (int)val;
+                    }
+                }
             }
             if (!HasProducts(scaled) || !Exact(scaled))
                 return false;
             scaledRational = scaled;
             return true;
+        }
+
+        internal static long ComputeDyadicCandidateAvgAdelicHeightMilli(ReadOnlySpan<int> y, int q)
+        {
+            if (q <= 0 || y.Length == 0 || y.Length % Width != 0)
+                return long.MaxValue;
+            int rank = y.Length / Width;
+            Span<int> p0 = stackalloc int[16], p1 = stackalloc int[16], p2 = stackalloc int[16];
+            long total = 0;
+            for (int t = 0; t < rank; t++)
+            {
+                int bt = Width * t;
+                int g0 = 0, g1 = 0, g2 = 0;
+                for (int c = 0; c < 16; c++)
+                {
+                    int v0 = Math.Abs(y[bt + c]);
+                    int v1 = Math.Abs(y[bt + 16 + c]);
+                    int v2 = Math.Abs(y[bt + 32 + c]);
+                    if (v0 != 0)
+                        g0 = g0 == 0 ? v0 : IntGcd(g0, v0);
+                    if (v1 != 0)
+                        g1 = g1 == 0 ? v1 : IntGcd(g1, v1);
+                    if (v2 != 0)
+                        g2 = g2 == 0 ? v2 : IntGcd(g2, v2);
+                }
+                if (g0 == 0 || g1 == 0 || g2 == 0)
+                    return long.MaxValue;
+                for (int c = 0; c < 16; c++)
+                {
+                    p0[c] = y[bt + c] / g0;
+                    p1[c] = y[bt + 16 + c] / g1;
+                    p2[c] = y[bt + 32 + c] / g2;
+                }
+                long wNumL = (long)g0 * g1 * g2;
+                int gW = (int)BigInteger.GreatestCommonDivisor(new BigInteger(wNumL), q);
+                int wNum = (int)Math.Min(int.MaxValue, wNumL / gW);
+                int wDen = q / gW;
+                total += ComputeAdelicProductProjectiveHeightMilli(p0, p1, p2, wNum, wDen);
+            }
+            return total / rank;
         }
 
         // Bounded coordinate-descent polish on [-q, q - 1]^{48 R} minimizing (mod2Errors, modQErrors, mod2QErrors, centeredNormSq)
@@ -949,10 +1049,18 @@ internal static partial class RankGpu
             Span<int> y, int q, out int mod2Errors, out int modQErrors, out int mod2QErrors, out long centeredNormSq,
             int maxSweeps = 2)
         {
+            if (q is not (2 or 4 or 8) || y.Length == 0 || y.Length % Width != 0)
+            {
+                mod2Errors = 4097;
+                modQErrors = 4097;
+                mod2QErrors = 4097;
+                centeredNormSq = long.MaxValue;
+                return;
+            }
             int[] intRes = new int[4096];
             EvaluateDyadicCenteredResidual(y, q, intRes,
                 out mod2Errors, out modQErrors, out mod2QErrors, out centeredNormSq, out bool exactZ);
-            if (exactZ || q is not (2 or 4 or 8) || y.Length == 0 || y.Length % Width != 0)
+            if (exactZ)
                 return;
 
             int m = 2 * q, mMask = m - 1, qMask = q - 1;
@@ -1108,7 +1216,18 @@ internal static partial class RankGpu
             ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1,
             out int[] dyadicFactors, out int dyadicScaleQ,
             out int mod2Errors, out int modQErrors, out int mod2QErrors, out long centeredNormSq,
-            out int[]? exactScaledRational)
+            out int[]? exactScaledRational) =>
+            TrySynthesizeDyadicCenteredCandidate(
+                x0, p0, x1, p1,
+                out dyadicFactors, out dyadicScaleQ,
+                out mod2Errors, out modQErrors, out mod2QErrors, out centeredNormSq,
+                out exactScaledRational, out _);
+
+        internal static bool TrySynthesizeDyadicCenteredCandidate(
+            ReadOnlySpan<int> x0, int p0, ReadOnlySpan<int> x1, int p1,
+            out int[] dyadicFactors, out int dyadicScaleQ,
+            out int mod2Errors, out int modQErrors, out int mod2QErrors, out long centeredNormSq,
+            out int[]? exactScaledRational, out long avgAdelicHeightMilli)
         {
             dyadicFactors = [];
             dyadicScaleQ = 2;
@@ -1117,6 +1236,7 @@ internal static partial class RankGpu
             mod2QErrors = 4097;
             centeredNormSq = long.MaxValue;
             exactScaledRational = null;
+            avgAdelicHeightMilli = long.MaxValue;
 
             if (p0 <= 2 || p1 <= 2 || p0 == p1 || (p0 & 1) == 0 || (p1 & 1) == 0 ||
                 x0.Length == 0 || x0.Length != x1.Length || x0.Length % Width != 0)
@@ -1224,24 +1344,47 @@ internal static partial class RankGpu
             }
 
             int maxDen = 2;
+            long preHeightSum = 0;
             for (int t = 0; t < rank; t++)
+            {
                 if (chosen[t].Den > maxDen)
                     maxDen = chosen[t].Den;
+                preHeightSum += chosen[t].AdelicHeightMilli;
+            }
             int q = maxDen <= 2 ? 2 : maxDen <= 4 ? 4 : 8;
+            int logQ = BitOperations.Log2((uint)q);
 
+            // Distribute 2-adic factors of mulCarry = c.Num * (q / c.Den) across the three primitive legs
+            // with exponent <= log_2(q) per leg so no primitive leg ever vanishes modulo 2q = 2^{log_2(q)+1}
+            // and P(centered) == P(rawZ) (mod 2q) holds identically even for even-integer product weights.
             int[] rawZ = new int[x0.Length];
+            Span<int> legTwoExp = stackalloc int[3];
             for (int t = 0; t < rank; t++)
             {
                 var c = chosen[t];
-                if (c.Den <= 0 || q % c.Den != 0)
+                if (c.Den <= 0 || q % c.Den != 0 || c.Num == 0)
                     return false;
                 int nnz0 = CountNonzero(c.L0), nnz1 = CountNonzero(c.L1), nnz2 = CountNonzero(c.L2);
                 int carry = nnz0 <= nnz1 && nnz0 <= nnz2 ? 0 : (nnz1 <= nnz2 ? 1 : 2);
                 int mulCarry = c.Num * (q / c.Den);
+                int tz = BitOperations.TrailingZeroCount((uint)Math.Abs(mulCarry));
+                int oddPart = mulCarry / (1 << tz);
+
+                legTwoExp.Clear();
+                int remTz = Math.Min(tz, 3 * logQ);
+                for (int step = 0; step < 3 && remTz > 0; step++)
+                {
+                    int a = (carry + step) % 3;
+                    int take = Math.Min(logQ, remTz);
+                    legTwoExp[a] = take;
+                    remTz -= take;
+                }
+                int extraShiftOnCarry = tz - Math.Min(tz, 3 * logQ);
+
                 for (int a = 0; a < 3; a++)
                 {
                     int[] leg = a == 0 ? c.L0 : (a == 1 ? c.L1 : c.L2);
-                    int mul = a == carry ? mulCarry : 1;
+                    int mul = (1 << legTwoExp[a]) * (a == carry ? (oddPart << extraShiftOnCarry) : 1);
                     for (int k = 0; k < 16; k++)
                         rawZ[Width * t + 16 * a + k] = leg[k] * mul;
                 }
@@ -1250,57 +1393,69 @@ internal static partial class RankGpu
             int[] intRes = new int[4096];
             EvaluateDyadicCenteredResidual(rawZ, q, intRes,
                 out mod2Errors, out modQErrors, out mod2QErrors, out centeredNormSq, out bool exactZ);
-            if (exactZ && TryConvertExactDyadicToScaledRational(rawZ, q, out int[] directExact))
+            if (exactZ &&
+                (TryConvertCrtCandidatesToExactScaled(chosen, out int[] directExact) ||
+                 TryConvertExactDyadicToScaledRational(rawZ, q, out directExact)))
             {
                 dyadicFactors = rawZ;
                 dyadicScaleQ = q;
                 exactScaledRational = directExact;
+                avgAdelicHeightMilli = preHeightSum / rank;
                 return true;
             }
 
-            // Center onto [-q, q - 1] modulo 2q while preserving non-empty legs where possible, then run 2-sweep dyadic polish.
             int m2q = 2 * q;
             int[] centered = new int[rawZ.Length];
             for (int t = 0; t < rank; t++)
             {
                 int bt = Width * t;
+                var c = chosen[t];
+                int nnz0 = CountNonzero(c.L0), nnz1 = CountNonzero(c.L1), nnz2 = CountNonzero(c.L2);
+                int carry = nnz0 <= nnz1 && nnz0 <= nnz2 ? 0 : (nnz1 <= nnz2 ? 1 : 2);
+                int mulCarry = c.Num * (q / c.Den);
+                int tz = BitOperations.TrailingZeroCount((uint)Math.Abs(mulCarry));
+                int oddPart = mulCarry / (1 << tz);
+                legTwoExp.Clear();
+                int remTz = Math.Min(tz, 3 * logQ);
+                for (int step = 0; step < 3 && remTz > 0; step++)
+                {
+                    int a = (carry + step) % 3;
+                    int take = Math.Min(logQ, remTz);
+                    legTwoExp[a] = take;
+                    remTz -= take;
+                }
+
                 for (int a = 0; a < 3; a++)
                 {
+                    int[] leg = a == 0 ? c.L0 : (a == 1 ? c.L1 : c.L2);
+                    int mul = (1 << legTwoExp[a]) * (a == carry ? oddPart : 1);
                     int off = bt + 16 * a;
                     bool anyNz = false;
-                    int maxOrigIdx = 0, maxOrigAbs = -1;
-                    for (int c = 0; c < 16; c++)
+                    for (int k = 0; k < 16; k++)
                     {
-                        int orig = rawZ[off + c];
-                        if (Math.Abs(orig) > maxOrigAbs)
-                        {
-                            maxOrigAbs = Math.Abs(orig);
-                            maxOrigIdx = c;
-                        }
-                        int v = orig & (m2q - 1);
+                        int v = (leg[k] * mul) & (m2q - 1);
                         if (v >= q)
                             v -= m2q;
-                        centered[off + c] = v;
+                        centered[off + k] = v;
                         if (v != 0)
                             anyNz = true;
                     }
                     if (!anyNz)
-                    {
-                        if (maxOrigAbs <= 0)
-                            return false;
-                        centered[off + maxOrigIdx] = -q;
-                    }
+                        return false;
                 }
             }
 
             PolishDyadicCenteredResidue(centered, q,
                 out mod2Errors, out modQErrors, out mod2QErrors, out centeredNormSq, maxSweeps: 2);
-            if (mod2QErrors == 0 && centeredNormSq == 0 &&
-                TryConvertExactDyadicToScaledRational(centered, q, out int[] polishedExact))
+            if (mod2QErrors == 0 && centeredNormSq == 0)
             {
-                exactScaledRational = polishedExact;
+                EvaluateDyadicCenteredResidual(centered, q, intRes,
+                    out mod2Errors, out modQErrors, out mod2QErrors, out centeredNormSq, out bool centeredExactZ);
+                if (centeredExactZ && TryConvertExactDyadicToScaledRational(centered, q, out int[] polishedExact))
+                    exactScaledRational = polishedExact;
             }
 
+            avgAdelicHeightMilli = ComputeDyadicCandidateAvgAdelicHeightMilli(centered, q);
             dyadicFactors = centered;
             dyadicScaleQ = q;
             return true;
