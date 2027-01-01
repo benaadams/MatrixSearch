@@ -463,6 +463,7 @@ internal static partial class RankGpu
         // Repairs found since this search last looked; the caller delivers them to Lift.
         private void CollectExactFlats(bool finish)
         {
+            Exception? workerFault = null;
             // A drop set still on the thread pool is settled before anything freezes the state.
             if (finish)
             {
@@ -471,11 +472,21 @@ internal static partial class RankGpu
                     worker = flatWorker;
                 if (worker != null)
                 {
-                    worker.GetAwaiter().GetResult();
-                    lock (flatGate)
+                    try
                     {
-                        if (ReferenceEquals(flatWorker, worker) && flatPending.Count == 0)
-                            flatWorker = null;
+                        worker.GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        workerFault = ex;
+                    }
+                    finally
+                    {
+                        lock (flatGate)
+                        {
+                            if (ReferenceEquals(flatWorker, worker) && flatPending.Count == 0)
+                                flatWorker = null;
+                        }
                     }
                 }
             }
@@ -487,6 +498,8 @@ internal static partial class RankGpu
             }
             foreach (var (p, factors) in fresh)
                 QueueWorkerHit(factors, p);
+            if (workerFault != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(workerFault).Throw();
         }
 
         // Verdict on dropping the products of `set` from `x`. A live verdict comes with the full

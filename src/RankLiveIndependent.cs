@@ -437,17 +437,20 @@ internal static partial class RankGpu
             return (lane, lane.Current, images, terms, axes, floor);
         }
 
-        private (int[]? Hit, double Reward) CommitSignedResult(PrimeLane lane, int[] x, int errors, float ms)
+        private (int[]? Hit, double Reward) CommitSignedResult(PrimeLane lane, int[] x, int errors, float ms, bool queueHitsOnly = false)
         {
             int p = lane.P;
             lane.KernelMs += ms;
             if (errors == 0)
-                return (Lift(CompactHit(x), p, liveLiftCeiling), 4);
+            {
+                QueueWorkerHit(x, p);
+                return (queueHitsOnly ? null : TakeWorkerProof(), 4);
+            }
             if (!HasProducts(x))
                 return (null, 0);
             lane.Current = x;
             double reward = UpdateFeasibleChampions(lane, x, errors, out bool feasRecord);
-            if (feasRecord && errors <= 128 && OfferOrbit(p, "orbit/" + lane.Origin, x, errors) is { } bridgedFeas)
+            if (feasRecord && errors <= 128 && OfferOrbit(p, "orbit/" + lane.Origin, x, errors, queueHitsOnly) is { } bridgedFeas)
                 return (bridgedFeas, 4);
             if (errors < lane.Errors)
             {
@@ -456,7 +459,7 @@ internal static partial class RankGpu
                 lane.Best = x;
                 lane.LastGain = lane.Visits;
                 lane.Gains++;
-                if (OfferOrbit(p, "orbit/" + lane.Origin, x, errors) is { } bridged)
+                if (OfferOrbit(p, "orbit/" + lane.Origin, x, errors, queueHitsOnly) is { } bridged)
                     return (bridged, 4);
             }
             return (null, reward);
@@ -636,8 +639,7 @@ internal static partial class RankGpu
             if (pending.Workspaces != null)
                 Interlocked.Exchange(ref spareSignedWorkspaces, pending.Workspaces);
             Phases.Add(SignedEngine, Phases.Process, pending.GpuWork.ProcessMs);
-            var (_, reward) = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results, retainAllInQueue: true);
-            pendingSignedReward += reward;
+            _ = CommitSignedBatchResults(pending.Plan, pending.GpuWork.Results, retainAllInQueue: true);
         }
 
         private (int[]? Hit, double Reward) CommitSignedBatchResults(
@@ -657,7 +659,17 @@ internal static partial class RankGpu
                 }
                 if ((idx & 1) == 0)
                 {
-                    var (sHit, sRew) = CommitSignedResult(plan.Items[idx / 2].SignedLane, x, errors, ms);
+                    var sLane = plan.Items[idx / 2].SignedLane;
+                    if (errors == 0)
+                    {
+                        // Queue every zero-error Signed/Tied endpoint before lifting so an I/O fault on one slot
+                        // never drops sibling hits in the same batch.
+                        sLane.KernelMs += ms;
+                        QueueWorkerHit(x, sLane.P);
+                        totalReward += 4;
+                        continue;
+                    }
+                    var (sHit, sRew) = CommitSignedResult(sLane, x, errors, ms, queueHitsOnly: true);
                     totalReward += sRew;
                     QueueVerifiedProof(sHit);
                 }
@@ -667,13 +679,13 @@ internal static partial class RankGpu
                     lane.KernelMs += ms;
                     if (errors == 0)
                     {
-                        QueueVerifiedProof(Lift(CompactHit(x), lane.P, liveLiftCeiling));
+                        QueueWorkerHit(x, lane.P);
                         totalReward += 4;
                         continue;
                     }
                     lane.Current = x;
                     double reward = UpdateFeasibleChampions(lane, x, errors, out bool feasRecord);
-                    if (feasRecord && errors <= 160 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors) is { } bridgedFeas)
+                    if (feasRecord && errors <= 160 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors, queueHitsOnly: true) is { } bridgedFeas)
                     {
                         QueueVerifiedProof(bridgedFeas);
                         totalReward += 4;
@@ -689,7 +701,7 @@ internal static partial class RankGpu
                     lane.Best = x;
                     lane.Gains++;
                     totalReward += reward;
-                    if (errors <= 256 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors) is { } bridged)
+                    if (errors <= 256 && OfferOrbit(lane.P, "tied/" + lane.Origin, x, errors, queueHitsOnly: true) is { } bridged)
                     {
                         QueueVerifiedProof(bridged);
                         totalReward += 4;
@@ -697,7 +709,13 @@ internal static partial class RankGpu
                 }
             }
             Phases.Add(SignedEngine, Phases.Commit, commitStart);
-            return (retainAllInQueue ? null : TakeWorkerProof(), totalReward);
+            if (retainAllInQueue)
+            {
+                pendingSignedReward += totalReward;
+                LiftPendingRawWorkerHits();
+                return (null, totalReward);
+            }
+            return (TakeWorkerProof(), totalReward);
         }
 
         internal (int[]? Hit, double Ms, double Reward) ConsumeOrRunSignedBatch(int seed, int pairs = 6,

@@ -20,6 +20,8 @@ internal static partial class RankGpu
         internal readonly Task<StartsBatch>?[] prepared = new Task<StartsBatch>?[2];
         internal readonly Queue<Task<GpuRecovery[]>>[] gpuRecoveries = [new(), new()];
         private readonly Queue<int[]>[] gpuProofs = [new(), new()];
+        internal void EnqueueGpuProofForTest(int slot, int[] proof) => gpuProofs[slot].Enqueue(proof);
+        internal int PendingGpuProofCountForTest(int slot) => gpuProofs[slot].Count;
 
         private Task<StartsBatch> Prepare(int slot, int seed, Candidate[] parents, long visit)
         {
@@ -227,6 +229,56 @@ internal static partial class RankGpu
                 unused.GetAwaiter().GetResult();
             }
             return gpuProofs[slot].TryDequeue(out var proof) ? proof : null;
+        }
+
+        private void CollectGpuForDrain(int slot, int round, List<Candidate> fresh, ref List<Exception>? errors)
+        {
+            while (gpuProofs[slot].TryDequeue(out var preQueued))
+                QueueVerifiedProof(preQueued);
+            int beforeGpu = fresh.Count;
+            var jobs = gpuRecoveries[slot];
+            while (jobs.TryDequeue(out var job))
+            {
+                try
+                {
+                    AcceptGpu(slot, round, fresh, job.GetAwaiter().GetResult());
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+            if (prepared[slot] is { } unused)
+            {
+                prepared[slot] = null;
+                try
+                {
+                    unused.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+            while (gpuProofs[slot].TryDequeue(out var proof))
+                QueueVerifiedProof(proof);
+            if (fresh.Count > beforeGpu)
+            {
+                try
+                {
+                    double gain = Remember(slot, fresh.Skip(beforeGpu), 5);
+                    double reward = Math.Min(2, Math.Log(1 + 100 * gain));
+                    Allocation.Signal[5] += reward;
+                    Allocation.LifetimeReward[5] += reward;
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
         }
     }
 }

@@ -46,7 +46,7 @@ internal static partial class RankGpu
             BridgeOrbits();
         }
 
-        internal void BridgeOrbits()
+        internal void BridgeOrbits(bool queueHitsOnly = false)
         {
             foreach (var lane in Modular.Lanes.Where(l => l.P is 7 or 11 or 13 && l.Rank is >= 40 and <= 47 &&
                 (!Skip47 || l.Rank < 47) && l.BestErrors > 0 && l.BestErrors <= OrbitLimit(l.Rank)))
@@ -57,20 +57,21 @@ internal static partial class RankGpu
                     continue;
                 var x = lane.Leader.SelectMany(b => b.Factors.Select((v, i) => i % Width < 16 ? Mod(v * b.Weight, lane.P) : Mod(v, lane.P))).ToArray();
                 if (HasProducts(x))
-                    OfferOrbit(lane.P, name, x, lane.BestErrors);
+                    OfferOrbit(lane.P, name, x, lane.BestErrors, queueHitsOnly);
             }
         }
 
-        private int[]? OfferOrbit(int p, string name, int[] x, int initial)
+        private int[]? OfferOrbit(int p, string name, int[] x, int initial, bool queueHitsOnly = false)
         {
             int rank = x.Length / Width;
             var (sparse, errors, basisInv) = SparseOrbitWithFrame(x, p, initial, maxSteps: initial > 64 ? 48 : 64);
             int absorbed = 0;
             if (errors > 0 && (name.StartsWith("loop/", StringComparison.Ordinal) || name.StartsWith("tied/", StringComparison.Ordinal)))
-            {
                 (sparse, errors, absorbed) = AbsorbAndRefill(sparse, p);
-                if (errors == 0)
-                    return Lift(CompactHit(sparse), p, 48);
+            if (errors == 0)
+            {
+                QueueWorkerHit(sparse, p);
+                return queueHitsOnly ? null : TakeWorkerProof(48);
             }
             AddPrime(p, name, sparse, errors, basisInv);
             var start = PrimeLanes.Single(l => l.P == p && l.Rank == rank && l.Origin == name);
@@ -209,7 +210,7 @@ internal static partial class RankGpu
                 Publish(exact.GetRawText());
         }
 
-        internal int[]? CollectResearch(int slot, bool finish)
+        internal int[]? CollectResearch(int slot, bool finish, bool queueHitsOnly = false)
         {
             if (borderJobs[slot] is { } job && (finish || job.IsCompleted))
             {
@@ -235,13 +236,74 @@ internal static partial class RankGpu
                 var (p, x) = pending.GetAwaiter().GetResult();
                 Modular = workspace!.ShallowSnapshot();
                 if (p is 7 or 11 or 13)
-                    BridgeOrbits();
+                    BridgeOrbits(queueHitsOnly);
                 if (!FieldResidual(x, p).Any(v => v != 0))
-                    return Lift(x, p, 48);
+                {
+                    QueueWorkerHit(x, p);
+                    return queueHitsOnly ? null : TakeWorkerProof(48);
+                }
                 if (x.Length / Width is 46 or 47 && p is not (11 or 13) && HasProducts(x))
                     Defect.Seed(x, p);
             }
             return null;
+        }
+
+        private void CollectResearchForDrain(int slot, ref List<Exception>? errors)
+        {
+            if (borderJobs[slot] is { } job)
+            {
+                borderJobs[slot] = null;
+                try
+                {
+                    var (result, certificate) = job.GetAwaiter().GetResult();
+                    int index = (result.Degree - 1) * 2 + slot;
+                    BorderTrials[index]++;
+                    if (result.Loss < (Border[index]?.Loss ?? double.MaxValue))
+                        Border[index] = result;
+                    if (certificate != null)
+                        PublishBorder(certificate, $"border-{47 - slot}-{result.Degree}");
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+            if (recoverJobs[slot] is { } task)
+            {
+                recoverJobs[slot] = null;
+                try
+                {
+                    ReconstructionTrials[slot]++;
+                    if (task.GetAwaiter().GetResult() is { } json)
+                        Publish(json);
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
+            if (modularJob is { } pending)
+            {
+                modularJob = null;
+                try
+                {
+                    var (p, x) = pending.GetAwaiter().GetResult();
+                    Modular = workspace!.ShallowSnapshot();
+                    if (p is 7 or 11 or 13)
+                        BridgeOrbits(queueHitsOnly: true);
+                    if (!FieldResidual(x, p).Any(v => v != 0))
+                        QueueWorkerHit(x, p);
+                    else if (x.Length / Width is 46 or 47 && p is not (11 or 13) && HasProducts(x))
+                        Defect.Seed(x, p);
+                }
+                catch (Exception ex)
+                {
+                    errors ??= [];
+                    errors.Add(ex);
+                }
+            }
         }
     }
 }

@@ -45,7 +45,9 @@ internal static partial class RankGpu
         {
             if (!final && !_pending.IsCompleted)
                 return;
-            _pending.GetAwaiter().GetResult();
+            Exception? priorPendingFault = DrainPendingTask();
+            if (!final && priorPendingFault != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(priorPendingFault).Throw();
 
             // Always include the final CPU proof and cursor, even within a save interval.
             if (!final && !Due(state))
@@ -61,7 +63,28 @@ internal static partial class RankGpu
             _queued = state.Rounds;
             _lastTime = state.Seconds;
             if (final)
-                _pending.GetAwaiter().GetResult();
+            {
+                Exception? finalWriteFault = DrainPendingTask();
+                if (finalWriteFault != null && priorPendingFault != null)
+                    throw new AggregateException(priorPendingFault, finalWriteFault);
+                if (finalWriteFault != null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(finalWriteFault).Throw();
+            }
+        }
+
+        private Exception? DrainPendingTask()
+        {
+            var task = _pending;
+            _pending = Task.CompletedTask;
+            try
+            {
+                task.GetAwaiter().GetResult();
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
         }
 
         private bool Due(Checkpoint state)
@@ -100,10 +123,16 @@ internal static partial class RankGpu
                 });
                 if (workerFault != null)
                 {
-                    _pending = writeTask;
-                    _queued = state.Rounds;
-                    _lastTime = state.Seconds;
-                    writeTask.GetAwaiter().GetResult();
+                    try
+                    {
+                        writeTask.GetAwaiter().GetResult();
+                        _queued = state.Rounds;
+                        _lastTime = state.Seconds;
+                    }
+                    catch (Exception writeFault)
+                    {
+                        throw new AggregateException(workerFault, writeFault);
+                    }
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(workerFault).Throw();
                 }
                 return writeTask;
@@ -134,7 +163,8 @@ internal static partial class RankGpu
         {
             try
             {
-                _pending.GetAwaiter().GetResult();
+                if (DrainPendingTask() is { } unobservedFault)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(unobservedFault).Throw();
             }
             finally
             {

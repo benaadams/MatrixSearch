@@ -2328,4 +2328,439 @@ public sealed class GuardedFloorJointStagingAndCokernelSpillTests
             Assert.Equal(errA, restored.CleanAltErrors);
         }
     }
+
+    /// <summary>
+    /// Both Prime and Signed/Tied batches enqueue every zero-error endpoint into PendingWorkerHits before
+    /// attempting any lift, so a locked first or second field write neither drops sibling hits nor poisons Attempted.
+    /// </summary>
+    [Fact]
+    public void MultiHitBatchLiftFailurePreservesAllSiblingEndpointsAcrossPrimeAndSigned()
+    {
+        const int p = 13;
+        var (x48, x49) = BuildExactRank48And49ControlsMod13();
+        int[] filler = LiveState.TraceStart(46, p, new Random(5), true);
+        int fillerErr = CountFieldErrors(filler, p);
+        var op = new Options(7, 0, 0, [46], null, Portfolio: true);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-batchlift-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            foreach (string flavor in new[] { "prime", "signed" })
+            {
+                foreach (int lockIndex in new[] { 0, 1, 2 })
+                {
+                    string folder = Path.Combine(tempDir, $"{flavor}-{lockIndex}");
+                    Directory.CreateDirectory(folder);
+                    using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                    var lane1 = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = filler, Current = filler, Errors = fillerErr };
+                    var lane2 = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = filler, Current = filler, Errors = fillerErr };
+                    if (flavor == "prime")
+                    {
+                        state.PrimeLanes.Add(lane1);
+                        state.PrimeLanes.Add(lane2);
+                        _ = state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(lane1, x49, 0), (lane2, x48, 0)], enqueuePending: true);
+                    }
+                    else
+                    {
+                        state.SignedLanes.Add(lane1);
+                        state.TiedLanes.Add(lane2);
+                        var plan = state.PlanSignedJobsReadOnly(11, pairs: 1, signedTrials: 64, tiedTrials: 64);
+                        state.StageSyntheticPendingSignedForTest(plan, [(x49, 0, 0.5f), (x48, 0, 0.5f)], processMs: 0.2);
+                    }
+
+                    string ckpt = Path.Combine(folder, "checkpoint.json");
+                    using (var locked = File.Open(Path.Combine(folder, $"field-13-{lockIndex}.json.tmp"), FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        using var writer = new CheckpointWriter(ckpt, initialRound: 9);
+                        if (lockIndex == 0)
+                            writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true);
+                        else
+                            _ = Assert.Throws<IOException>(() => writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true));
+                    }
+
+                    Assert.True(File.Exists(ckpt));
+                    Assert.Equal(2, state.PendingWorkerHits.Count);
+                    using var restored = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckpt))!.Live!;
+                    state.CollectPrimeWorkers(finish: true);
+
+                    int expectedCompletedLifts = lockIndex == 0 ? 2 : lockIndex == 1 ? 0 : 1;
+                    Assert.Equal(2, restored.PendingWorkerHits.Count);
+                    Assert.Equal(expectedCompletedLifts, restored.Lifts);
+                    Assert.Equal(expectedCompletedLifts, restored.Attempted.Length);
+
+                    int[]? first = restored.TakeWorkerProof(50);
+                    int[]? second = restored.TakeWorkerProof(50);
+                    Assert.NotNull(first);
+                    Assert.NotNull(second);
+                    Assert.Equal(48 * Width, first.Length);
+                    Assert.Equal(49 * Width, second.Length);
+                    Assert.True(Exact(first));
+                    Assert.True(Exact(second));
+                    Assert.Null(restored.TakeWorkerProof(50));
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Shutdown Drain consumes completed refinement, GPU, and SAT collectors without fixed-cap starvation,
+    /// clears faulted loop tasks before awaiting them, and runs the final raw-hit lift inside RunDrainStep
+    /// so late I/O failures never discard previously verified proofs.
+    /// </summary>
+    [Fact]
+    public async Task ShutdownDrainConsumesRefinementAndGpuProofsDespiteLoopSatOrLatePolishLiftFaults()
+    {
+        const int p = 13;
+        var (x48, x49) = BuildExactRank48And49ControlsMod13();
+        int[] proof48 = LiftField(x48, p, out _) ?? throw new InvalidOperationException("Expected rank-48 control lift");
+        int[] proof49 = LiftField(x49, p, out _) ?? throw new InvalidOperationException("Expected rank-49 control lift");
+        Assert.True(Exact(proof48));
+        Assert.True(Exact(proof49));
+        var op = new Options(7, 0, 0, [46], null, Portfolio: true);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-drainall-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. Refinement task consumption across baseline, blocked raw I/O, and 16 pre-queued permutations.
+            foreach (string scenario in new[] { "baseline", "io-error", "16-hits" })
+            {
+                string folder = Path.Combine(tempDir, scenario);
+                Directory.CreateDirectory(folder);
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                state.Allocation.Skip47 = true;
+                if (scenario == "io-error")
+                    state.PendingWorkerHits.Enqueue(new(p, x49));
+                if (scenario == "16-hits")
+                {
+                    for (int i = 0; i < 16; i++)
+                        state.QueueVerifiedProof([.. proof49[(i * Width)..], .. proof49[..(i * Width)]]);
+                }
+                state.InjectCompletedRefineProofForTest(slot: 1, key: "46-1", proof: proof48);
+
+                string ckpt = Path.Combine(folder, "checkpoint.json");
+                using (var locked = File.Open(Path.Combine(folder, "field-13-1.json.tmp"), FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    if (scenario == "io-error")
+                    {
+                        _ = Assert.Throws<IOException>(() => state.Drain([[], []], [new(), new()], round: 1));
+                    }
+                    else
+                    {
+                        var drained = state.Drain([[], []], [new(), new()], round: 1);
+                        Assert.Equal(scenario == "16-hits" ? 17 : 1, drained.Count);
+                        Assert.Equal(48 * Width, drained[0].Length);
+                        Assert.True(Exact(drained[0]));
+                    }
+                    state.CollectPrimeWorkers(finish: true);
+                    using var writer = new CheckpointWriter(ckpt, initialRound: 9);
+                    writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true);
+                }
+
+                Assert.False(state.HasPendingRefineForTest(slot: 1));
+                using var restored = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckpt))!.Live!;
+                if (scenario == "io-error")
+                {
+                    Assert.Equal(2, restored.PendingWorkerHits.Count);
+                    int[]? first = restored.TakeWorkerProof(50);
+                    int[]? second = restored.TakeWorkerProof(50);
+                    Assert.NotNull(first);
+                    Assert.NotNull(second);
+                    Assert.Equal(48 * Width, first.Length);
+                    Assert.Equal(49 * Width, second.Length);
+                }
+                else
+                {
+                    Assert.Empty(restored.PendingWorkerHits);
+                }
+            }
+
+            // 2. Faulted loopWork surfaces once and still drains gpuProofs[1] into PendingWorkerHits.
+            {
+                string folder = Path.Combine(tempDir, "loop-gpu");
+                Directory.CreateDirectory(folder);
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                state.Allocation.Skip47 = true;
+                state.EnqueueGpuProofForTest(slot: 1, proof48);
+                state.InjectFaultedLoopWorkForTest(new InvalidOperationException("loop failed"));
+
+                var ex = Assert.Throws<InvalidOperationException>(() => state.Drain([[], []], [new(), new()], round: 1));
+                Assert.Equal("loop failed", ex.Message);
+                Assert.False(state.HasPendingLoopWorkForTest);
+                Assert.Equal(0, state.PendingGpuProofCountForTest(slot: 1));
+
+                string ckpt = Path.Combine(folder, "loop.json");
+                using (var writer = new CheckpointWriter(ckpt, initialRound: 9))
+                    writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true);
+                using var restored = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckpt))!.Live!;
+                Assert.Single(restored.PendingWorkerHits);
+                int[]? retry = restored.TakeWorkerProof(50);
+                Assert.NotNull(retry);
+                Assert.Equal(48 * Width, retry.Length);
+                Assert.True(Exact(retry));
+
+                var secondDrain = state.Drain([[], []], [new(), new()], round: 1);
+                Assert.Equal(48 * Width, Assert.Single(secondDrain).Length);
+            }
+
+            // 3. Late polish endpoint arriving during SAT drain with a locked field write preserves both 48 and 49.
+            {
+                string folder = Path.Combine(tempDir, "late-polish");
+                Directory.CreateDirectory(folder);
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                state.Allocation.Skip47 = true;
+                var lane = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = x48, Current = x48, Errors = 10 };
+                state.PrimeLanes.Add(lane);
+                _ = state.EnqueueOrFinishSyntheticPrimeForTest(1, lane, x48, candidateErrors: 0, enqueuePending: true);
+                state.CollectPrimeWorkers(finish: true);
+                Assert.Single(state.PendingWorkerHits);
+                Assert.Equal(0, state.PendingWorkerHits.Peek().P);
+
+                Action completeSat = state.InjectDeferredNoOpSatTaskForTest(slot: 0, p, x49);
+                var helper = Task.Run(() =>
+                {
+                    if (!SpinWait.SpinUntil(() => !state.HasPendingSatTaskForTest(slot: 0), TimeSpan.FromSeconds(8)))
+                        throw new TimeoutException("Drain never cleared SAT slot 0");
+                    state.EnqueueCleanPolishOutcomeForTest(lane, [], x49, 0, null, null, null, null, 0, null, null, null);
+                    completeSat();
+                });
+
+                using (var locked = File.Open(Path.Combine(folder, "field-13-2.json.tmp"), FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    _ = Assert.Throws<IOException>(() => state.Drain([[], []], [new(), new()], round: 9));
+                }
+                await helper;
+
+                string ckpt = Path.Combine(folder, "late-checkpoint.json");
+                using (var writer = new CheckpointWriter(ckpt, initialRound: 0))
+                    writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: true);
+
+                using var loaded = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckpt))!.Live!;
+                Assert.Equal(2, loaded.PendingWorkerHits.Count);
+                Assert.Single(loaded.Attempted);
+                int[]? first = loaded.TakeWorkerProof(50);
+                int[]? second = loaded.TakeWorkerProof(50);
+                Assert.NotNull(first);
+                Assert.NotNull(second);
+                Assert.Equal(48 * Width, first.Length);
+                Assert.Equal(49 * Width, second.Length);
+                loaded.PendingWorkerHits.Enqueue(new(p, x48));
+                Assert.Null(loaded.TakeWorkerProof(50));
+            }
+
+            // 4. 16 queued verified permutations do not prevent Drain from surfacing a faulted SAT slot.
+            {
+                string folder = Path.Combine(tempDir, "sat-16");
+                Directory.CreateDirectory(folder);
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                state.Allocation.Skip47 = true;
+                for (int i = 0; i < 16; i++)
+                    state.QueueVerifiedProof([.. proof48[(i * Width)..], .. proof48[..(i * Width)]]);
+                state.InjectFaultedSatTaskForTest(slot: 0, new InvalidOperationException("sat failure"));
+
+                var ex = Assert.Throws<InvalidOperationException>(() => state.Drain([[], []], [new(), new()], round: 9));
+                Assert.Equal("sat failure", ex.Message);
+                Assert.Equal(16, state.PendingWorkerHits.Count);
+
+                // Slot 0 was cleared before awaiting, so a second Drain recovers all 16 proofs and Collect stays clean.
+                var recovered = state.Drain([[], []], [new(), new()], round: 9);
+                Assert.Equal(16, recovered.Count);
+                Assert.Null(state.Collect(1, 9, [], finish: true));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Offering a weaker sheared orbit after an explicit identity-frame leader (either from OfferOrbit or
+    /// OfferOrbit + AcceptJointFeasible) preserves the explicit identity frame and CleanBestErrors.
+    /// </summary>
+    [Fact]
+    public void WeakerShearedOrbitPreservesExplicitIdentityFrameAndCleanBest()
+    {
+        const int rank = 42;
+        const int p = 7;
+        const string name = "tied/H8";
+        int[] orig = LoadFrontierCleanFixture(rank, p);
+        var (leader, le, _) = LiveState.SparseOrbitWithFrame(orig, p, CountFieldErrors(orig, p));
+        int[] sheared = leader.ToArray();
+        sheared[734] = (sheared[734] + 1) % p;
+        int[] inverse = LiveState.ComposeShearBasisInv48(null, p, 0, 3, 2, 1);
+        int[] source = LiveState.UnapplyBasisFrame(sheared, inverse, p);
+        Assert.True(LiveState.FullFeasible(source, p));
+
+        foreach (bool streamMode in new[] { false, true })
+        {
+            using var live = new LiveState { SuppressNewBackgroundCpuForTest = true };
+            if (streamMode)
+            {
+                int[] weaker = leader.ToArray();
+                foreach (int index in new[] { 335, 696 })
+                    weaker[index] = (weaker[index] + 1) % p;
+                Assert.True(LiveState.FullFeasible(weaker, p));
+                _ = live.OfferOrbitForTest(p, name, weaker, CountFieldErrors(weaker, p));
+                LiveState.AcceptJointFeasible(live.PrimeLanes.Single(), leader, le);
+            }
+            else
+            {
+                _ = live.OfferOrbitForTest(p, name, source, CountFieldErrors(source, p));
+                _ = live.OfferOrbitForTest(p, name, leader, le);
+            }
+
+            _ = live.OfferOrbitForTest(p, name, source, CountFieldErrors(source, p));
+            var lane = live.PrimeLanes.Single();
+            Assert.Equal(le, lane.Errors);
+            Assert.Equal(le, lane.CleanBestErrors);
+            Assert.True(lane.Best.AsSpan().SequenceEqual(leader));
+            Assert.True(lane.Current.AsSpan().SequenceEqual(leader));
+            Assert.True(LiveState.IsIdentityFrame48(lane.BasisInv));
+
+            lane.BasisInv = [];
+            live.RefreshLaneDualFrameMetrics(lane);
+            Assert.Equal(le, lane.CleanBestErrors);
+            Assert.True(LiveState.IsIdentityFrame48(lane.BasisInv));
+        }
+    }
+
+    /// <summary>
+    /// CheckpointWriter surfaces both causes without poisoning _pending when a worker fault and temp-file write
+    /// fault coincide, and flushes earned Prime rewards into the periodic checkpoint despite sibling batch faults.
+    /// </summary>
+    [Fact]
+    public void CheckpointWriterRecoversFromSimultaneousWorkerAndWriteFaultsAndPeriodicSaveFlushesPrimeRewards()
+    {
+        const int p = 13;
+        var (x48, _) = BuildExactRank48And49ControlsMod13();
+        var op = new Options(7, 0, 0, [46], null, Portfolio: true);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ms-ckptfault-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. Simultaneous worker fault + locked checkpoint.json.tmp surfaces both causes and permits final-save retry.
+            {
+                string folder = Path.Combine(tempDir, "writer-retry");
+                Directory.CreateDirectory(folder);
+                string ckpt = Path.Combine(folder, "checkpoint.json");
+                int[] filler = LiveState.TraceStart(46, p, new Random(5), true);
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                state.Allocation.Skip47 = true;
+                var lane = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = filler, Current = filler, Errors = CountFieldErrors(filler, p) };
+                state.PrimeLanes.Add(lane);
+                state.StagePrimeBatch(1, 46, 1, batchCount: 1, trials: 64, maxDepth: 1);
+                state.EnqueueUncommittedStagedPrimeForTest(1, [(lane, filler, 1)],
+                    Task.FromException(new InvalidOperationException("worker failed")));
+                _ = state.EnqueueOrFinishSyntheticPrimeForTest(1, lane, x48, candidateErrors: 0, enqueuePending: true);
+
+                using var writer = new CheckpointWriter(ckpt, initialRound: 9);
+                var data = new Checkpoint(op, 10, [[]], 50, Live: state);
+                using (var locked = File.Open(ckpt + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    var agg = Assert.Throws<AggregateException>(() => writer.Save(data, final: false));
+                    Assert.Equal(2, agg.InnerExceptions.Count);
+                    Assert.Contains(agg.InnerExceptions, static e => e is InvalidOperationException && e.Message == "worker failed");
+                    Assert.Contains(agg.InnerExceptions, static e => e is IOException);
+                }
+
+                Assert.False(File.Exists(ckpt));
+                Assert.Single(state.PendingWorkerHits);
+                writer.Save(data, final: true);
+                Assert.True(File.Exists(ckpt));
+                using var restored = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckpt))!.Live!;
+                int[]? proof = restored.TakeWorkerProof(50);
+                Assert.NotNull(proof);
+                Assert.Equal(48 * Width, proof.Length);
+                Assert.True(Exact(proof));
+            }
+
+            // 2. Periodic save flushes accumulated Prime rewards even when a sibling pendingPrime batch threw.
+            {
+                string folder = Path.Combine(tempDir, "periodic-reward");
+                Directory.CreateDirectory(folder);
+                string ckpt = Path.Combine(folder, "fault.json");
+                using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7], directory = folder };
+                state.Allocation.Skip47 = true;
+                int[] t = LiveState.TraceStart(46, p, new Random(5), true);
+                int[] x = LiveState.TraceStart(46, p, new Random(8), true);
+                int te = CountFieldErrors(t, p), xe = CountFieldErrors(x, p);
+                if (te < xe)
+                    (x, t, xe, te) = (t, x, te, xe);
+                Assert.True(xe < te);
+
+                var lane = new LiveState.PrimeLane { Rank = 46, P = p, Origin = "H2", Best = t, Current = t, Errors = te };
+                state.PrimeLanes.Add(lane);
+                state.StagePrimeBatch(1, 46, 1, batchCount: 1, trials: 64, maxDepth: 1);
+                state.EnqueueUncommittedStagedPrimeForTest(1, [(lane, t, te)],
+                    Task.FromException(new InvalidOperationException("post")));
+                _ = state.EnqueueOrFinishSyntheticPrimeForTest(1, lane, x, xe, enqueuePending: true);
+
+                using (var writer = new CheckpointWriter(ckpt, initialRound: 0))
+                {
+                    var ex = Assert.Throws<InvalidOperationException>(() => writer.Save(new Checkpoint(op, 10, [[]], 50, Live: state), final: false));
+                    Assert.Equal("post", ex.Message);
+                }
+
+                using var loaded = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllBytes(ckpt))!.Live!;
+                Assert.Equal(xe, loaded.PrimeLanes.Single().Errors);
+                double expectedMinReward = Math.Log((te + 1.0) / (xe + 1.0));
+                Assert.True(loaded.Allocation.Signal[7] >= expectedMinReward - 1e-12);
+                Assert.Equal(loaded.Allocation.Signal[7], loaded.Allocation.LifetimeReward[7], precision: 12);
+
+                double savedSignal = loaded.Allocation.Signal[7];
+                state.CollectPrimeWorkers(finish: true);
+                Assert.Equal(savedSignal, state.Allocation.Signal[7], precision: 12);
+                Assert.Equal(savedSignal, state.Allocation.LifetimeReward[7], precision: 12);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Deferring same-bucket CRT eviction until peer reconstruction finishes and snapshotting RecentModularEndpoints
+    /// inside Lift preserves all four prior same-prime endpoints when a fifth endpoint faults during peer matching.
+    /// </summary>
+    [Fact]
+    public void MultiPrimeCrtLiftFaultPreservesAllFourPriorSamePrimeEndpointsAndRollsBackAttempted()
+    {
+        const int p = 13;
+        var (_, x49) = BuildExactRank48And49ControlsMod13();
+        using var state = new LiveState { liveLiftCeiling = 50, Visits = [0, 7] };
+        for (int k = 2; k <= 5; k++)
+        {
+            int[] y = x49.ToArray();
+            for (int i = 0; i < y.Length; i += Width)
+            {
+                for (int j = 0; j < 4; j++)
+                {
+                    y[i + j * 4] = Mod(y[i + j * 4] * k, p);
+                    y[i + 16 + j] = Mod(y[i + 16 + j] * Reciprocal(k, p), p);
+                }
+            }
+            Assert.All(FieldResidual(y, p), static v => Assert.Equal(0, v));
+            state.RecentModularEndpoints.Add(new(49, p, LiveState.ComputeModularEndpointKey(y, p), y));
+        }
+
+        Assert.Equal(5, state.RecentModularEndpoints.Select(static e => e.Key).Append(LiveState.ComputeModularEndpointKey(x49, p)).Distinct().Count());
+        state.RecentModularEndpoints.Add(new(49, 11, "bad-peer", null!));
+        state.PendingWorkerHits.Enqueue(new(p, x49));
+
+        _ = Assert.Throws<NullReferenceException>(() => state.TakeWorkerProof(50));
+        Assert.Equal(4, state.RecentModularEndpoints.Count(static e => e.P == p));
+        Assert.Single(state.PendingWorkerHits);
+        Assert.Empty(state.Attempted);
+    }
 }

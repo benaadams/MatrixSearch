@@ -824,8 +824,7 @@ internal static partial class RankGpu
                 {
                     try
                     {
-                        var (_, _, reward) = FinishPrimeBatch(pending, retainAllInQueue: true);
-                        pendingPrimeReward += reward;
+                        _ = FinishPrimeBatch(pending, retainAllInQueue: true);
                     }
                     catch (Exception ex)
                     {

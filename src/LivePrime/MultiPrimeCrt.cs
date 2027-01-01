@@ -42,6 +42,21 @@ internal static partial class RankGpu
                 RecentModularEndpoints.RemoveAll(e => e.Rank == rank && e.P == p && e.Key == key);
         }
 
+        internal SavedModularEndpoint[] SnapshotStoredModularEndpoints()
+        {
+            lock (crtEndpointsGate)
+                return [.. RecentModularEndpoints];
+        }
+
+        internal void RestoreStoredModularEndpoints(SavedModularEndpoint[] snapshot)
+        {
+            lock (crtEndpointsGate)
+            {
+                RecentModularEndpoints.Clear();
+                RecentModularEndpoints.AddRange(snapshot);
+            }
+        }
+
         private static readonly int[] MultiPrimeSmoothDenominators =
             [1, 2, 4, 8, 16, 32, 64, 3, 6, 12, 24, 48, 9, 18, 36];
 
@@ -1734,6 +1749,76 @@ internal static partial class RankGpu
             SavedModularEndpoint[] peers;
             lock (crtEndpointsGate)
             {
+                peers = RecentModularEndpoints
+                    .Where(e => e.Rank == rank && e.P != p && IntGcd(e.P, p) == 1)
+                    .Reverse()
+                    .ToArray();
+            }
+
+            int[]? reconstructed = null;
+            if (peers.Length > 0)
+            {
+                // Enumerate all pairwise-coprime triples (endpoint, peer_i, peer_j) ordered by descending
+                // modulus product p * q_i * q_j (and recency on ties), so earlier small primes (3, 5) or
+                // incompatible frames never monopolize peer selection over compatible {7, 11, 13} endpoints.
+                var triples = new List<(long ModProd, int I, int J)>();
+                for (int i = 0; i < peers.Length; i++)
+                {
+                    for (int j = i + 1; j < peers.Length; j++)
+                    {
+                        if (peers[i].P != peers[j].P && IntGcd(peers[i].P, peers[j].P) == 1)
+                            triples.Add(((long)p * peers[i].P * peers[j].P, i, j));
+                    }
+                }
+                triples.Sort((a, b) =>
+                {
+                    int cmp = b.ModProd.CompareTo(a.ModProd);
+                    if (cmp != 0)
+                        return cmp;
+                    cmp = a.I.CompareTo(b.I);
+                    return cmp != 0 ? cmp : a.J.CompareTo(b.J);
+                });
+
+                int maxTriples = Math.Min(triples.Count, 16);
+                for (int ti = 0; ti < maxTriples; ti++)
+                {
+                    var (_, i, j) = triples[ti];
+                    ReadOnlySpan<int> tripleP = [p, peers[i].P, peers[j].P];
+                    if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i].Factors, peers[j].Factors], tripleP) is { } hit3)
+                    {
+                        reconstructed = hit3;
+                        break;
+                    }
+                }
+
+                if (reconstructed == null)
+                {
+                    var pairs = new List<(long ModProd, int I)>(peers.Length);
+                    for (int i = 0; i < peers.Length; i++)
+                        pairs.Add(((long)p * peers[i].P, i));
+                    pairs.Sort((a, b) =>
+                    {
+                        int cmp = b.ModProd.CompareTo(a.ModProd);
+                        return cmp != 0 ? cmp : a.I.CompareTo(b.I);
+                    });
+
+                    int maxPairs = Math.Min(pairs.Count, 16);
+                    for (int pi = 0; pi < maxPairs; pi++)
+                    {
+                        int i = pairs[pi].I;
+                        ReadOnlySpan<int> pairP = [p, peers[i].P];
+                        if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i].Factors], pairP) is { } hit2)
+                        {
+                            reconstructed = hit2;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Defer eviction and insertion until peer matching finishes so an exception never drops an older entry.
+            lock (crtEndpointsGate)
+            {
                 RecentModularEndpoints.RemoveAll(e => e.Rank == rank && e.P == p && e.Key == epKey);
                 int sameBucketCount = 0;
                 for (int i = RecentModularEndpoints.Count - 1; i >= 0; i--)
@@ -1747,69 +1832,11 @@ internal static partial class RankGpu
                     }
                 }
                 RecentModularEndpoints.Add(new(rank, p, epKey, endpoint.ToArray()));
-                peers = RecentModularEndpoints
-                    .Where(e => e.Rank == rank && e.P != p && IntGcd(e.P, p) == 1)
-                    .Reverse()
-                    .ToArray();
             }
 
-            if (peers.Length == 0)
-                return null;
-
-            // Enumerate all pairwise-coprime triples (endpoint, peer_i, peer_j) ordered by descending
-            // modulus product p * q_i * q_j (and recency on ties), so earlier small primes (3, 5) or
-            // incompatible frames never monopolize peer selection over compatible {7, 11, 13} endpoints.
-            var triples = new List<(long ModProd, int I, int J)>();
-            for (int i = 0; i < peers.Length; i++)
-            {
-                for (int j = i + 1; j < peers.Length; j++)
-                {
-                    if (peers[i].P != peers[j].P && IntGcd(peers[i].P, peers[j].P) == 1)
-                        triples.Add(((long)p * peers[i].P * peers[j].P, i, j));
-                }
-            }
-            triples.Sort((a, b) =>
-            {
-                int cmp = b.ModProd.CompareTo(a.ModProd);
-                if (cmp != 0)
-                    return cmp;
-                cmp = a.I.CompareTo(b.I);
-                return cmp != 0 ? cmp : a.J.CompareTo(b.J);
-            });
-
-            int maxTriples = Math.Min(triples.Count, 16);
-            for (int ti = 0; ti < maxTriples; ti++)
-            {
-                var (_, i, j) = triples[ti];
-                ReadOnlySpan<int> tripleP = [p, peers[i].P, peers[j].P];
-                if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i].Factors, peers[j].Factors], tripleP) is { } hit3)
-                {
-                    MultiPrimeCrtLifts++;
-                    return hit3;
-                }
-            }
-
-            var pairs = new List<(long ModProd, int I)>(peers.Length);
-            for (int i = 0; i < peers.Length; i++)
-                pairs.Add(((long)p * peers[i].P, i));
-            pairs.Sort((a, b) =>
-            {
-                int cmp = b.ModProd.CompareTo(a.ModProd);
-                return cmp != 0 ? cmp : a.I.CompareTo(b.I);
-            });
-
-            int maxPairs = Math.Min(pairs.Count, 16);
-            for (int pi = 0; pi < maxPairs; pi++)
-            {
-                int i = pairs[pi].I;
-                ReadOnlySpan<int> pairP = [p, peers[i].P];
-                if (TryReconstructRationalMultiPrimeCrt([endpoint, peers[i].Factors], pairP) is { } hit2)
-                {
-                    MultiPrimeCrtLifts++;
-                    return hit2;
-                }
-            }
-            return null;
+            if (reconstructed != null)
+                MultiPrimeCrtLifts++;
+            return reconstructed;
         }
     }
 }

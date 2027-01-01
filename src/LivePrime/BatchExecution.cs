@@ -307,7 +307,8 @@ internal static partial class RankGpu
                 var lane = slots[s].Lane;
                 int p = lane.P, r = lane.Rank;
                 var (y, res, errors, absorbed, feas, slotBasisCleanRejected, cfRanks, repBound, repCheckedMax, sub216, cleanInfo) = outputs[s];
-                bool sameBasis = slots[s].BasisInv.AsSpan().SequenceEqual(lane.BasisInv);
+                bool sameBasis = (IsIdentityFrame48(slots[s].BasisInv) && IsIdentityFrame48(lane.BasisInv)) ||
+                    slots[s].BasisInv.AsSpan().SequenceEqual(lane.BasisInv);
                 bool noExternalReplacementSinceLaunch = (uint)s < (uint)launchExtGens.Length &&
                     lane.ExternalCurrentGeneration == launchExtGens[s];
                 lane.Absorptions += absorbed;
@@ -323,7 +324,9 @@ internal static partial class RankGpu
                 {
                     if (noExternalReplacementSinceLaunch)
                         lane.CommitOrderedPrimeCurrent(lane.Best);
-                    QueueVerifiedProof(Lift(CompactHit(y), p, liveLiftCeiling));
+                    // Enqueue every zero-error endpoint in the batch before attempting any Lift so an I/O
+                    // failure on one slot never discards sibling exact hits or batch rewards.
+                    QueueWorkerHit(y, p);
                     totalReward += 4;
                     continue;
                 }
@@ -370,6 +373,9 @@ internal static partial class RankGpu
             double commitMs = System.Diagnostics.Stopwatch.GetElapsedTime(commitStart).TotalMilliseconds;
             PrimeCommitMs += commitMs;
             Phases.Add(PrimeEngine, Phases.Commit, commitMs);
+            primeBuffers.Enqueue(pending.Buffers);
+            if (retainAllInQueue)
+                pendingPrimeReward += totalReward;
             if ((PrimeDispatches & 63) < 16)
                 TryScheduleNeglectedCleanPolish();
             CollectTightLoopStep(finish: false);
@@ -409,16 +415,19 @@ internal static partial class RankGpu
                         if (loopImp)
                         {
                             if (loopErr == 0)
-                                QueueVerifiedProof(Lift(CompactHit(loopY), tightLane.P, liveLiftCeiling));
+                                QueueWorkerHit(loopY, tightLane.P);
                             else
                                 AcceptJointFeasible(tightLane, loopY, loopErr, out _, precheckedFeasible: true);
                         }
                     }
                 }
             }
-            primeBuffers.Enqueue(pending.Buffers);
-            int[]? hit = retainAllInQueue ? null : TakeWorkerProof();
-            return (hit, pending.BatchMs, totalReward);
+            if (retainAllInQueue)
+            {
+                LiftPendingRawWorkerHits();
+                return (null, pending.BatchMs, totalReward);
+            }
+            return (TakeWorkerProof(), pending.BatchMs, totalReward);
         }
 
         internal (int[]? DirectHit, double DirectMs, double DirectReward) EnqueueOrFinishSyntheticPrimeForTest(

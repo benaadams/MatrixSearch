@@ -6,6 +6,9 @@ internal static partial class RankGpu
         // work item and publish only complete batches on the scheduler thread.
         private sealed record LoopResult(int Index, LiveModularOrbit.LoopLane Lane, double Reward);
         private Task<LoopResult[]>? loopWork;
+        internal void InjectFaultedLoopWorkForTest(Exception exception) =>
+            loopWork = Task.FromException<LoopResult[]>(exception);
+        internal bool HasPendingLoopWorkForTest => loopWork != null;
         public long LoopBatches { get; set; }
         public long LoopBusy { get; set; }
 
@@ -101,14 +104,13 @@ internal static partial class RankGpu
             return proof;
         }
 
-        internal int[]? CollectLoops(bool finish)
+        internal int[]? CollectLoops(bool finish, bool queueHitsOnly = false)
         {
-            if (loopWork == null || (!finish && !loopWork.IsCompleted))
+            if (loopWork is not { } work || (!finish && !work.IsCompleted))
                 return null;
-            var batch = loopWork.GetAwaiter().GetResult();
             loopWork = null;
+            var batch = work.GetAwaiter().GetResult();
             LoopBatches++;
-            int[]? proof = null;
             foreach (var result in batch)
             {
                 LoopVisits++;
@@ -148,27 +150,23 @@ internal static partial class RankGpu
                 Loops[result.Index] = lane;
                 if (lane.CurrentErrors == 0)
                 {
-                    // A different exact endpoint still deserves a lift after an earlier obstruction.
-                    var hit = Lift(lane.Plan!.Expand(lane.Current), lane.P, 48);
-                    if (hit != null && (proof == null || hit.Length < proof.Length))
-                        proof = hit;
+                    // Queue every exact loop endpoint before attempting lifts so earlier faults or lifts never drop siblings.
+                    QueueWorkerHit(lane.Plan!.Expand(lane.Current), lane.P);
                 }
                 else if (newFeasibleTensor)
                 {
-                    var bridged = OfferOrbit(lane.P, "loop/" + lane.Name, lane.FeasibleTensorBest, lane.FeasibleMinTensor);
-                    if (bridged != null && (proof == null || bridged.Length < proof.Length))
-                        proof = bridged;
+                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.FeasibleTensorBest, lane.FeasibleMinTensor) is { } bridged)
+                        QueueVerifiedProof(bridged);
                 }
                 else if (newMinTensor)
                 {
-                    var bridged = OfferOrbit(lane.P, "loop/" + lane.Name, lane.TensorBest, lane.MinTensor);
-                    if (bridged != null && (proof == null || bridged.Length < proof.Length))
-                        proof = bridged;
+                    if (OfferOrbit(lane.P, "loop/" + lane.Name, lane.TensorBest, lane.MinTensor) is { } bridged)
+                        QueueVerifiedProof(bridged);
                 }
                 Allocation.Signal[8] += result.Reward;
                 Allocation.LifetimeReward[8] += result.Reward;
             }
-            return proof;
+            return queueHitsOnly ? null : TakeWorkerProof(48);
         }
     }
 }

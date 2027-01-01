@@ -51,6 +51,21 @@ internal static partial class RankGpu
         private readonly Task<SatResult>?[] sat = new Task<SatResult>?[Primes.Length];
         internal void InjectFaultedSatTaskForTest(int slot, Exception exception) =>
             sat[slot] = Task.FromException<SatResult>(exception);
+        internal bool HasPendingSatTaskForTest(int slot) => sat[slot] != null;
+        internal Action InjectDeferredNoOpSatTaskForTest(int slot, int p, int[] values)
+        {
+            var tcs = new TaskCompletionSource<SatResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            sat[slot] = tcs.Task;
+            return () => tcs.SetResult(new SatResult(slot, p, values, Original: 1, Errors: 1, Changed: false, Variants: [], Island: -1));
+        }
+        internal void InjectCompletedRefineProofForTest(int slot, string key, int[] proof) =>
+            refine[slot] = Task.FromResult(new RefinementResult(key, new Stream(new double[proof.Length], null, 0, 0), null, proof));
+        internal bool HasPendingRefineForTest(int slot) => refine[slot] != null;
+        internal bool SuppressNewBackgroundCpuForTest
+        {
+            get => suppressNewBackgroundCpu;
+            set => suppressNewBackgroundCpu = value;
+        }
         internal string directory = "";
         private readonly LiveSatClient[] solvers = Primes.Select(_ => new LiveSatClient()).ToArray();
         public void Dispose()
@@ -157,13 +172,25 @@ internal static partial class RankGpu
             {
                 DrainStep(this, static s =>
                 {
-                    s.FinishPendingPrime();
-                    s.FlushPendingPrimeReward();
+                    try
+                    {
+                        s.FinishPendingPrime();
+                    }
+                    finally
+                    {
+                        s.FlushPendingPrimeReward();
+                    }
                 }, ref drainExceptions);
                 DrainStep(this, static s =>
                 {
-                    s.CollectPendingSigned(finish: true);
-                    s.FlushPendingSignedReward();
+                    try
+                    {
+                        s.CollectPendingSigned(finish: true);
+                    }
+                    finally
+                    {
+                        s.FlushPendingSignedReward();
+                    }
                 }, ref drainExceptions);
             }
             else
@@ -227,10 +254,25 @@ internal static partial class RankGpu
                     throw new AggregateException(errors);
             }
         }
-        internal int[]? TakeWorkerProof(int ceiling = 0)
+        private int[]? ProcessPendingWorkerHits(int ceiling, bool popLowestVerified)
         {
             if (PendingWorkerHits.Count == 0)
                 return null;
+            if (!popLowestVerified)
+            {
+                bool anyRaw = false;
+                foreach (var h in PendingWorkerHits)
+                {
+                    if (h.P != 0)
+                    {
+                        anyRaw = true;
+                        break;
+                    }
+                }
+                if (!anyRaw)
+                    return null;
+            }
+
             int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
             var snapshot = new List<WorkerHit>(PendingWorkerHits.Count);
             while (PendingWorkerHits.TryDequeue(out var item))
@@ -264,7 +306,7 @@ internal static partial class RankGpu
                 }
 
                 verified.Sort(static (a, b) => a.Length.CompareTo(b.Length));
-                if (verified.Count == 0)
+                if (!popLowestVerified || verified.Count == 0)
                     return null;
                 int[] best = verified[0];
                 verified.RemoveAt(0);
@@ -281,6 +323,12 @@ internal static partial class RankGpu
                     PendingWorkerHits.Enqueue(deferred[i]);
             }
         }
+
+        internal int[]? TakeWorkerProof(int ceiling = 0) =>
+            ProcessPendingWorkerHits(ceiling, popLowestVerified: true);
+
+        private void LiftPendingRawWorkerHits(int ceiling = 0) =>
+            _ = ProcessPendingWorkerHits(ceiling, popLowestVerified: false);
         public LiveState Freeze()
         {
             CollectPrimeWorkers(finish: true);
@@ -476,16 +524,18 @@ internal static partial class RankGpu
             long prevModularHits = ModularHits;
             long prevLifts = Lifts;
             long prevMod4 = Mod4Obstructed;
+            long prevCrtLifts = MultiPrimeCrtLifts;
             string[] prevAttempted = Attempted;
             string key = ComputeModularEndpointKey(x, p);
-            bool hadStoredEndpoint = p > 2 && p != 4 && x.Length % Width == 0 &&
-                HasStoredModularEndpoint(x.Length / Width, p, key);
+            bool trackCrt = p > 2 && p != 4 && x.Length % Width == 0;
+            SavedModularEndpoint[]? prevCrtEndpoints = trackCrt ? SnapshotStoredModularEndpoints() : null;
+            bool hadStoredEndpoint = trackCrt && HasStoredModularEndpoint(x.Length / Width, p, key);
             try
             {
                 ModularHits++;
                 if (prevAttempted.Contains(key))
                 {
-                    if (p > 2 && p != 4 && x.Length % Width == 0 && !hadStoredEndpoint &&
+                    if (trackCrt && !hadStoredEndpoint &&
                         RememberAndTryMultiPrimeCrtLift(x, p, key) is { } resumedCrtProof)
                     {
                         Lifts++;
@@ -503,7 +553,7 @@ internal static partial class RankGpu
                     return null;
                 }
                 Lifts++;
-                if (p > 2 && p != 4 && RememberAndTryMultiPrimeCrtLift(x, p, key) is { } crtProof)
+                if (trackCrt && RememberAndTryMultiPrimeCrtLift(x, p, key) is { } crtProof)
                     return crtProof;
                 var proof = LiftField(x, p == 4 ? 2 : p, out _, fromMod4: p == 4, publish: Publish);
                 if (proof != null && !Exact(proof))
@@ -515,11 +565,173 @@ internal static partial class RankGpu
                 ModularHits = prevModularHits;
                 Lifts = prevLifts;
                 Mod4Obstructed = prevMod4;
+                MultiPrimeCrtLifts = prevCrtLifts;
                 Attempted = prevAttempted;
-                if (!hadStoredEndpoint && p > 2 && p != 4 && x.Length % Width == 0)
-                    RemoveStoredModularEndpoint(x.Length / Width, p, key);
+                if (prevCrtEndpoints != null)
+                    RestoreStoredModularEndpoints(prevCrtEndpoints);
                 throw;
             }
+        }
+
+        private int[]? CollectRefineSlot(int slot, int round, List<Candidate> candidates, bool finish)
+        {
+            if (refine[slot] is not { } q || (!finish && !q.IsCompleted))
+                return null;
+            refine[slot] = null;
+            try
+            {
+                var item = q.GetAwaiter().GetResult();
+                var s = item.Value;
+                Iterations[slot] += Steps;
+                if (!double.IsFinite(s.Relative) || !double.IsFinite(Loss(s.Real)))
+                    throw new ArithmeticException("Nonfinite QR");
+                if (item.Proof != null)
+                    return item.Proof;
+                if (s.Imaginary != null)
+                    ComplexGauges[slot]++;
+                if (CombinedNorm(s) <= 4096)
+                {
+                    Streams[item.Key] = s;
+                    // Recompute the real projection independently. Only the complex stream
+                    // uses the complex residual and both coefficient arrays.
+                    candidates.Add(Make(s.Real, round, item.Parent, s.Imaginary == null ? "QR projection" : "complex gauge projection"));
+                }
+                else
+                {
+                    Streams.Remove(item.Key);
+                    sessions[slot].Remove(item.Key);
+                    NormRejects++;
+                }
+            }
+            catch (ArithmeticException e)
+            {
+                NumericalFailures++;
+                Failure(e);
+            }
+            return null;
+        }
+
+        private int[]? CollectRecoverySlot(int slot, int round, List<Candidate> candidates, bool finish)
+        {
+            if (recovery[slot] is not { } g || (!finish && !g.IsCompleted))
+                return null;
+            recovery[slot] = null;
+            try
+            {
+                var result = g.GetAwaiter().GetResult();
+                var c = Make(result.Refined, round, result.Parent, "schedule refinement");
+                ScheduleTrials[slot]++;
+                GaugeTrials[slot]++;
+                if (c.Loss < result.Parent.Loss && NormRatio(c.Factors) <= 4096)
+                {
+                    ScheduleGains[slot]++;
+                    candidates.Add(c);
+                }
+                if (result.Exact != null)
+                {
+                    if (!Exact(result.Exact))
+                        throw new InvalidDataException("Bad gauge output");
+                    return result.Exact;
+                }
+            }
+            catch (ArithmeticException e)
+            {
+                NumericalFailures++;
+                Failure(e);
+            }
+            return null;
+        }
+
+        private int[]? CollectSatSlot(int j, bool finish, bool queueHitsOnly = false)
+        {
+            if (sat[j] is not { } task || (!finish && !task.IsCompleted))
+                return null;
+            sat[j] = null;
+            SatResult result;
+            try
+            {
+                result = task.GetAwaiter().GetResult();
+            }
+            catch (Exception e) when (e is IOException or TimeoutException or JsonException)
+            {
+                SatFailures++;
+                Failure(e);
+                return null;
+            }
+            SatRuns++;
+            int index = result.Slot;
+            Repairs[index]++;
+            int rank = result.Values.Length / Width;
+            string route = $"F{result.P}/R{rank}";
+            SatRoutes[route] = SatRoutes.GetValueOrDefault(route) + 1;
+            if (result.Values.Length == 46 * Width)
+                Sat46++;
+            if (result.Values.Length < 47 * Width)
+                SatLower++;
+            if (result.P != 2 || result.Changed)
+                RepairBest[index] = Math.Min(result.Errors, RepairBest[index]);
+            if (result.P == 3)
+                SatBest = Math.Min(result.Errors, SatBest ?? 4097);
+            foreach (var variant in result.Variants)
+            {
+                BinaryVariants++;
+                if (Walk.Graph.Observe(-1, variant, true))
+                    QueueWorkerHit(variant, 2);
+            }
+            if (!result.Changed)
+                return queueHitsOnly ? null : TakeWorkerProof(48);
+            if (result.Errors < result.Original)
+                SatGains++;
+            else if (result.Errors == result.Original)
+                RepairTies[index]++;
+            if (result.Errors == 0)
+            {
+                QueueWorkerHit(result.Values, result.P == 2 ? 4 : result.P);
+                return queueHitsOnly ? null : TakeWorkerProof(48);
+            }
+            if (result.P != 2 && HasProducts(result.Values))
+            {
+                if (result.LoopIndex >= 0 && result.LoopZ != null && result.LoopSectors != null)
+                {
+                    if (ApplyLoopSat(result.LoopIndex, result.LoopZ, result.LoopSectors, result.Errors, result.Values, result.LoopTensorErrors) is { } satProof)
+                        QueueVerifiedProof(satProof);
+                }
+                else if (result.Partial >= 0)
+                {
+                    Defect.ReturnPartial(result.Partial, result.Values, result.Errors);
+                }
+                else if (result.PrimeOrigin != null)
+                {
+                    var pLane = PrimeLanes.Find(l => l.P == result.P && l.Rank == rank && l.Origin == result.PrimeOrigin);
+                    if (pLane != null)
+                    {
+                        AcceptJointFeasible(pLane, result.Values, result.Errors, out bool satFeasRec);
+                        if ((satFeasRec || result.Errors < result.Original) && result.P == 7 && rank >= 46 && result.Errors <= 64)
+                            Defect.Seed(result.Values, result.P);
+                    }
+                    else if (result.Errors <= result.Original)
+                    {
+                        if (result.Errors <= 20)
+                        {
+                            if (OfferOrbit(result.P, result.PrimeOrigin, result.Values, result.Errors) is { } orbitProof)
+                                QueueVerifiedProof(orbitProof);
+                        }
+                        else
+                        {
+                            AddPrime(result.P, result.PrimeOrigin, result.Values, result.Errors);
+                        }
+                    }
+                }
+                else
+                {
+                    if (result.Island >= 0)
+                        Defect.ReturnStart(result.Island, result.Values, result.Errors);
+                    Defect.Seed(result.Values, result.P);
+                    if (!Skip47 && result.Errors == 1 && !Walk.Offers.Any(o => o.P == result.P))
+                        Walk.Offer(result.P, result.Values);
+                }
+            }
+            return queueHitsOnly ? null : TakeWorkerProof(48);
         }
 
         internal int[]? Collect(int slot, int round, List<Candidate> candidates, bool finish)
@@ -547,150 +759,14 @@ internal static partial class RankGpu
                 return found;
             if (CollectExploration(slot, round, candidates, finish) is { } exact)
                 return exact;
-            if (refine[slot] is { } q && (finish || q.IsCompleted))
-            {
-                refine[slot] = null;
-                try
-                {
-                    var item = q.GetAwaiter().GetResult();
-                    var s = item.Value;
-                    Iterations[slot] += Steps;
-                    if (!double.IsFinite(s.Relative) || !double.IsFinite(Loss(s.Real)))
-                        throw new ArithmeticException("Nonfinite QR");
-                    if (item.Proof != null)
-                        return item.Proof;
-                    if (s.Imaginary != null)
-                        ComplexGauges[slot]++;
-                    if (CombinedNorm(s) <= 4096)
-                    {
-                        Streams[item.Key] = s;
-                        // Recompute the real projection independently. Only the complex stream
-                        // uses the complex residual and both coefficient arrays.
-                        candidates.Add(Make(s.Real, round, item.Parent, s.Imaginary == null ? "QR projection" : "complex gauge projection"));
-                    }
-                    else
-                    {
-                        Streams.Remove(item.Key);
-                        sessions[slot].Remove(item.Key);
-                        NormRejects++;
-                    }
-                }
-                catch (ArithmeticException e)
-                {
-                    NumericalFailures++;
-                    Failure(e);
-                }
-            }
-            if (recovery[slot] is { } g && (finish || g.IsCompleted))
-            {
-                recovery[slot] = null;
-                try
-                {
-                    var result = g.GetAwaiter().GetResult();
-                    var c = Make(result.Refined, round, result.Parent, "schedule refinement");
-                    ScheduleTrials[slot]++;
-                    GaugeTrials[slot]++;
-                    if (c.Loss < result.Parent.Loss && NormRatio(c.Factors) <= 4096)
-                    {
-                        ScheduleGains[slot]++;
-                        candidates.Add(c);
-                    }
-                    if (result.Exact != null)
-                    {
-                        if (!Exact(result.Exact))
-                            throw new InvalidDataException("Bad gauge output");
-                        return result.Exact;
-                    }
-                }
-                catch (ArithmeticException e)
-                {
-                    NumericalFailures++;
-                    Failure(e);
-                }
-            }
+            if (CollectRefineSlot(slot, round, candidates, finish) is { } refined)
+                return refined;
+            if (CollectRecoverySlot(slot, round, candidates, finish) is { } recovered)
+                return recovered;
             for (int j = 0; j < sat.Length; j++)
             {
-                if (sat[j] is not { } task || (!finish && !task.IsCompleted))
-                    continue;
-                sat[j] = null;
-                SatResult result;
-                try
-                { result = task.GetAwaiter().GetResult(); }
-                catch (Exception e) when (e is IOException or TimeoutException or JsonException)
-                {
-                    SatFailures++;
-                    Failure(e);
-                    continue;
-                }
-                SatRuns++;
-                int index = result.Slot;
-                Repairs[index]++;
-                int rank = result.Values.Length / Width;
-                string route = $"F{result.P}/R{rank}";
-                SatRoutes[route] = SatRoutes.GetValueOrDefault(route) + 1;
-                if (result.Values.Length == 46 * Width)
-                    Sat46++;
-                if (result.Values.Length < 47 * Width)
-                    SatLower++;
-                if (result.P != 2 || result.Changed)
-                    RepairBest[index] = Math.Min(result.Errors, RepairBest[index]);
-                if (result.P == 3)
-                    SatBest = Math.Min(result.Errors, SatBest ?? 4097);
-                foreach (var variant in result.Variants)
-                {
-                    BinaryVariants++;
-                    if (Walk.Graph.Observe(-1, variant, true) && Lift(variant, 2, 48) is { } proof)
-                        return proof;
-                }
-                if (!result.Changed)
-                    continue;
-                if (result.Errors < result.Original)
-                    SatGains++;
-                else if (result.Errors == result.Original)
-                    RepairTies[index]++;
-                if (result.Errors == 0)
-                {
-                    if (Lift(result.Values, result.P == 2 ? 4 : result.P, 48) is { } repaired)
-                        return repaired;
-                    continue;
-                }
-                if (result.P != 2 && HasProducts(result.Values))
-                {
-                    if (result.LoopIndex >= 0 && result.LoopZ != null && result.LoopSectors != null)
-                    {
-                        if (ApplyLoopSat(result.LoopIndex, result.LoopZ, result.LoopSectors, result.Errors, result.Values, result.LoopTensorErrors) is { } satProof)
-                            return satProof;
-                    }
-                    else if (result.Partial >= 0)
-                    {
-                        Defect.ReturnPartial(result.Partial, result.Values, result.Errors);
-                    }
-                    else if (result.PrimeOrigin != null)
-                    {
-                        var pLane = PrimeLanes.Find(l => l.P == result.P && l.Rank == rank && l.Origin == result.PrimeOrigin);
-                        if (pLane != null)
-                        {
-                            AcceptJointFeasible(pLane, result.Values, result.Errors, out bool satFeasRec);
-                            if ((satFeasRec || result.Errors < result.Original) && result.P == 7 && rank >= 46 && result.Errors <= 64)
-                                Defect.Seed(result.Values, result.P);
-                        }
-                        else if (result.Errors <= result.Original)
-                        {
-                            if (result.Errors <= 20)
-                                OfferOrbit(result.P, result.PrimeOrigin, result.Values, result.Errors);
-                            else
-                                AddPrime(result.P, result.PrimeOrigin, result.Values, result.Errors);
-                        }
-                    }
-                    else
-                    {
-                        if (result.Island >= 0)
-                            Defect.ReturnStart(result.Island, result.Values, result.Errors);
-                        Defect.Seed(result.Values, result.P);
-                        if (!Skip47 && result.Errors == 1 && !Walk.Offers.Any(o => o.P == result.P))
-                            Walk.Offer(result.P, result.Values);
-                    }
-                }
+                if (CollectSatSlot(j, finish) is { } satHit)
+                    return satHit;
             }
             return null;
         }
@@ -995,7 +1071,6 @@ internal static partial class RankGpu
 
         public List<int[]> Drain(Candidate[][] population, Progress[] history, int round)
         {
-            List<int[]> proofs = [];
             List<Exception>? drainErrors = null;
 
             static void RunDrainStep(Action step, ref List<Exception>? errors)
@@ -1016,69 +1091,75 @@ internal static partial class RankGpu
             {
                 RunDrainStep(() =>
                 {
+                    while (Walk.ShadowProofs.TryDequeue(out var shadow))
+                        Publish(shadow);
                     Walk.Graph.Survey(round, true, Walk.Pending);
                     Walk.Graph.WideTick(round, true, Walk.Pending);
                     Walk.Graph.BeamTick(round, true, Walk.Pending);
                     while (Walk.Pending.Count > 0)
                     {
                         var factors = Walk.Step(0, 1, out int field);
-                        if (Lift(factors, field, 48) is { } exact)
-                            proofs.Add(exact);
+                        if (factors != null && !FieldResidual(factors, field).Any(v => v != 0))
+                            QueueWorkerHit(factors, field);
                     }
                 }, ref drainErrors);
             }
+            RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
+            RunDrainStep(() => _ = CollectLoops(finish: true, queueHitsOnly: true), ref drainErrors);
+
             for (int slot = Skip47 ? 1 : 0; slot < 2; slot++)
             {
                 int curSlot = slot;
                 List<Candidate> last = [];
-                for (int guard = 0; guard < 16; guard++)
+                CollectGpuForDrain(curSlot, round, last, ref drainErrors);
+                RunDrainStep(() => CollectAnalysis(curSlot, round, last, finish: true), ref drainErrors);
+                CollectResearchForDrain(curSlot, ref drainErrors);
+                RunDrainStep(() =>
                 {
-                    bool retryCollect = false;
-                    int pendingBefore = PendingWorkerHits.Count;
-                    try
-                    {
-                        if (Collect(curSlot, round, last, true) is { } proof)
-                        {
-                            proofs.Add(proof);
-                            retryCollect = true;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        drainErrors ??= [];
-                        drainErrors.Add(ex);
-                        // Faulted task slots (e.g. sat[j], refine, recovery, or worker queues) clear their slot
-                        // before awaiting; retry once per slot unless PendingWorkerHits stalled on an I/O fault.
-                        retryCollect = !(ex is IOException && PendingWorkerHits.Count > 0 && PendingWorkerHits.Count >= pendingBefore);
-                    }
-                    if (!retryCollect)
-                        break;
+                    if (CollectExploration(curSlot, round, last, finish: true) is { } exact)
+                        QueueVerifiedProof(exact);
+                }, ref drainErrors);
+                RunDrainStep(() =>
+                {
+                    if (CollectRefineSlot(curSlot, round, last, finish: true) is { } refined)
+                        QueueVerifiedProof(refined);
+                }, ref drainErrors);
+                RunDrainStep(() =>
+                {
+                    if (CollectRecoverySlot(curSlot, round, last, finish: true) is { } recovered)
+                        QueueVerifiedProof(recovered);
+                }, ref drainErrors);
+                for (int j = 0; j < sat.Length; j++)
+                {
+                    int satIdx = j;
+                    RunDrainStep(() => _ = CollectSatSlot(satIdx, finish: true, queueHitsOnly: true), ref drainErrors);
                 }
                 RunDrainStep(() =>
                 {
                     foreach (var c in last)
                     {
                         if (Reconstruct(c.Factors) is { } exact && Exact(exact))
-                            proofs.Add(exact);
+                            QueueVerifiedProof(exact);
                     }
                     Remember(curSlot, last);
                     if (last.Count > 0)
                         population[curSlot] = SelectPopulation(population[curSlot].Concat(last), history[curSlot]);
                 }, ref drainErrors);
             }
-            // A late SAT or orbit result can enqueue fresh polish during the last Collect.
+            // A late SAT or orbit result can enqueue fresh polish during the slot collectors.
             RunDrainStep(() => CollectPrimeWorkers(finish: true), ref drainErrors);
+            // Lift all remaining raw endpoints inside RunDrainStep so an I/O failure on a late endpoint
+            // never discards already-verified proofs from PendingWorkerHits.
+            RunDrainStep(() => LiftPendingRawWorkerHits(), ref drainErrors);
             if (drainErrors is { Count: > 0 })
             {
-                foreach (var proof in proofs)
-                    QueueVerifiedProof(proof);
                 if (drainErrors.Count == 1)
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(drainErrors[0]).Throw();
                 throw new AggregateException(drainErrors);
             }
+            List<int[]> proofs = [];
             while (TakeWorkerProof() is { } proof)
                 proofs.Add(proof);
-            proofs.Sort(static (a, b) => a.Length.CompareTo(b.Length));
             return proofs;
         }
     }

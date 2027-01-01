@@ -404,7 +404,8 @@ internal static partial class RankGpu
                 }
 
                 bool anyGain = false;
-                bool sameBasis = done.BasisSnap.AsSpan().SequenceEqual(done.Lane.BasisInv);
+                bool sameBasis = (IsIdentityFrame48(done.BasisSnap) && IsIdentityFrame48(done.Lane.BasisInv)) ||
+                    done.BasisSnap.AsSpan().SequenceEqual(done.Lane.BasisInv);
                 if (done.BestErrors > 0 && done.BestErrorX.Length == done.Lane.Rank * Width)
                 {
                     done.Lane.LastCleanPolishedHash = HashFactors64(done.BestErrorX);
