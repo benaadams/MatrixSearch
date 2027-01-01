@@ -459,6 +459,7 @@ internal static partial class RankGpu
             }
             ImportCleanLowerSeeds();
             ImportLowerFrontierSeeds();
+            SeedPanel244LowerLanes();
             RunInitialCrossPrimeCleanTransfer();
             if (Skip47)
             {

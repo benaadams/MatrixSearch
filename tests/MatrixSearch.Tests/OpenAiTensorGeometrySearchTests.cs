@@ -460,4 +460,84 @@ public sealed class OpenAiTensorGeometrySearchTests
         Assert.True(lane.CleanBest.AsSpan().SequenceEqual(altGauge));
         Assert.Equal(betterInfo.PlaneCutFailures, lane.CleanBestPlaneCutFailures);
     }
+
+    /// <summary>
+    /// BuildBaseExact52Panel244 and BuildMixedExact52Panel244 satisfy T_4 = tr(XYZ) with 0 errors across all
+    /// 4,096 entries while coupling {0, 1} and {2, 3} across all three legs, CompressPanel244ToRank produces
+    /// FullFeasible lower-rank starts, and --skip-47 initialization seeds independent panel244/cross lanes.
+    /// </summary>
+    [Fact]
+    public void Panel244Exact52CrossPanelMixingAndLowerRankCompressionHold()
+    {
+        foreach (int p in new[] { 2, 7, 11, 13 })
+        {
+            int[] base52 = LiveState.BuildBaseExact52Panel244(p);
+            Assert.Equal(52 * Width, base52.Length);
+            Assert.Equal(0, CountFieldErrors(base52, p));
+        }
+
+        foreach (int p in new[] { 7, 11, 13 })
+        {
+            int[] mixed52 = LiveState.BuildMixedExact52Panel244(p, seed: 20270244 + p);
+            Assert.Equal(52 * Width, mixed52.Length);
+            Assert.Equal(0, CountFieldErrors(mixed52, p));
+
+            // Verify genuine cross-panel coupling: products touch both top {0, 1} and bottom {2, 3} rows/cols on U and W,
+            // and pair (0, 26) no longer shares an unmixed block-separated U/W support.
+            int coupledU = 0, coupledW = 0;
+            for (int t = 0; t < 52; t++)
+            {
+                int bt = Width * t;
+                bool uTop = mixed52.AsSpan(bt, 8).ContainsAnyExcept(0);
+                bool uBot = mixed52.AsSpan(bt + 8, 8).ContainsAnyExcept(0);
+                if (uTop && uBot)
+                    coupledU++;
+
+                bool wLeft = false, wRight = false;
+                for (int r = 0; r < 4; r++)
+                {
+                    if (mixed52[bt + 32 + 4 * r] != 0 || mixed52[bt + 32 + 4 * r + 1] != 0)
+                        wLeft = true;
+                    if (mixed52[bt + 32 + 4 * r + 2] != 0 || mixed52[bt + 32 + 4 * r + 3] != 0)
+                        wRight = true;
+                }
+                if (wLeft && wRight)
+                    coupledW++;
+            }
+            Assert.True(coupledU >= 16);
+            Assert.True(coupledW >= 16);
+        }
+
+        foreach (int targetRank in new[] { 46, 44, 42 })
+        {
+            Assert.True(LiveState.CompressPanel244ToRank(
+                targetRank, 7, seed: 20270500 + targetRank,
+                out int[] fx, out int fe, out int[]? cx, out int ce));
+            Assert.Equal(targetRank * Width, fx.Length);
+            Assert.True(LiveState.FullFeasible(fx, 7));
+            Assert.Equal(CountFieldErrors(fx, 7), fe);
+            if (cx != null)
+            {
+                Assert.True(LiveState.FullFeasible(cx, 7));
+                Assert.Equal(CountFieldErrors(cx, 7), ce);
+                var sub = LiveState.Evaluate216(cx, 7, null);
+                Assert.Equal(0, sub.DeficientBlocks + sub.SpanDeficientBlocks +
+                    sub.PairedDeficientBlocks + sub.LocalRankSumDeficientBlocks);
+            }
+        }
+
+        using var state = new LiveState();
+        state.Allocation.Skip47 = true;
+        state.Defect.LowerRankRotation = true;
+        state.InitializePrimes();
+        var panelLanes = state.PrimeLanes.Where(l => l.Origin == "panel244/cross").ToArray();
+        Assert.Equal(12, panelLanes.Length);
+        Assert.All(panelLanes, l =>
+        {
+            Assert.Contains(l.Rank, new[] { 42, 44, 45, 46 });
+            Assert.Contains(l.P, new[] { 7, 11, 13 });
+            Assert.Equal(l.Rank * Width, l.FeasibleBest.Length);
+            Assert.True(LiveState.FullFeasible(l.FeasibleBest, l.P));
+        });
+    }
 }
