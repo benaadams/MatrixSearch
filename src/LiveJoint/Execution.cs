@@ -26,7 +26,12 @@ internal static partial class RankGpu
             {
                 int[] slots = pass switch
                 {
-                    < 2 => liveMap,
+                    0 => liveMap,
+                    1 => Array.FindAll(liveMap, k => !batch.Progress[k].FlatDead ||
+                        !batch.Progress[k].ExactMode ||
+                        batch.Progress[k].BlockRecruitMode ||
+                        batch.Progress[k].RetainedGain ||
+                        batch.ActiveStates[k].Best < batch.ActiveStates[k].Parent.Errors),
                     2 => Array.FindAll(liveMap, k => !batch.Progress[k].FlatDead ||
                         batch.Progress[k].BlockRecruitMode ||
                         batch.Progress[k].RetainedGain ||

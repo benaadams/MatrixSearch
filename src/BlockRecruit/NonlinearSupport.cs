@@ -33,6 +33,26 @@ internal static partial class RankGpu
             UInt128 coveredInvisible = UInt128.Zero;
             using var projState = new IncrementalProjectionState(baseX, p, res);
 
+            UInt128 ComputeLegalCoverMask(int prod, int fixedAx, ReadOnlySpan<bool> cols)
+            {
+                if (initCover.SlotSupportMasks == null)
+                    return UInt128.Zero;
+                int a1 = (fixedAx + 1) % 3, a2 = (fixedAx + 2) % 3;
+                UInt128 rawMask = initCover.SlotSupportMasks[3 * prod + fixedAx];
+                UInt128 legalMask = UInt128.Zero;
+                int sh1 = 8 - 4 * a1, sh2 = 8 - 4 * a2;
+                for (UInt128 z = rawMask; z != UInt128.Zero; z &= z - 1)
+                {
+                    int b = (int)UInt128.TrailingZeroCount(z);
+                    if ((uint)b >= (uint)invCount)
+                        continue;
+                    int cell = invCells[b];
+                    if (!cols[16 * a1 + ((cell >> sh1) & 15)] && !cols[16 * a2 + ((cell >> sh2) & 15)])
+                        legalMask |= UInt128.One << b;
+                }
+                return legalMask;
+            }
+
             foreach (var (prod, fixedAx) in initCover.SelectedCover)
             {
                 if (chosen.Count >= targetK)
@@ -51,18 +71,7 @@ internal static partial class RankGpu
                 if (!hasFreeA1 || !hasFreeA2)
                     continue;
 
-                UInt128 rawMask = initCover.SlotSupportMasks != null ? initCover.SlotSupportMasks[3 * prod + fixedAx] : UInt128.Zero;
-                UInt128 legalMask = UInt128.Zero;
-                int sh1 = 8 - 4 * a1, sh2 = 8 - 4 * a2;
-                for (UInt128 z = rawMask; z != UInt128.Zero; z &= z - 1)
-                {
-                    int b = (int)UInt128.TrailingZeroCount(z);
-                    if ((uint)b >= (uint)invCount)
-                        continue;
-                    int cell = invCells[b];
-                    if (!lockedCol48[16 * a1 + ((cell >> sh1) & 15)] && !lockedCol48[16 * a2 + ((cell >> sh2) & 15)])
-                        legalMask |= UInt128.One << b;
-                }
+                UInt128 legalMask = ComputeLegalCoverMask(prod, fixedAx, lockedCol48);
                 chosen.Add(new(prod, fixedAx, legalMask));
                 usedProds |= 1UL << prod;
                 coveredInvisible |= legalMask;
@@ -108,15 +117,87 @@ internal static partial class RankGpu
             }
 
             int[] legNnzAll = new int[3 * n];
+            uint[] prodLegMasks = new uint[3 * n];
             for (int t = 0; t < n; t++)
                 for (int a = 0; a < 3; a++)
                 {
                     int off = Width * t + 16 * a, cnt = 0;
+                    uint lMask = 0;
                     for (int c = 0; c < 16; c++)
                         if (Mod(baseX[off + c], p) != 0)
+                        {
                             cnt++;
+                            lMask |= 1u << c;
+                        }
                     legNnzAll[3 * t + a] = cnt;
+                    prodLegMasks[3 * t + a] = lMask;
                 }
+
+            // Precompute 16-bit leg-coordinate footprints of the 64x64 cross-flattening nullspace supports
+            // LeftRowMask[a] x RightColMask[a] on deficient modes so nonlinear product selection gets a bounded
+            // bonus for slots capable of injecting rank into bottleneck cross-flattenings.
+            Span<int> cfRanks = stackalloc int[3];
+            Span<ulong> cfLeft = stackalloc ulong[3];
+            Span<ulong> cfRight = stackalloc ulong[3];
+            ComputeCrossFlatteningNullspaceMasks(baseX, p, res, cfRanks, cfLeft, cfRight);
+            int minCf = Math.Min(cfRanks[0], Math.Min(cfRanks[1], cfRanks[2]));
+            Span<uint> unlockedLegMasks = stackalloc uint[3];
+            for (int a = 0; a < 3; a++)
+            {
+                uint um = 0;
+                for (int c = 0; c < 16; c++)
+                    if (!lockedCol48[16 * a + c])
+                        um |= 1u << c;
+                unlockedLegMasks[a] = um;
+            }
+            int[] slotCrossNullBonus = new int[3 * n];
+            if (minCf < 64)
+            {
+                Span<uint> nullLegMasks = stackalloc uint[9];
+                for (int a = 0; a < 3; a++)
+                {
+                    if (cfRanks[a] > minCf + 1 || cfRanks[a] >= 64)
+                        continue;
+                    var invMap = CrossInvMap4096[a];
+                    uint m0 = 0, m1 = 0, m2 = 0;
+                    for (ulong lb = cfLeft[a]; lb != 0; lb &= lb - 1)
+                    {
+                        int r64 = BitOperations.TrailingZeroCount(lb);
+                        for (ulong rb = cfRight[a]; rb != 0; rb &= rb - 1)
+                        {
+                            int c64 = BitOperations.TrailingZeroCount(rb);
+                            int cell = invMap[(r64 << 6) | c64];
+                            m0 |= 1u << (cell >> 8);
+                            m1 |= 1u << ((cell >> 4) & 15);
+                            m2 |= 1u << (cell & 15);
+                        }
+                    }
+                    nullLegMasks[3 * a + 0] = m0;
+                    nullLegMasks[3 * a + 1] = m1;
+                    nullLegMasks[3 * a + 2] = m2;
+                }
+
+                for (int t = 0; t < n; t++)
+                {
+                    for (int fAx = 0; fAx < 3; fAx++)
+                    {
+                        int a1 = (fAx + 1) % 3, a2 = (fAx + 2) % 3;
+                        int bonus = 0;
+                        for (int a = 0; a < 3; a++)
+                        {
+                            if (cfRanks[a] > minCf + 1 || cfRanks[a] >= 64)
+                                continue;
+                            if ((prodLegMasks[3 * t + fAx] & nullLegMasks[3 * a + fAx]) != 0 &&
+                                (unlockedLegMasks[a1] & nullLegMasks[3 * a + a1]) != 0 &&
+                                (unlockedLegMasks[a2] & nullLegMasks[3 * a + a2]) != 0)
+                            {
+                                bonus += cfRanks[a] == minCf ? 6 : 3;
+                            }
+                        }
+                        slotCrossNullBonus[3 * t + fAx] = Math.Min(12, bonus);
+                    }
+                }
+            }
 
             static bool HasUnlockedNonFixedLegs(int fAx, ReadOnlySpan<bool> cols)
             {
@@ -159,7 +240,7 @@ internal static partial class RankGpu
                             int a1 = (fAx + 1) % 3, a2 = (fAx + 2) % 3;
                             int axisDepth = BitOperations.PopCount(projState.PivotMasks[fAx]);
                             int spillPen = legNnzAll[3 * t + fAx] * (1 + Math.Min(legNnzAll[3 * t + a1], legNnzAll[3 * t + a2]));
-                            int sc = 16 * hits + 12 * axisDepth + ancBonus - spillPen + rng.Next(8);
+                            int sc = 16 * hits + 12 * axisDepth + ancBonus + slotCrossNullBonus[3 * t + fAx] - spillPen + rng.Next(8);
                             if (sc > bestSc)
                             {
                                 bestSc = sc;
@@ -223,7 +304,8 @@ internal static partial class RankGpu
                                 int a1 = (fAx + 1) % 3, a2 = (fAx + 2) % 3;
                                 int axisDepth = BitOperations.PopCount(activeProj.PivotMasks[fAx]);
                                 int spillPen = legNnzAll[3 * t + fAx] * (1 + Math.Min(legNnzAll[3 * t + a1], legNnzAll[3 * t + a2]));
-                                int sc = 128 * axisDepth + 24 * Math.Min(contr, 16) + 10 * slotWitnessHits[3 * t + fAx] + ancBonus - spillPen + rng.Next(8);
+                                int sc = 128 * axisDepth + 24 * Math.Min(contr, 16) + 10 * slotWitnessHits[3 * t + fAx] +
+                                    ancBonus + slotCrossNullBonus[3 * t + fAx] - spillPen + rng.Next(8);
                                 if (sc > bestSc)
                                 {
                                     bestSc = sc;
@@ -268,8 +350,8 @@ internal static partial class RankGpu
                                 }
                             }
                             usedProds &= ~(1UL << chosen[weakIdx].Prod);
-                            UInt128 repMask = weakIdx < reqCoverSlots && initCover.SlotSupportMasks != null
-                                ? initCover.SlotSupportMasks[3 * bestT + bestFixed]
+                            UInt128 repMask = weakIdx < reqCoverSlots
+                                ? ComputeLegalCoverMask(bestT, bestFixed, lockedCol48)
                                 : UInt128.Zero;
                             chosen[weakIdx] = new(bestT, bestFixed, repMask);
                             usedProds |= 1UL << bestT;
@@ -315,6 +397,14 @@ internal static partial class RankGpu
                 finally
                 {
                     rebuiltProj?.Dispose();
+                }
+
+                if (minReplaceSlot < reqCoverSlots)
+                {
+                    coveredInvisible = UInt128.Zero;
+                    for (int sl = 0; sl < reqCoverSlots && sl < chosen.Count; sl++)
+                        coveredInvisible |= chosen[sl].LegalMask;
+                    selectedSupportCovered = (int)UInt128.PopCount(coveredInvisible);
                 }
             }
 

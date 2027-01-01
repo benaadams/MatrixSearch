@@ -137,6 +137,13 @@ internal static partial class RankGpu
             unchecked(campaignSeed + slot * 1000000007 + (int)projection * 1640531527) & int.MaxValue;
         private static int JointBatchSeed(int campaignSeed, int slot, long jointBatchIndex) =>
             unchecked(campaignSeed + slot * 1000000007 + (int)jointBatchIndex * 1640531527 + 0x3c6ef372) & int.MaxValue;
+        private readonly long[] jointStageSeq = new long[2];
+        internal int NextJointStageSeed(int campaignSeed, int slot)
+        {
+            long idx = Math.Max(Batches[18 + slot], jointStageSeq[slot]);
+            jointStageSeq[slot] = idx + 1;
+            return JointBatchSeed(campaignSeed, slot, idx);
+        }
         private int NextPrimeStageSeed(int campaignSeed, int slot) =>
             unchecked(campaignSeed + slot * 1000000007 + (int)(primeStageSeq++) * 1640531527 + 0x27d4eb2f) & int.MaxValue;
         private int NextSignedStageSeed(int campaignSeed) =>
@@ -144,15 +151,19 @@ internal static partial class RankGpu
 
         private void PrefetchJoint(int campaignSeed, int? verified, int inFlightSlot = -1)
         {
+            _ = inFlightSlot;
             bool lowerOnly = Skip47 || verified == 47;
-            int depth = lowerOnly ? 3 : 2;
+            int depth = lowerOnly ? 5 : 2;
             for (int s = lowerOnly ? 1 : 0; s < 2; s++)
             {
-                long baseTarget = Batches[18 + s] + (s == inFlightSlot ? 1 : 0);
-                for (int offset = 0; offset < depth; offset++)
+                int maxCap = Math.Max(1, depth);
+                while (Defect.StagedJointCount(s) < maxCap)
                 {
-                    Defect.StageJointBatch(s, 47 - s, JointBatchSeed(campaignSeed, s, baseTarget + offset),
-                        6, 4096, PrimeLanes, maxDepth: depth);
+                    int prev = Defect.StagedJointCount(s);
+                    Defect.StageJointBatch(s, 47 - s, NextJointStageSeed(campaignSeed, s),
+                        6, 4096, PrimeLanes, maxDepth: maxCap);
+                    if (Defect.StagedJointCount(s) <= prev)
+                        break;
                 }
             }
         }

@@ -128,18 +128,32 @@ internal static partial class RankGpu
             LiveState.PrimeLane[] PickedLanes,
             Task<PreparedJointBatch> Work);
 
-        private readonly Queue<StagedJointItem>[] stagedJoint = [new(), new()];
+        private readonly List<StagedJointItem>[] stagedJoint = [new(6), new(6)];
         internal bool LowerRankRotation { get; set; }
 
-        internal bool JointPreparing(int slot) =>
-            (uint)slot < 2 && stagedJoint[slot].TryPeek(out var front) && !front.Work.IsCompleted;
+        internal int StagedJointCount(int slot) => (uint)slot < 2 ? stagedJoint[slot].Count : 0;
+
+        internal bool JointPreparing(int slot)
+        {
+            if ((uint)slot >= 2)
+                return false;
+            var list = stagedJoint[slot];
+            if (list.Count == 0)
+                return false;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].Work.IsCompleted)
+                    return false;
+            return true;
+        }
 
         internal void DrainStagedJoint()
         {
             for (int s = 0; s < 2; s++)
             {
-                while (stagedJoint[s].TryDequeue(out var item))
-                    item.Work.GetAwaiter().GetResult();
+                var list = stagedJoint[s];
+                for (int i = 0; i < list.Count; i++)
+                    list[i].Work.GetAwaiter().GetResult();
+                list.Clear();
             }
         }
 
@@ -148,13 +162,14 @@ internal static partial class RankGpu
         {
             if ((uint)slot >= 2)
                 return;
-            var queue = stagedJoint[slot];
-            if (queue.Count >= Math.Max(1, maxDepth))
+            var list = stagedJoint[slot];
+            if (list.Count >= Math.Max(1, maxDepth))
                 return;
             long triedAdv = 0, primeAdv = 0, poolAdv = 0, target47Adv = 0;
             HashSet<LiveState.PrimeLane>? reserved = null;
-            foreach (var pending in queue)
+            for (int i = 0; i < list.Count; i++)
             {
+                var pending = list[i];
                 if (pending.Seed == seed)
                     return;
                 triedAdv += pending.RequestedCount;
@@ -187,14 +202,33 @@ internal static partial class RankGpu
                     poolDelta++;
             }
             var work = Task.Run(() => BuildPreparedJointBatch(rank, requestedCount, jobs, trials));
-            queue.Enqueue(new(seed, requestedCount, primeDelta, poolDelta, target47Delta, [.. pickedList], work));
+            list.Add(new(seed, requestedCount, primeDelta, poolDelta, target47Delta, [.. pickedList], work));
+        }
+
+        internal void StageSyntheticJointTaskForTest(int slot, int rank, int seed, Task holdTask)
+        {
+            var list = stagedJoint[slot];
+            var work = holdTask.ContinueWith(_ => new PreparedJointBatch(rank, 0, [], [], [], [], []), TaskScheduler.Default);
+            list.Add(new(seed, 0, 0, 0, 0, [], work));
         }
 
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
             int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
         {
-            if ((uint)slot < 2 && stagedJoint[slot].TryDequeue(out var item))
+            if ((uint)slot < 2 && stagedJoint[slot].Count > 0)
             {
+                var list = stagedJoint[slot];
+                int pickIdx = 0;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Work.IsCompleted)
+                    {
+                        pickIdx = i;
+                        break;
+                    }
+                }
+                var item = list[pickIdx];
+                list.RemoveAt(pickIdx);
                 long waitStart = Phases.Mark();
                 var prepBatch = item.Work.GetAwaiter().GetResult();
                 Phases.Add(Phases.Stage, waitStart);

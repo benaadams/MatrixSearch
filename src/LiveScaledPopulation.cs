@@ -209,6 +209,112 @@ internal static partial class RankGpu
             return errors;
         }
 
+        internal static bool TryInspect(
+            ReadOnlySpan<int> x, int q, out int errors, out ulong support, out int modulus, out long precision)
+        {
+            errors = 4097;
+            support = 0;
+            modulus = 1;
+            precision = 0;
+            if (q is not (2 or 4 or 8) || x.Length == 0 || x.Length % 48 != 0)
+                return false;
+
+            Span<int> r = stackalloc int[4096];
+            r.Clear();
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    for (int k = 0; k < 4; k++)
+                        r[(4 * i + j) * 256 + (4 * j + k) * 16 + 4 * k + i] = q;
+            for (int t = 0; t < x.Length; t += 48)
+                for (int a = 0; a < 16; a++)
+                {
+                    if (x[t + a] == 0)
+                        continue;
+                    for (int b = 0; b < 16; b++)
+                    {
+                        int ab = x[t + a] * x[t + 16 + b];
+                        if (ab == 0)
+                            continue;
+                        for (int c = 0; c < 16; c++)
+                            r[256 * a + 16 * b + c] -= ab * x[t + 32 + c];
+                    }
+                }
+
+            int err = 0, bits = 2 * q, fail4 = 0, fail8 = 0;
+            ulong sup = 14695981039346656037UL;
+            for (int h = 0; h < 4096; h++)
+            {
+                int v = r[h] & (2 * q - 1);
+                if (v == 0)
+                    continue;
+                if ((v & 1) != 0)
+                    return false;
+                bits |= v;
+                if ((v & 3) != 0)
+                    fail4++;
+                if ((v & 7) != 0)
+                    fail8++;
+                sup = unchecked((sup ^ (uint)h) * 1099511628211UL);
+                err++;
+            }
+            modulus = bits & -bits;
+            if (modulus < 2)
+                return false;
+            errors = err;
+            support = sup;
+            precision = ((long)fail4 << 26) | ((long)fail8 << 13) | (uint)err;
+            return true;
+        }
+
+        // Admits a dyadic CRT bridge candidate for q * T_4 into the Rank-46 or Rank-47 LiveScaled population
+        // when it preserves non-empty products and the binary parity invariant P(x) == 0 (mod 2).
+        internal bool TryAdmitDyadicBridgeCandidate(int rank, int q, ReadOnlySpan<int> factors)
+        {
+            if (rank is not (46 or 47) || q is not (2 or 4 or 8))
+                return false;
+            int n = rank * 48;
+            if (factors.Length != n)
+                return false;
+
+            int idx = q == 2 ? 0 : q == 4 ? 1 : 2;
+            int m = 2 * q;
+            int[] norm = new int[n];
+            byte[] bytes = new byte[n];
+            for (int i = 0; i < n; i++)
+            {
+                int v = factors[i] & (m - 1);
+                if (v >= q)
+                    v -= m;
+                norm[i] = v;
+                bytes[i] = (byte)(sbyte)v;
+            }
+            if (!HasProducts(norm) ||
+                !TryInspect(norm, q, out int score, out ulong support, out int modOut, out long precision))
+            {
+                return false;
+            }
+
+            Lane lane = Lanes[(47 - rank) * 3 + idx];
+            long beforeAdmissions = lane.Admissions;
+            long beforeDepth = lane.DepthAdmissions;
+            int beforePending = lane.Pending.Count;
+            long beforeLiftable = lane.Liftable;
+            RecordFrontier(lane, modOut, q, score);
+            Retain(lane, new(bytes, score, support, modOut) { Precision = precision }, q);
+            if (score < lane.DeletionBest)
+            {
+                if (lane.DeletionBest != 4097)
+                    lane.Improvements++;
+                lane.DeletionBest = score;
+            }
+            if (score == 0)
+                Enqueue(lane, norm, 2 * q, q);
+            return lane.Admissions > beforeAdmissions ||
+                lane.DepthAdmissions > beforeDepth ||
+                lane.Pending.Count > beforePending ||
+                lane.Liftable > beforeLiftable;
+        }
+
         // A blank slice accounts for all four errors only when these are
         // precisely its four missing target entries. Keep one representative
         // in each population, including when resuming a historical checkpoint.

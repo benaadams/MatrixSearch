@@ -139,7 +139,10 @@ internal static partial class RankGpu
                             int maxRk = ComputeResidualMaxModeRank(bestRes, p, out _);
                             int normW = GetJacobianObstructionWitness(bestX, p, bestRes).NormalWeight;
                             int shear = EvaluateShearPanel8(bestX, p, out int firstFail);
-                            bestInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail, normW);
+                            int firstPlane = -1;
+                            int plane = shear == 0 ? EvaluateSecondaryPlaneCutPanel12(bestX, p, out firstPlane) : 12;
+                            bestInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors,
+                                holes, maxRk, shear, firstFail, normW, plane, firstPlane);
                         }
                     }
                     if (structX is { Length: > 0 } sx && sx.Length == w && structErr > 0)
@@ -154,7 +157,10 @@ internal static partial class RankGpu
                             int holes = CountTargetHoles(structRes);
                             int maxRk = ComputeResidualMaxModeRank(structRes, p, out _);
                             int shear = EvaluateShearPanel8(sx, p, out int firstFail);
-                            structInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors, holes, maxRk, shear, firstFail);
+                            int firstPlane = -1;
+                            int plane = shear == 0 ? EvaluateSecondaryPlaneCutPanel12(sx, p, out firstPlane) : 12;
+                            structInfo = new(cov.InvisibleErrors, cov.TwoLegCoverSize + cov.ColdErrors,
+                                holes, maxRk, shear, firstFail, PlaneCutFailures: plane, FirstFailingPlaneCut: firstPlane);
                         }
                     }
                     cleanPolishDone.Enqueue(new(item.Lane, item.BasisSnap, bestX, bestErr, bestRes, bestSub, bestInfo,
@@ -187,9 +193,11 @@ internal static partial class RankGpu
             int bestXTargetHoles = CountTargetHoles(startRes);
             int bestXExactBlocks = Evaluate216(snapshotX, p, basisSnap, startRes).ExactBlocks;
             int bestXShearFail = EvaluateShearPanel8(snapshotX, p, out _);
+            int bestXPlaneFail = bestXShearFail == 0 ? EvaluateSecondaryPlaneCutPanel12(snapshotX, p, out _) : 12;
 
             int[]? structX = null;
-            int structErr = 4097, structHoles = bestXTargetHoles, structExact = bestXExactBlocks, structShear = bestXShearFail;
+            int structErr = 4097, structHoles = bestXTargetHoles, structExact = bestXExactBlocks;
+            int structShear = bestXShearFail, structPlane = bestXPlaneFail;
 
             bool idBasis = basisSnap.Length != 48 || IsIdentityFrame48(basisSnap);
             int maxAttempts = 4;
@@ -246,20 +254,30 @@ internal static partial class RankGpu
                 int cHoles = CountTargetHoles(cRes);
                 int cExact = Evaluate216(candX, p, basisSnap, cRes).ExactBlocks;
                 int cShear = EvaluateShearPanel8(candX, p, out _);
+                int cPlane = cShear == 0 ? EvaluateSecondaryPlaneCutPanel12(candX, p, out _) : 12;
 
-                if (candErr < bestErr)
+                bool beatsBestAtTiedError = bestX.Length == snapshotX.Length &&
+                    candErr == bestErr &&
+                    (cShear < bestXShearFail ||
+                     (cShear == bestXShearFail && (cPlane < bestXPlaneFail ||
+                         (cPlane == bestXPlaneFail && (cHoles < bestXTargetHoles ||
+                             (cHoles == bestXTargetHoles && cExact > bestXExactBlocks))))));
+
+                if (candErr < bestErr || beatsBestAtTiedError)
                 {
-                    // If the outgoing bestX had superior target-hole, exact-block, or shear-panel metrics, keep it in structX.
+                    // If the outgoing bestX had superior target-hole, exact-block, shear-panel, or plane-cut metrics, keep it in structX.
                     if (bestX.Length == snapshotX.Length &&
-                        (bestXTargetHoles < cHoles || bestXExactBlocks > cExact || bestXShearFail < cShear) &&
-                        IsBetterStruct(bestXTargetHoles, bestXExactBlocks, bestXShearFail, bestErr,
-                            structHoles, structExact, structShear, structErr))
+                        (bestXTargetHoles < cHoles || bestXExactBlocks > cExact ||
+                         bestXShearFail < cShear || (bestXShearFail == 0 && cShear == 0 && bestXPlaneFail < cPlane)) &&
+                        IsBetterStruct(bestXTargetHoles, bestXExactBlocks, bestXShearFail, bestXPlaneFail, bestErr,
+                            structHoles, structExact, structShear, structPlane, structErr))
                     {
                         structX = bestX;
                         structErr = bestErr;
                         structHoles = bestXTargetHoles;
                         structExact = bestXExactBlocks;
                         structShear = bestXShearFail;
+                        structPlane = bestXPlaneFail;
                     }
 
                     bestErr = candErr;
@@ -267,31 +285,36 @@ internal static partial class RankGpu
                     bestXTargetHoles = cHoles;
                     bestXExactBlocks = cExact;
                     bestXShearFail = cShear;
+                    bestXPlaneFail = cPlane;
                     if (maxAttempts < 8)
                         maxAttempts = 8;
                 }
                 else if (candErr <= cleanCeil &&
-                    (cHoles < bestXTargetHoles || cExact > bestXExactBlocks || cShear < bestXShearFail) &&
-                    IsBetterStruct(cHoles, cExact, cShear, candErr, structHoles, structExact, structShear, structErr))
+                    (cHoles < bestXTargetHoles || cExact > bestXExactBlocks ||
+                     cShear < bestXShearFail || (cShear == 0 && bestXShearFail == 0 && cPlane < bestXPlaneFail)) &&
+                    IsBetterStruct(cHoles, cExact, cShear, cPlane, candErr,
+                        structHoles, structExact, structShear, structPlane, structErr))
                 {
                     structX = candX;
                     structErr = candErr;
                     structHoles = cHoles;
                     structExact = cExact;
                     structShear = cShear;
+                    structPlane = cPlane;
                 }
             }
 
             if (structX != null &&
-                !(structHoles < bestXTargetHoles || structExact > bestXExactBlocks || structShear < bestXShearFail))
+                !(structHoles < bestXTargetHoles || structExact > bestXExactBlocks ||
+                  structShear < bestXShearFail || (structShear == 0 && bestXShearFail == 0 && structPlane < bestXPlaneFail)))
             {
                 structX = null;
                 structErr = -1;
             }
             return (bestX, bestX.Length == snapshotX.Length ? bestErr : -1, structX, structX != null ? structErr : -1, attemptsRun);
 
-            static bool IsBetterStruct(int hA, int exA, int shA, int errA, int hB, int exB, int shB, int errB) =>
-                hA < hB || (hA == hB && (exA > exB || (exA == exB && (shA < shB || (shA == shB && errA < errB)))));
+            static bool IsBetterStruct(int hA, int exA, int shA, int pcA, int errA, int hB, int exB, int shB, int pcB, int errB) =>
+                hA < hB || (hA == hB && (exA > exB || (exA == exB && (shA < shB || (shA == shB && (pcA < pcB || (pcA == pcB && errA < errB)))))));
         }
 
         internal void CollectCleanCpuPolish(bool finish)

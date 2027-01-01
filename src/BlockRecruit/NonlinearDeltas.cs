@@ -1,3 +1,5 @@
+using System.Buffers;
+
 internal static partial class RankGpu
 {
     sealed partial class LiveState
@@ -5,10 +7,18 @@ internal static partial class RankGpu
         private sealed partial class NonlinearSystem
         {
             internal bool TryGenerate(int trial, int mSolve, ReadOnlySpan<bool> lockedCol48, Random rng,
-                int[] cand, int[] cRes, out ulong activeNlMask, out bool adaptivePivot, ref bool adaptiveTried)
+                int[] cand, int[] cRes, out ulong activeNlMask, out bool adaptivePivot, ref bool adaptiveTried,
+                HomogeneousQuotient? cokernelQuotient = null)
             {
                 activeNlMask = 0;
+                adaptivePivot = false;
                 DrawFirstLeg(trial, rng);
+                if (cokernelQuotient != null && trial is < 3 or 4)
+                {
+                    SolveSecondLegMinCokernelSpill(trial, cokernelQuotient, lockedCol48, rng);
+                    MaterializeCandidate(cand, cRes, out activeNlMask);
+                    return activeNlMask != 0;
+                }
                 if (!ReduceWitnesses(mSolve, trial, ref adaptiveTried, out adaptivePivot))
                     return false;
                 DrawSecondLeg(trial, lockedCol48, rng);
@@ -120,8 +130,9 @@ internal static partial class RankGpu
 
                 List<(int Cell, int Weight)[]> cuts = [];
                 bool anyAccepted = false;
+                _ = witnesses;
 
-                for (int half = 0; half < 4; half++)
+                for (int half = 0; half < 2; half++)
                 {
                     cuts.Clear();
                     var curCheck = quotient.Check(stepRes, cuts);
@@ -130,7 +141,9 @@ internal static partial class RankGpu
                     if (AddedGuards < MaxAdaptiveGuards)
                     {
                         foreach (var cut in cuts)
-                            AddGuard(cut, lockedCol48);
+                        {
+                            adaptiveTried |= AddGuard(cut, lockedCol48);
+                        }
                     }
 
                     // Flip orientation on every slot and swap deltaA <-> deltaB so the previously solved
@@ -144,17 +157,12 @@ internal static partial class RankGpu
                     }
                     RefreshRequiredSecondLegTargets();
 
-                    if (!ReduceWitnesses(m, trial + 17 * (half + 1), ref adaptiveTried, out bool halfAdaptive,
-                        requireConsistentWitnesses: true))
-                    {
-                        break;
-                    }
-                    DrawSecondLeg(trial + 17 * (half + 1), lockedCol48, rng);
+                    SolveSecondLegMinCokernelSpill(trial + 17 * (half + 1), quotient, lockedCol48, rng);
                     MaterializeCandidate(stepCand, stepRes, out ulong stepMask);
-                    if (stepMask == 0 || CountAnnihilatedWitnesses(witnesses, stepRes, p) < m)
+                    if (stepMask == 0)
                         break;
 
-                    var (accepted, stopEarly) = evaluateHalfStep(stepCand, stepRes, stepMask, halfAdaptive);
+                    var (accepted, stopEarly) = evaluateHalfStep(stepCand, stepRes, stepMask, false);
                     if (accepted)
                     {
                         anyAccepted = true;
@@ -540,6 +548,504 @@ internal static partial class RankGpu
                         break;
                     }
                 }
+            }
+
+            // Full-cokernel minimum-spill second-leg solver over F_p:
+            // Because (A_s + deltaA_s) x deltaB_s x F_s == deltaA_s x deltaB_s x F_s (mod im J(P_parent)),
+            // reduces each active column deltaA_s x e_cb x F_s through HomogeneousQuotient across all ~2,011
+            // cokernel equations, solves exact RREF whenever support(rem) lies in a compact column span, and
+            // otherwise runs two sparse coordinate-descent sweeps minimizing full-cokernel violations + raw spill.
+            private void SolveSecondLegMinCokernelSpill(
+                int trial, HomogeneousQuotient quotient, ReadOnlySpan<bool> lockedCol48, Random rng)
+            {
+                OrderColumns(trial);
+                Array.Clear(deltaB, 0, colsB);
+                Array.Clear(isPivCol, 0, colsB);
+                rkG = 0;
+
+                var table = quotient.Table;
+                byte[] modP = table.ModP;
+                byte[] mulMod = table.MulMod;
+                ReadOnlySpan<byte> parentRem = quotient.ParentRemainder;
+
+                byte[] remArr = ArrayPool<byte>.Shared.Rent(4096);
+                byte[] colScratchArr = ArrayPool<byte>.Shared.Rent(4096);
+                int maxPoolLen = Math.Max(65536, colsB * 2200);
+                ushort[] qPool = ArrayPool<ushort>.Shared.Rent(maxPoolLen);
+                int[] colStarts = ArrayPool<int>.Shared.Rent(colsB + 1);
+                bool[] colUnlocked = ArrayPool<bool>.Shared.Rent(colsB);
+                Span<byte> rem = remArr.AsSpan(0, 4096);
+                Span<byte> colScratch = colScratchArr.AsSpan(0, 4096);
+
+                quotient.ReduceToRemainder(res, rem);
+
+                InlineBuf256<ushort> rawCol = default;
+                InlineBuf16<int> daNzIdx = default;
+                InlineBuf16<int> daNzVal = default;
+                InlineBuf16<int> fNzIdx = default;
+                InlineBuf16<int> fNzVal = default;
+
+                int poolCur = 0;
+                for (int sl = 0; sl < k; sl++)
+                {
+                    int ori = curOri[sl];
+                    var (prod, fAx, _) = chosen[sl];
+                    int aAx = ori == 0 ? (fAx + 1) % 3 : (fAx + 2) % 3;
+                    int bAx = ori == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                    int offF = Width * prod + 16 * fAx;
+
+                    int nDa = 0, nF = 0;
+                    for (int ca = 0; ca < 16; ca++)
+                    {
+                        int dv = Mod(deltaA[16 * sl + ca], p);
+                        if (dv != 0)
+                        {
+                            daNzIdx[nDa] = ca;
+                            daNzVal[nDa++] = dv;
+                        }
+                    }
+                    for (int cf = 0; cf < 16; cf++)
+                    {
+                        int fv = Mod(baseX[offF + cf], p);
+                        if (fv != 0)
+                        {
+                            fNzIdx[nF] = cf;
+                            fNzVal[nF++] = fv;
+                        }
+                    }
+
+                    for (int cb = 0; cb < 16; cb++)
+                    {
+                        int col = 16 * sl + cb;
+                        colStarts[col] = poolCur;
+                        if (lockedCol48[16 * bAx + cb] || nDa == 0 || nF == 0)
+                        {
+                            colUnlocked[col] = false;
+                            continue;
+                        }
+                        colUnlocked[col] = true;
+                        int rawLen = 0;
+                        for (int ia = 0; ia < nDa; ia++)
+                        {
+                            int ca = daNzIdx[ia], dv = daNzVal[ia];
+                            for (int jf = 0; jf < nF; jf++)
+                            {
+                                int cf = fNzIdx[jf];
+                                int prodVal = mulMod[(dv << 4) | fNzVal[jf]];
+                                if (prodVal == 0)
+                                    continue;
+                                int cell = aAx switch
+                                {
+                                    0 => bAx == 1 ? (ca << 8) | (cb << 4) | cf : (ca << 8) | (cf << 4) | cb,
+                                    1 => bAx == 2 ? (cf << 8) | (ca << 4) | cb : (cb << 8) | (ca << 4) | cf,
+                                    _ => bAx == 0 ? (cb << 8) | (cf << 4) | ca : (cf << 8) | (cb << 4) | ca,
+                                };
+                                rawCol[rawLen++] = (ushort)((cell << 4) | prodVal);
+                            }
+                        }
+                        if (qPool.Length - poolCur < 4096)
+                        {
+                            ushort[] grown = ArrayPool<ushort>.Shared.Rent(Math.Max(qPool.Length * 2, poolCur + 16384));
+                            qPool.AsSpan(0, poolCur).CopyTo(grown);
+                            ArrayPool<ushort>.Shared.Return(qPool);
+                            qPool = grown;
+                        }
+                        poolCur += quotient.ReduceSparseColumn(
+                            ((ReadOnlySpan<ushort>)rawCol)[..rawLen],
+                            colScratch,
+                            qPool.AsSpan(poolCur, 4096));
+                    }
+                }
+                colStarts[colsB] = poolCur;
+
+                // Lock required invisible-cell columns to non-cancelling cover targets first.
+                for (int col = 0; col < colsB; col++)
+                {
+                    if (!isReqCbCol[col] || !colUnlocked[col])
+                        continue;
+                    int sl = col >> 4, cb = col & 15;
+                    int fAx = chosen[sl].FixedAxis;
+                    int bAx = curOri[sl] == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                    int curB = Mod(baseX[Width * chosen[sl].Prod + 16 * bAx + cb], p);
+                    int v = exactTargetDb[col];
+                    if (v == 0 || (curB + v) % p == 0)
+                        v = DrawNonCancellingDelta(curB, p, rng);
+                    deltaB[col] = v;
+                    int negRow = (p - v) << 4;
+                    int st = colStarts[col], en = colStarts[col + 1];
+                    for (int idx = st; idx < en; idx++)
+                    {
+                        ushort pk = qPool[idx];
+                        int cell = pk >> 4;
+                        rem[cell] = modP[rem[cell] + mulMod[negRow | (pk & 15)]];
+                    }
+                }
+
+                // Check whether support(rem) lies inside the row support of unlocked free columns for an exact Quiet solve.
+                bool exactSolved = TrySolveExactCompactCokernel(rem, qPool, colStarts, colUnlocked, table);
+
+                if (!exactSolved)
+                {
+                    // Ensure every required cover slot activates its second leg before coordinate descent,
+                    // choosing the lowest cokernel-spill coordinate rather than an unguided index.
+                    for (int sl = 0; sl < reqCoverSlots; sl++)
+                    {
+                        bool hasSlotB = false;
+                        for (int c = 0; c < 16; c++)
+                        {
+                            if (deltaB[16 * sl + c] != 0)
+                            {
+                                hasSlotB = true;
+                                break;
+                            }
+                        }
+                        if (hasSlotB)
+                            continue;
+                        int fAx = chosen[sl].FixedAxis;
+                        int bAx = curOri[sl] == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                        int offB = Width * chosen[sl].Prod + 16 * bAx;
+                        int bestCol = -1, bestVal = 1, bestSc = int.MaxValue;
+                        for (int c = 0; c < 16; c++)
+                        {
+                            int cb = (c + trial) & 15;
+                            int col = 16 * sl + cb;
+                            if (!colUnlocked[col])
+                                continue;
+                            int curB = Mod(baseX[offB + cb], p);
+                            int st = colStarts[col], en = colStarts[col + 1];
+                            for (int dTry = 1; dTry < p; dTry++)
+                            {
+                                int v = dTry == 1 ? 1 : (dTry == 2 ? p - 1 : dTry - 1);
+                                if ((curB + v) % p == 0)
+                                    continue;
+                                int negRow = (p - v) << 4, cDelta = 0;
+                                for (int idx = st; idx < en; idx++)
+                                {
+                                    ushort pk = qPool[idx];
+                                    int cell = pk >> 4;
+                                    byte nextRem = modP[rem[cell] + mulMod[negRow | (pk & 15)]];
+                                    int w = parentRem[cell] != 0 ? 6 : 4;
+                                    cDelta += (nextRem != 0 ? w : 0) - (rem[cell] != 0 ? w : 0);
+                                }
+                                int bal = Math.Min(v, p - v);
+                                int sc = cDelta * 16 + bal;
+                                if (sc < bestSc)
+                                {
+                                    bestSc = sc;
+                                    bestCol = col;
+                                    bestVal = v;
+                                }
+                            }
+                        }
+                        if (bestCol >= 0)
+                        {
+                            deltaB[bestCol] = bestVal;
+                            int negRow = (p - bestVal) << 4;
+                            int st = colStarts[bestCol], en = colStarts[bestCol + 1];
+                            for (int idx = st; idx < en; idx++)
+                            {
+                                ushort pk = qPool[idx];
+                                int cell = pk >> 4;
+                                rem[cell] = modP[rem[cell] + mulMod[negRow | (pk & 15)]];
+                            }
+                        }
+                    }
+
+                    InlineBuf16<int> costDelta = default;
+                    for (int sweep = 0; sweep < 2; sweep++)
+                    {
+                        bool anyStep = false;
+                        for (int ci = 0; ci < colsB; ci++)
+                        {
+                            int col = colOrder[ci];
+                            if (!colUnlocked[col])
+                                continue;
+                            int st = colStarts[col], en = colStarts[col + 1];
+                            if (st == en)
+                                continue;
+
+                            int sl = col >> 4, cb = col & 15;
+                            int fAx = chosen[sl].FixedAxis;
+                            int bAx = curOri[sl] == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                            int offB = Width * chosen[sl].Prod + 16 * bAx;
+                            int curB = Mod(baseX[offB + cb], p);
+                            int curDb = deltaB[col];
+                            bool otherLegBNonZero = false;
+                            bool otherSlotBDelta = false;
+                            for (int oc = 0; oc < 16; oc++)
+                            {
+                                if (oc == cb)
+                                    continue;
+                                if (deltaB[16 * sl + oc] != 0)
+                                    otherSlotBDelta = true;
+                                if (Mod(baseX[offB + oc] + deltaB[16 * sl + oc], p) != 0)
+                                    otherLegBNonZero = true;
+                            }
+
+                            for (int d = 1; d < p; d++)
+                                costDelta[d] = 0;
+
+                            for (int idx = st; idx < en; idx++)
+                            {
+                                ushort pk = qPool[idx];
+                                int cell = pk >> 4;
+                                byte qv = (byte)(pk & 15);
+                                byte curRem = rem[cell];
+                                int w = parentRem[cell] != 0 ? 6 : 4;
+                                int curTerm = curRem != 0 ? w : 0;
+                                for (int d = 1; d < p; d++)
+                                {
+                                    byte nextRem = modP[curRem + mulMod[((p - d) << 4) | qv]];
+                                    costDelta[d] += (nextRem != 0 ? w : 0) - curTerm;
+                                }
+                            }
+
+                            int rawPen = (colKeys[ci] >> 8) & 0xFFFF;
+                            int bestD = 0, bestScore = 0;
+                            for (int d = 1; d < p; d++)
+                            {
+                                int nextDb = (curDb + d) % p;
+                                int nextValB = (curB + nextDb) % p;
+                                if (isReqCbCol[col] && (nextDb == 0 || nextValB == 0))
+                                    continue;
+                                if (sl < reqCoverSlots && !otherSlotBDelta && nextDb == 0)
+                                    continue;
+                                if (!otherLegBNonZero && nextValB == 0)
+                                    continue;
+                                int nnzBias = (nextDb != 0 ? 1 : 0) - (curDb != 0 ? 1 : 0);
+                                int sc = costDelta[d] * 32 + nnzBias * Math.Min(31, 1 + (rawPen >> 4));
+                                if (sc < bestScore)
+                                {
+                                    bestScore = sc;
+                                    bestD = d;
+                                }
+                            }
+
+                            if (bestD != 0)
+                            {
+                                deltaB[col] = (curDb + bestD) % p;
+                                int negRow = (p - bestD) << 4;
+                                for (int idx = st; idx < en; idx++)
+                                {
+                                    ushort pk = qPool[idx];
+                                    int cell = pk >> 4;
+                                    rem[cell] = modP[rem[cell] + mulMod[negRow | (pk & 15)]];
+                                }
+                                anyStep = true;
+                            }
+                        }
+                        if (!anyStep)
+                            break;
+                    }
+                }
+
+                // Ensure at least one slot activates two legs even when inv == 0 and rem had no single-column descent.
+                bool anyActiveSlot = false;
+                for (int sl = 0; sl < k; sl++)
+                {
+                    bool hasA = false, hasB = false;
+                    for (int c = 0; c < 16; c++)
+                    {
+                        hasA |= deltaA[16 * sl + c] != 0;
+                        hasB |= deltaB[16 * sl + c] != 0;
+                    }
+                    if (hasA && hasB)
+                    {
+                        anyActiveSlot = true;
+                        break;
+                    }
+                }
+                if (!anyActiveSlot)
+                {
+                    int bestCol = -1, bestVal = 1, bestCost = int.MaxValue;
+                    for (int ci = 0; ci < colsB; ci++)
+                    {
+                        int col = colOrder[ci];
+                        if (!colUnlocked[col])
+                            continue;
+                        int sl = col >> 4, cb = col & 15;
+                        int fAx = chosen[sl].FixedAxis;
+                        int bAx = curOri[sl] == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                        int curB = Mod(baseX[Width * chosen[sl].Prod + 16 * bAx + cb], p);
+                        int st = colStarts[col], en = colStarts[col + 1];
+                        int v = DrawPreferSmallDelta(curB, p, rng);
+                        if ((curB + v) % p == 0)
+                            continue;
+                        int negRow = (p - v) << 4, cDelta = 0;
+                        for (int idx = st; idx < en; idx++)
+                        {
+                            ushort pk = qPool[idx];
+                            int cell = pk >> 4;
+                            byte nextRem = modP[rem[cell] + mulMod[negRow | (pk & 15)]];
+                            cDelta += (nextRem != 0 ? 1 : 0) - (rem[cell] != 0 ? 1 : 0);
+                        }
+                        int sc = cDelta * 32 + ((colKeys[ci] >> 8) & 0xFF);
+                        if (sc < bestCost)
+                        {
+                            bestCost = sc;
+                            bestCol = col;
+                            bestVal = v;
+                        }
+                        if (ci >= 24 && bestCol >= 0)
+                            break;
+                    }
+                    if (bestCol >= 0)
+                        deltaB[bestCol] = bestVal;
+                }
+
+                ArrayPool<bool>.Shared.Return(colUnlocked);
+                ArrayPool<int>.Shared.Return(colStarts);
+                ArrayPool<ushort>.Shared.Return(qPool);
+                ArrayPool<byte>.Shared.Return(colScratchArr);
+                ArrayPool<byte>.Shared.Return(remArr);
+            }
+
+            private bool TrySolveExactCompactCokernel(
+                Span<byte> rem, ushort[] qPool, int[] colStarts, bool[] colUnlocked, PrimeFieldSimd.SmallModTable table)
+            {
+                Span<int> rowMap = stackalloc int[4096];
+                rowMap.Fill(-1);
+                Span<ushort> activeRows = stackalloc ushort[384];
+                int nRows = 0;
+
+                Span<int> freeCols = stackalloc int[colsB];
+                int nFree = 0;
+                for (int ci = 0; ci < colsB; ci++)
+                {
+                    int col = colOrder[ci];
+                    if (!colUnlocked[col] || isReqCbCol[col])
+                        continue;
+                    int st = colStarts[col], en = colStarts[col + 1];
+                    if (st == en)
+                        continue;
+                    freeCols[nFree++] = col;
+                    for (int idx = st; idx < en; idx++)
+                    {
+                        int cell = qPool[idx] >> 4;
+                        if (rowMap[cell] < 0)
+                        {
+                            if (nRows >= 384)
+                                return false;
+                            rowMap[cell] = nRows;
+                            activeRows[nRows++] = (ushort)cell;
+                        }
+                    }
+                }
+                if (nFree == 0)
+                    return !rem.ContainsAnyExcept((byte)0);
+
+                // If rem has any nonzero coordinate outside the row span of freeCols, exact rem == 0 is impossible.
+                bool anyRem = false;
+                for (int i = 0; i < 4096; i++)
+                {
+                    if (rem[i] == 0)
+                        continue;
+                    if (rowMap[i] < 0)
+                        return false;
+                    anyRem = true;
+                }
+                if (!anyRem)
+                    return true;
+
+                int stride = nFree + 1;
+                byte[] matArr = ArrayPool<byte>.Shared.Rent(nRows * stride);
+                Span<byte> mat = matArr.AsSpan(0, nRows * stride);
+                mat.Clear();
+                for (int fc = 0; fc < nFree; fc++)
+                {
+                    int col = freeCols[fc];
+                    int st = colStarts[col], en = colStarts[col + 1];
+                    for (int idx = st; idx < en; idx++)
+                    {
+                        ushort pk = qPool[idx];
+                        mat[rowMap[pk >> 4] * stride + fc] = (byte)(pk & 15);
+                    }
+                }
+                for (int r = 0; r < nRows; r++)
+                    mat[r * stride + nFree] = rem[activeRows[r]];
+
+                byte[] modP = table.ModP;
+                byte[] mulMod = table.MulMod;
+                byte[] invB = table.Inv;
+                Span<int> pivToFree = stackalloc int[nRows];
+                int rk = 0;
+                for (int fc = 0; fc < nFree && rk < nRows; fc++)
+                {
+                    int piv = rk;
+                    while (piv < nRows && mat[piv * stride + fc] == 0)
+                        piv++;
+                    if (piv == nRows)
+                        continue;
+                    if (piv != rk)
+                    {
+                        for (int j = fc; j <= nFree; j++)
+                            (mat[rk * stride + j], mat[piv * stride + j]) = (mat[piv * stride + j], mat[rk * stride + j]);
+                    }
+                    int scRow = invB[mat[rk * stride + fc]] << 4;
+                    mat[rk * stride + fc] = 1;
+                    for (int j = fc + 1; j <= nFree; j++)
+                        mat[rk * stride + j] = mulMod[scRow | mat[rk * stride + j]];
+                    for (int r = 0; r < nRows; r++)
+                    {
+                        if (r == rk)
+                            continue;
+                        byte f = mat[r * stride + fc];
+                        if (f == 0)
+                            continue;
+                        mat[r * stride + fc] = 0;
+                        int negF = (p - f) << 4;
+                        for (int j = fc + 1; j <= nFree; j++)
+                            mat[r * stride + j] = modP[mat[r * stride + j] + mulMod[negF | mat[rk * stride + j]]];
+                    }
+                    pivToFree[rk++] = fc;
+                }
+
+                bool consistent = true;
+                for (int r = rk; r < nRows; r++)
+                {
+                    if (mat[r * stride + nFree] != 0)
+                    {
+                        consistent = false;
+                        break;
+                    }
+                }
+                if (consistent)
+                {
+                    Span<int> candDb = stackalloc int[colsB];
+                    deltaB.AsSpan(0, colsB).CopyTo(candDb);
+                    for (int r = 0; r < rk; r++)
+                    {
+                        int col = freeCols[pivToFree[r]];
+                        candDb[col] = mat[r * stride + nFree];
+                    }
+                    for (int sl = 0; sl < k; sl++)
+                    {
+                        int fAx = chosen[sl].FixedAxis;
+                        int bAx = curOri[sl] == 0 ? (fAx + 2) % 3 : (fAx + 1) % 3;
+                        int offB = Width * chosen[sl].Prod + 16 * bAx;
+                        bool anyNonZeroLegB = false;
+                        for (int c = 0; c < 16; c++)
+                        {
+                            if (Mod(baseX[offB + c] + candDb[16 * sl + c], p) != 0)
+                            {
+                                anyNonZeroLegB = true;
+                                break;
+                            }
+                        }
+                        if (!anyNonZeroLegB)
+                        {
+                            consistent = false;
+                            break;
+                        }
+                    }
+                    if (consistent)
+                    {
+                        candDb.CopyTo(deltaB);
+                        rem.Clear();
+                    }
+                }
+                ArrayPool<byte>.Shared.Return(matArr);
+                return consistent;
             }
 
             private static int DrawNonCancellingDelta(int curValModP, int prime, Random random)

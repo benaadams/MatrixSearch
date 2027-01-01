@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 
 internal static partial class RankGpu
 {
@@ -57,20 +58,31 @@ internal static partial class RankGpu
                 : throw new ArgumentException("Expected a small prime modulus in [2, 13].", nameof(p));
             internal const int MaxFeedback = 6;
 
-            internal HomogeneousCheck Check(int[] residual, List<(int Cell, int Weight)[]>? cuts = null)
+            internal ReadOnlySpan<byte> ParentRemainder => parent;
+            internal PrimeFieldSimd.SmallModTable Table => table;
+
+            internal void ReduceToRemainder(ReadOnlySpan<int> residual, Span<byte> reduced)
             {
-                byte[] reducedArr = ArrayPool<byte>.Shared.Rent(4096);
-                Span<byte> reduced = reducedArr.AsSpan(0, 4096);
+                for (int i = 0; i < 4096; i++)
+                    reduced[i] = (byte)Mod(residual[i], p);
+                ReduceInPlaceFrom(reduced, 0);
+            }
+
+            private void ReduceInPlaceFrom(Span<byte> reduced, int startCell)
+            {
                 byte[] modP = table.ModP;
                 int[] offsets = rows.Offsets;
                 int[] lengths = rows.Lengths;
                 ushort[] sparse = rows.Sparse;
                 byte[] dense = rows.Dense;
 
-                for (int i = 0; i < 4096; i++)
-                    reduced[i] = (byte)Mod(residual[i], p);
-                for (int i = 0; i < 4096; i++)
+                for (int i = startCell; i < 4096; i++)
                 {
+                    if ((i & 7) == 0 && i <= 4088 && BinaryPrimitives.ReadUInt64LittleEndian(reduced.Slice(i, 8)) == 0)
+                    {
+                        i += 7;
+                        continue;
+                    }
                     byte v = reduced[i];
                     if (v == 0)
                         continue;
@@ -96,6 +108,73 @@ internal static partial class RankGpu
                         }
                     }
                 }
+            }
+
+            // Reduces a sparse tensor column (packed as (cell << 4) | val, 1 <= val < p) modulo im(J(P_parent)),
+            // starting elimination at min(cell) and writing nonzero non-pivot remainder entries to outPacked.
+            internal int ReduceSparseColumn(ReadOnlySpan<ushort> rawPacked, Span<byte> scratch4096, Span<ushort> outPacked)
+            {
+                if (rawPacked.IsEmpty)
+                    return 0;
+                int minCell = 4096;
+                for (int i = 0; i < rawPacked.Length; i++)
+                {
+                    int c = rawPacked[i] >> 4;
+                    if (c < minCell)
+                        minCell = c;
+                }
+                scratch4096[minCell..4096].Clear();
+                byte[] modP = table.ModP;
+                for (int i = 0; i < rawPacked.Length; i++)
+                {
+                    ushort pk = rawPacked[i];
+                    int c = pk >> 4;
+                    scratch4096[c] = modP[scratch4096[c] + (pk & 15)];
+                }
+                ReduceInPlaceFrom(scratch4096, minCell);
+                int outLen = 0;
+                for (int i = minCell; i < 4096; i++)
+                {
+                    if ((i & 7) == 0 && i <= 4088 && BinaryPrimitives.ReadUInt64LittleEndian(scratch4096.Slice(i, 8)) == 0)
+                    {
+                        i += 7;
+                        continue;
+                    }
+                    byte rv = scratch4096[i];
+                    if (rv != 0)
+                        outPacked[outLen++] = (ushort)((i << 4) | rv);
+                }
+                return outLen;
+            }
+
+            internal HomogeneousCheck ScoreRemainder(ReadOnlySpan<byte> reduced)
+            {
+                byte[] modP = table.ModP;
+                int inv = anchor < 0 ? 0 : table.Inv[parent[anchor]];
+                int ratio = anchor < 0 ? 0 : modP[reduced[anchor] * inv];
+                int ns = 0, nm = 0;
+                for (int i = 0; i < 4096; i++)
+                {
+                    byte pv = parent[i];
+                    if (pv == 0)
+                    {
+                        if (reduced[i] != 0)
+                            ns++;
+                    }
+                    else if (reduced[i] != modP[ratio * pv])
+                    {
+                        nm++;
+                    }
+                }
+                return new(ns, nm, ns == 0 && nm == 0 && ratio == 0);
+            }
+
+            internal HomogeneousCheck Check(int[] residual, List<(int Cell, int Weight)[]>? cuts = null)
+            {
+                byte[] reducedArr = ArrayPool<byte>.Shared.Rent(4096);
+                Span<byte> reduced = reducedArr.AsSpan(0, 4096);
+                byte[] modP = table.ModP;
+                ReduceToRemainder(residual, reduced);
 
                 int inv = anchor < 0 ? 0 : table.Inv[parent[anchor]];
                 int ratio = anchor < 0 ? 0 : modP[reduced[anchor] * inv];

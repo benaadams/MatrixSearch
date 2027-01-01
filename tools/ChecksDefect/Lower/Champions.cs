@@ -149,9 +149,9 @@ internal static partial class DefectChecks
             MinRepairBound = 15,
         };
         var summary = new LiveState.SubproblemSummary(7, 0, 0, 0, false, 0, 0, 0, 216, [], []);
-        // Above old hardcoded 72 Pareto cutoff, rank-scaled CrossErrorCeiling(42)=84 keeps open frontier at 48.
+        // Above old hardcoded 72 Pareto cutoff, rank-scaled CrossErrorCeiling(42)=84 keeps open frontier at MaxParetoUsefulRepairBound (21).
         Require(LiveState.RepairErrorCeiling(42) == 70 &&
-            lane.ComputeMaxUsefulRepairBound(76, 50, in summary, 10) == 48,
+            lane.ComputeMaxUsefulRepairBound(76, 50, in summary, 10) == LiveState.MaxParetoUsefulRepairBound,
             "rank-scaled ComputeMaxUsefulRepairBound suppressed open lower-rank Pareto bound above 72 errors");
         for (int i = 0; i < 8; i++)
             lane.ParetoFrontier.Add(new(new int[42 * Width], 10 + i, 64, 1, 0, 0, 0, 0, 216, 0, 0));

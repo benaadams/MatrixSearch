@@ -19,6 +19,29 @@ internal static partial class RankGpu
             (0, 2, 0, -1),
         ];
 
+        internal readonly record struct CompoundPlaneCut(
+            int Axis1, int I1, int J1, int Sign1,
+            int Axis2, int I2, int J2, int Sign2);
+
+        // Twelve coupled two-shear SL_4(F_p)^3 plane-cut transformations spanning all three distinct
+        // mode pairs (0, 1), (1, 2), and (2, 0). Every exact <4, 4, 4> identity scores 0/12, while
+        // candidates that saturate 0/8 on single-axis ShearPanel8 expose oblique two-mode block defects.
+        internal static readonly CompoundPlaneCut[] SecondaryPlaneCutPanel12 =
+        [
+            new(0, 0, 3, +1, 1, 1, 2, -1),
+            new(1, 0, 2, -1, 2, 1, 3, +1),
+            new(2, 0, 1, +1, 0, 2, 3, -1),
+            new(0, 1, 3, -1, 1, 2, 0, +1),
+            new(1, 1, 3, +1, 2, 3, 0, -1),
+            new(2, 1, 2, -1, 0, 3, 0, +1),
+            new(0, 2, 1, +1, 2, 0, 3, +1),
+            new(1, 3, 2, -1, 0, 1, 0, +1),
+            new(2, 3, 1, +1, 1, 0, 3, -1),
+            new(0, 3, 1, +1, 1, 2, 3, +1),
+            new(1, 0, 1, -1, 2, 2, 1, -1),
+            new(2, 2, 3, +1, 0, 0, 3, -1),
+        ];
+
         // Apply an exact tr(XYZ)-preserving elementary basis shear on mode axis (i != j):
         // row i of leg(axis) += scale * row j of leg(axis),
         // col j of leg((axis + 2) % 3) -= scale * col i of leg((axis + 2) % 3).
@@ -59,6 +82,66 @@ internal static partial class RankGpu
                 h[c + j] = Mod(baseH[c + j] - s * baseH[c + i], p);
             }
             return h;
+        }
+
+        internal static void ApplyCompoundPlaneCutShear(
+            ReadOnlySpan<int> src, Span<int> dest, Span<int> scratch, int p, in CompoundPlaneCut cut)
+        {
+            ApplyElementaryShear(src, scratch, p, cut.Axis1, cut.I1, cut.J1, cut.Sign1);
+            ApplyElementaryShear(scratch, dest, p, cut.Axis2, cut.I2, cut.J2, cut.Sign2);
+        }
+
+        internal static void InvertCompoundPlaneCutShear(
+            ReadOnlySpan<int> src, Span<int> dest, Span<int> scratch, int p, in CompoundPlaneCut cut)
+        {
+            ApplyElementaryShear(src, scratch, p, cut.Axis2, cut.I2, cut.J2, -cut.Sign2);
+            ApplyElementaryShear(scratch, dest, p, cut.Axis1, cut.I1, cut.J1, -cut.Sign1);
+        }
+
+        internal static int[] ComposeCompoundPlaneCutBasisInv48(
+            int[]? prevBasisInv, int p, in CompoundPlaneCut cut)
+        {
+            int[] h1 = ComposeShearBasisInv48(prevBasisInv, p, cut.Axis1, cut.I1, cut.J1, cut.Sign1);
+            return ComposeShearBasisInv48(h1, p, cut.Axis2, cut.I2, cut.J2, cut.Sign2);
+        }
+
+        // Evaluates the 12-cut coupled two-shear SL_4(F_p)^3 panel when single-shear ShearPanel8 saturates at 0/8.
+        internal static int EvaluateSecondaryPlaneCutPanel12(ReadOnlySpan<int> x, int p, out int firstFailCutIndex)
+        {
+            firstFailCutIndex = -1;
+            if (p < 2 || x.Length == 0 || x.Length % Width != 0)
+                return 0;
+            Span<int> inv = stackalloc int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
+
+            int[] buf = ArrayPool<int>.Shared.Rent(x.Length);
+            int[] tmp = ArrayPool<int>.Shared.Rent(x.Length);
+            var sheared = buf.AsSpan(0, x.Length);
+            var scratch = tmp.AsSpan(0, x.Length);
+            int failures = 0;
+            for (int k = 0; k < SecondaryPlaneCutPanel12.Length; k++)
+            {
+                ApplyCompoundPlaneCutShear(x, sheared, scratch, p, in SecondaryPlaneCutPanel12[k]);
+                bool ok = true;
+                for (int b = 0; b < 216; b++)
+                {
+                    if (!IsBlockClean4Law(sheared, p, b, inv))
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok)
+                {
+                    if (firstFailCutIndex < 0)
+                        firstFailCutIndex = k;
+                    failures++;
+                }
+            }
+            ArrayPool<int>.Shared.Return(tmp);
+            ArrayPool<int>.Shared.Return(buf);
+            return failures;
         }
 
         // Evaluate the 8-shear invariance panel on a working-frame clean candidate,

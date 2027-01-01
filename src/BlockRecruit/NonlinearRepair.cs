@@ -217,7 +217,10 @@ internal static partial class RankGpu
             int[]? bestRes = null;
             ulong bestUsedMask = 0;
             NonlinearScore best = default;
-            HomogeneousQuotient? quotient = null;
+            HomogeneousQuotient? solveQuotient = (initClean || support.FinalProjectedCompatible) && PrimeFieldSimd.IsSmallPrime(p)
+                ? ParentReduction(mw, baseX, res)
+                : null;
+            HomogeneousQuotient? evalQuotient = solveQuotient;
             bool adaptiveTried = false, adaptiveKept = false;
             bool altCokernelTried = false, bestFromAlt = false, bestAltQuietBeforeHelpers = false;
             int[] altCand = new int[baseX.Length];
@@ -238,7 +241,7 @@ internal static partial class RankGpu
                     : initErr + 64 * Math.Max(mSolve, k) + 128;
 
                 if (!system.TryGenerate(trial, mSolve, lockedCol48, rng, cand, cRes,
-                    out ulong activeNlMask, out bool adaptivePivot, ref adaptiveTried))
+                    out ulong activeNlMask, out bool adaptivePivot, ref adaptiveTried, cokernelQuotient: solveQuotient))
                     continue;
                 int cErr = cRes.Length - cRes.AsSpan().Count(0);
                 if (cErr > errCap)
@@ -267,15 +270,16 @@ internal static partial class RankGpu
                     actualContrib == initCover.InvisibleErrors;
 
                 int cleared = CountAnnihilatedWitnesses(mw.Witnesses, cRes, p);
-                quotient ??= ParentReduction(mw, baseX, res);
+                evalQuotient ??= ParentReduction(mw, baseX, res);
+                var quotient = evalQuotient;
                 var check = quotient.Check(cRes);
                 CountInvisibleAndColdFast(cand, p, cRes, out int invNow, out int coldNow);
 
                 // When the selected support is projected-compatible in the quotient yet one-shot DrawFirstLeg + DrawSecondLeg
-                // still violates full-cokernel compatibility, run alternating (B <-> A) bilinear cokernel elimination
-                // while retaining the best eligible intermediate half-step.
+                // still violates full-cokernel compatibility, run two fast alternating (B <-> A) full-cokernel minimum-spill
+                // half-steps on the first two trials while retaining the best eligible intermediate half-step.
                 bool trialFromAlt = false;
-                if (!check.LinearCompatible && support.FinalProjectedCompatible && trial < 8)
+                if (!check.LinearCompatible && support.FinalProjectedCompatible && trial < 2)
                 {
                     cand.CopyTo(altCand, 0);
                     cRes.CopyTo(altRes, 0);
@@ -314,7 +318,7 @@ internal static partial class RankGpu
                             CountInvisibleAndColdFast(stepCand, p, stepRes, out int altInvNow, out int altColdNow);
                             var altSc = new NonlinearScore(altErr, altInvNow, altColdNow, altCleared, altComplete, altContrib, altExact, altCheck);
                             if (!altSc.Improves(bestHalfSc, primaryMSolve))
-                                return (false, altErr == 0 || altCheck.Quiet);
+                                return (false, altErr == 0 || altCheck.LinearCompatible);
 
                             bestHalfSc = altSc;
                             stepCand.CopyTo(cand, 0);
@@ -330,7 +334,7 @@ internal static partial class RankGpu
                             invNow = altInvNow;
                             coldNow = altColdNow;
                             trialFromAlt = true;
-                            return (true, altErr == 0 || altCheck.Quiet);
+                            return (true, altErr == 0 || altCheck.LinearCompatible);
                         });
                 }
 
@@ -396,7 +400,7 @@ internal static partial class RankGpu
             int finalHomQuiet = CountAnnihilatedWitnesses(homWits, bestRes, p);
             bool finalComplete = initCover.ColdErrors == 0 && invCount == initCover.InvisibleErrors &&
                 finalActualContrib == initCover.InvisibleErrors;
-            var finalFullCheck = quotient!.Check(bestRes);
+            var finalFullCheck = evalQuotient!.Check(bestRes);
             coverageMetrics = new(initCover.InvisibleErrors, initCover.ColdErrors, selectedSupportCovered,
                 finalActualContrib, finalExactCleared, finalHomQuiet, finalFullCheck, adaptiveTried, adaptiveKept,
                 support.ProjectedTested, support.InitialProjectedCompatible, support.FinalProjectedCompatible,

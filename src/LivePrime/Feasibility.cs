@@ -240,16 +240,20 @@ internal static partial class RankGpu
         internal static int MinMatrixRankSum(int[] x, int p) =>
             Math.Min(AxisMatrixRankSum(x, 0, p), Math.Min(AxisMatrixRankSum(x, 1, p), AxisMatrixRankSum(x, 2, p)));
 
-        private static readonly ushort[][] CrossMap4096 = BuildCrossMap4096();
+        private static readonly (ushort[][] Forward, ushort[][] Inverse) CrossMaps4096 = BuildCrossMap4096();
+        internal static readonly ushort[][] CrossMap4096 = CrossMaps4096.Forward;
+        internal static readonly ushort[][] CrossInvMap4096 = CrossMaps4096.Inverse;
 
-        private static ushort[][] BuildCrossMap4096()
+        private static (ushort[][] Forward, ushort[][] Inverse) BuildCrossMap4096()
         {
             var maps = new ushort[3][];
+            var invMaps = new ushort[3][];
             Span<int> coords = stackalloc int[3];
             for (int a = 0; a < 3; a++)
             {
                 int b = (a + 1) % 3, c = (a + 2) % 3;
                 var map = new ushort[4096];
+                var invMap = new ushort[4096];
                 for (int u = 0; u < 4096; u++)
                 {
                     coords[0] = u >> 8;
@@ -258,11 +262,14 @@ internal static partial class RankGpu
                     int ia = coords[a], ib = coords[b], ic = coords[c];
                     int row64 = 16 * (ia >> 2) + ib;
                     int col64 = 16 * (ic & 3) + 4 * (ia & 3) + (ic >> 2);
-                    map[u] = (ushort)(row64 * 64 + col64);
+                    ushort flat = (ushort)(row64 * 64 + col64);
+                    map[u] = flat;
+                    invMap[flat] = (ushort)u;
                 }
                 maps[a] = map;
+                invMaps[a] = invMap;
             }
-            return maps;
+            return (maps, invMaps);
         }
 
         [ThreadStatic]
@@ -520,6 +527,229 @@ internal static partial class RankGpu
                 ranks[a] = rk;
             }
             return ranks;
+        }
+
+        // Computes exact 64x64 cross-flattening ranks rk(Psi_a(P)) together with the exact coordinate
+        // support unions of the left nullspace ker(Psi_a(P)^T) (leftRowMasks3[a]) and right nullspace
+        // ker(Psi_a(P)) (rightColMasks3[a]) via full Gauss-Jordan RREF over F_p.
+        // Any rank-1 cross-flattening perturbation Delta Psi_a = x y^T with supp(x) \cap leftRowMasks3[a] == empty
+        // or supp(y) \cap rightColMasks3[a] == empty leaves im(Psi_a) or im(Psi_a^T) unchanged and cannot raise rk(Psi_a).
+        [SkipLocalsInit]
+        internal static void ComputeCrossFlatteningNullspaceMasks(
+            int[] x, int p, int[]? residual,
+            Span<int> ranks3, Span<ulong> leftRowMasks3, Span<ulong> rightColMasks3)
+        {
+            int[] res = residual ?? FieldResidual(x, p);
+            if (PrimeFieldSimd.IsSmallPrime(p))
+            {
+                var tbl = PrimeFieldSimd.GetSmallTable(p);
+                byte[] rented = ArrayPool<byte>.Shared.Rent(8192);
+                Span<byte> mat = rented.AsSpan(0, 4096);
+                Span<byte> matT = rented.AsSpan(4096, 4096);
+
+                for (int a = 0; a < 3; a++)
+                {
+                    mat.Clear();
+                    for (int d = 0; d < 64; d++)
+                        mat[d * 65] = 1;
+                    var map = CrossMap4096[a];
+                    for (int u = 0; u < 4096; u++)
+                    {
+                        int ru = res[u];
+                        if (ru == 0)
+                            continue;
+                        int v = (uint)ru < (uint)p ? ru : Mod(ru, p);
+                        if (v == 0)
+                            continue;
+                        int pos = map[u];
+                        int diff = mat[pos] - v;
+                        mat[pos] = (byte)(diff < 0 ? diff + p : diff);
+                    }
+
+                    for (int r = 0; r < 64; r++)
+                    {
+                        int rOff = r << 6;
+                        for (int c = 0; c < 64; c++)
+                            matT[(c << 6) + r] = mat[rOff + c];
+                    }
+
+                    ranks3[a] = RrefNullspaceSupport64Small(mat, tbl, out rightColMasks3[a]);
+                    _ = RrefNullspaceSupport64Small(matT, tbl, out leftRowMasks3[a]);
+                }
+
+                ArrayPool<byte>.Shared.Return(rented);
+                return;
+            }
+
+            ComputeCrossFlatteningNullspaceMasksGeneral(res, p, ranks3, leftRowMasks3, rightColMasks3);
+        }
+
+        [SkipLocalsInit]
+        private static int RrefNullspaceSupport64Small(
+            Span<byte> m, PrimeFieldSimd.SmallModTable tbl, out ulong nullSupportMask)
+        {
+            int p = tbl.P;
+            byte[] inv = tbl.Inv;
+            byte[] modP = tbl.ModP;
+            byte[] mulMod = tbl.MulMod;
+            InlineBuf64<int> pivCols = default;
+            ulong pivColBits = 0;
+            int rk = 0;
+
+            for (int col = 0; col < 64 && rk < 64; col++)
+            {
+                int piv = rk;
+                while (piv < 64 && m[(piv << 6) + col] == 0)
+                    piv++;
+                if (piv == 64)
+                    continue;
+                int rkOff = rk << 6;
+                if (piv != rk)
+                {
+                    int pivOff = piv << 6;
+                    for (int j = col; j < 64; j++)
+                        (m[rkOff + j], m[pivOff + j]) = (m[pivOff + j], m[rkOff + j]);
+                }
+                int scale = inv[m[rkOff + col]];
+                m[rkOff + col] = 1;
+                if (scale != 1)
+                {
+                    int sRow = scale << 4;
+                    for (int j = col + 1; j < 64; j++)
+                        m[rkOff + j] = mulMod[sRow | m[rkOff + j]];
+                }
+                for (int i = 0; i < 64; i++)
+                {
+                    if (i == rk)
+                        continue;
+                    int iOff = i << 6;
+                    byte f = m[iOff + col];
+                    if (f == 0)
+                        continue;
+                    m[iOff + col] = 0;
+                    int mult = p - f;
+                    for (int j = col + 1; j < 64; j++)
+                        m[iOff + j] = modP[m[iOff + j] + mult * m[rkOff + j]];
+                }
+                pivCols[rk] = col;
+                pivColBits |= 1UL << col;
+                rk++;
+            }
+
+            ulong freeBits = ~pivColBits;
+            ulong supp = freeBits;
+            if (freeBits != 0)
+            {
+                for (int r = 0; r < rk; r++)
+                {
+                    int rOff = r << 6;
+                    for (ulong fb = freeBits; fb != 0; fb &= fb - 1)
+                    {
+                        int fCol = BitOperations.TrailingZeroCount(fb);
+                        if (m[rOff + fCol] != 0)
+                        {
+                            supp |= 1UL << pivCols[r];
+                            break;
+                        }
+                    }
+                }
+            }
+            nullSupportMask = supp;
+            return rk;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ComputeCrossFlatteningNullspaceMasksGeneral(
+            int[] res, int p, Span<int> ranks3, Span<ulong> leftRowMasks3, Span<ulong> rightColMasks3)
+        {
+            int[] mat = new int[4096];
+            int[] matT = new int[4096];
+            for (int a = 0; a < 3; a++)
+            {
+                Array.Clear(mat);
+                for (int d = 0; d < 64; d++)
+                    mat[d * 65] = 1;
+                var map = CrossMap4096[a];
+                for (int u = 0; u < 4096; u++)
+                {
+                    int ru = res[u];
+                    if (ru == 0)
+                        continue;
+                    int pos = map[u];
+                    mat[pos] = Mod(mat[pos] - ru, p);
+                }
+                for (int r = 0; r < 64; r++)
+                    for (int c = 0; c < 64; c++)
+                        matT[(c << 6) + r] = mat[(r << 6) + c];
+
+                ranks3[a] = RrefNullspaceSupport64General(mat, p, out rightColMasks3[a]);
+                _ = RrefNullspaceSupport64General(matT, p, out leftRowMasks3[a]);
+            }
+        }
+
+        private static int RrefNullspaceSupport64General(int[] m, int p, out ulong nullSupportMask)
+        {
+            InlineBuf64<int> pivCols = default;
+            ulong pivColBits = 0;
+            int rk = 0;
+            for (int col = 0; col < 64 && rk < 64; col++)
+            {
+                int piv = rk;
+                while (piv < 64 && m[(piv << 6) + col] == 0)
+                    piv++;
+                if (piv == 64)
+                    continue;
+                int rkOff = rk << 6;
+                if (piv != rk)
+                {
+                    int pivOff = piv << 6;
+                    for (int j = col; j < 64; j++)
+                        (m[rkOff + j], m[pivOff + j]) = (m[pivOff + j], m[rkOff + j]);
+                }
+                int inv = Reciprocal(m[rkOff + col], p);
+                m[rkOff + col] = 1;
+                if (inv != 1)
+                {
+                    for (int j = col + 1; j < 64; j++)
+                        m[rkOff + j] = (int)((long)m[rkOff + j] * inv % p);
+                }
+                for (int i = 0; i < 64; i++)
+                {
+                    if (i == rk)
+                        continue;
+                    int iOff = i << 6;
+                    int f = m[iOff + col];
+                    if (f == 0)
+                        continue;
+                    m[iOff + col] = 0;
+                    for (int j = col + 1; j < 64; j++)
+                        m[iOff + j] = Mod(m[iOff + j] - (long)f * m[rkOff + j], p);
+                }
+                pivCols[rk] = col;
+                pivColBits |= 1UL << col;
+                rk++;
+            }
+
+            ulong freeBits = ~pivColBits;
+            ulong supp = freeBits;
+            if (freeBits != 0)
+            {
+                for (int r = 0; r < rk; r++)
+                {
+                    int rOff = r << 6;
+                    for (ulong fb = freeBits; fb != 0; fb &= fb - 1)
+                    {
+                        int fCol = BitOperations.TrailingZeroCount(fb);
+                        if (m[rOff + fCol] != 0)
+                        {
+                            supp |= 1UL << pivCols[r];
+                            break;
+                        }
+                    }
+                }
+            }
+            nullSupportMask = supp;
+            return rk;
         }
 
         // Check cheap 4x4 matrix-rank sums and 47x16 leg spans before
