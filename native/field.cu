@@ -336,7 +336,7 @@ __global__ void classify_prime_fibres(SystemDesc *descs){
     if(!primeMode(d.rows, d.cols, d.sides)) return;
     const int side = blockIdx.y, j = threadIdx.x;
     __shared__ byte rhs[256];
-    __shared__ int votes[P][48];
+    __shared__ int votes[P][49];
     rhs[j] = d.rhs[side * 256 + j];
     int errors = __syncthreads_count(rhs[j] != 0);
     bool improves = false;
@@ -1222,6 +1222,7 @@ FusedPlan build_fused_plan(
         sd.passes = passesArr[s];
         sd.seed = seeds[s];
         sd.warpEnd = 0;
+        for(int side = 0; side < 16; side++) sd.stationaryScore[side] = -1;
         if(primeMode(rows, cols, sides)) plan.hasPrimeMode[pIdx] = true;
         for(int g = 0; g < 3; g++){
             if(sysWork[s][g] > 0){

@@ -55,7 +55,12 @@ for (int s = 0; s < count; s++)
         // Zero RHS, zero-tied step, strict improvement, and a three-way tie.
         switch (side % 4)
         {
-            case 1: fibre[0] = 2; break;
+            case 1:
+                // Two errors keep `to - from < 2 * errors` active on j = 0 (len = 2 < 4),
+                // testing an unpruned zero-tied vote (`votes[0] == 1 == best`) inside the loop.
+                fibre[0] = 2;
+                fibre[4] = 1;
+                break;
             case 2:
                 fibre[0] = 2;
                 fibre[1] = 3;
@@ -105,6 +110,8 @@ for (int s = 0; s < count; s++)
                     residual[h >> 8] -= delta[j] * ((h >> 4) & 15);
                 }
             Check(residual.Count(v => v % p != 0) == Score(trial), "raw score");
+            if (rows[s] == 257)
+                Check(residual[256] == 0, "padded tail");
             if (rows[s] != 256 || (trial & 1) != 0)
                 continue;
             int paired = (trial + trials) * m + side;

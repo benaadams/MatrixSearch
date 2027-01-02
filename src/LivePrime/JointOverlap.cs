@@ -29,17 +29,39 @@ internal static partial class RankGpu
         public OverlapDecisions JointOverlap { get; set; } = new();
 
         // Before Joint starts, free one place in a full queue without waiting.
-        // Collect checks queued proofs next. Rewards stay with Prime.
-        internal void CollectReadyPrimeForJoint(int ceiling)
+        // Collect checks queued proofs next. Flush earned rewards and lift/proof
+        // bonuses to Prime immediately so 8 s rebalances and early proof returns
+        // never strand or misattribute Prime's work.
+        internal double CollectReadyPrimeForJoint(int ceiling)
         {
             var pending = pendingPrime[1];
             if (!Skip47 || pending.Count < LowerPrimePendingLimit || !pending.Peek().Work.IsCompleted ||
                 !stagedPrime[1].TryPeek(out var next) || !next.Work.IsCompletedSuccessfully ||
                 Allocation.ReadyAlternative(9) != PrimeEngine)
-                return;
+                return 0;
 
-            FinishPrimeBatch(pending.Dequeue(), retainAllInQueue: true, ceiling);
-            JointOverlap.CollectedBeforeJoint++;
+            long collectStart = Phases.Mark();
+            double commitBefore = PrimeCommitMs;
+            long liftsBefore = Lifts;
+            int verifiedBefore = CountEligibleVerifiedWorkerProofs(ceiling);
+            try
+            {
+                FinishPrimeBatch(pending.Dequeue(), retainAllInQueue: true, ceiling);
+                JointOverlap.CollectedBeforeJoint++;
+                if (Lifts > liftsBefore)
+                    pendingPrimeReward += 4;
+                if (CountEligibleVerifiedWorkerProofs(ceiling) > verifiedBefore)
+                    pendingPrimeReward += 10;
+                return Stopwatch.GetElapsedTime(collectStart).TotalMilliseconds;
+            }
+            finally
+            {
+                double collectMs = Stopwatch.GetElapsedTime(collectStart).TotalMilliseconds;
+                double innerCommitMs = PrimeCommitMs - commitBefore;
+                Wall[PrimeEngine] += collectMs;
+                Phases.Add(PrimeEngine, Phases.Commit, Math.Max(0, collectMs - innerCommitMs));
+                FlushPendingPrimeReward();
+            }
         }
 
         // The scheduler thread owns both queues. Never wait for preparation, refresh a plan,
@@ -116,8 +138,9 @@ internal static partial class RankGpu
         internal void ChargeOverlappedPrime(double kernelMs, double hostMs)
         {
             // FinishPrimeBatch credits lane GPU time and parks rewards at normal FIFO
-            // collection or checkpoint drain. The launch owns only this device charge.
-            Allocation.Charge(PrimeEngine, kernelMs, hostMs, reward: 0);
+            // collection or checkpoint drain; claim any parked Prime reward here too so
+            // an allocation-window rebalance inside Charge sees all completed Prime credit.
+            Allocation.Charge(PrimeEngine, kernelMs, hostMs, reward: ClaimPendingPrimeReward());
             Device[PrimeEngine * 2 + 1] += kernelMs;
             Batches[PrimeEngine * 2 + 1]++;
             Wall[PrimeEngine] += hostMs;

@@ -5,32 +5,99 @@ internal static partial class RankGpu
     sealed partial class LiveState
     {
         private static ulong RecruitDonors(int[] y, int p, ReadOnlySpan<int> targets, ReadOnlySpan<int> exactTouch,
-            ulong frozen, Random rng, ulong editable = ulong.MaxValue)
+            ulong frozen, Random rng, ulong editable = ulong.MaxValue,
+            int[]?[]? protectedMask48 = null, ulong protectedProds = 0, int isolatedExactBlock = -1)
         {
+            Span<int> inv = stackalloc int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
             Span<int> missCoords = stackalloc int[4];
             Span<(int Cost, int Product)> donors = stackalloc (int, int)[64];
+            int[][]? isoCoords = (uint)isolatedExactBlock < 216 ? BlockCoords216[isolatedExactBlock] : null;
             ulong teamMask = 0;
+            int[] singleTarget = new int[1];
             foreach (int tb in targets)
             {
+                singleTarget[0] = tb;
                 var coords = BlockCoords216[tb];
+                bool overlapsProtected = false;
+                if (protectedMask48 != null && protectedProds != 0)
+                {
+                    for (int a = 0; a < 3 && !overlapsProtected; a++)
+                        for (int h = 0; h < 4; h++)
+                            if (protectedMask48[16 * a + coords[a][h]] != null)
+                            {
+                                overlapsProtected = true;
+                                break;
+                            }
+                }
+                int FindIsoEscapeAxis(int prod)
+                {
+                    if (isoCoords == null || ((protectedProds >> prod) & 1UL) != 0)
+                        return -1;
+                    int bestAxis = -2, bestFree = 0;
+                    for (int a = 0; a < 3; a++)
+                    {
+                        if (HitsBlockLeg(y, prod, a, isoCoords[a]))
+                            continue;
+                        int free = 0;
+                        for (int h = 0; h < 4; h++)
+                            if (Array.IndexOf(isoCoords[a], coords[a][h]) < 0)
+                                free++;
+                        if (free > bestFree)
+                        {
+                            bestFree = free;
+                            bestAxis = a;
+                        }
+                    }
+                    return bestAxis; // -2 if opening prod on tb must activate all three legs of isolatedExactBlock.
+                }
+                bool CoordAllowed(int prod, int axis, int c, int escAxis)
+                {
+                    if (overlapsProtected && ((protectedProds >> prod) & 1UL) != 0 && protectedMask48![16 * axis + c] != null)
+                        return false;
+                    if (escAxis == axis && isoCoords != null && Array.IndexOf(isoCoords[axis], c) >= 0)
+                        return false;
+                    return true;
+                }
+
                 ulong curAct = 0;
                 int count = 0;
                 for (int t = 0; t < y.Length / Width; t++)
                 {
+                    bool isProt = overlapsProtected && ((protectedProds >> t) & 1UL) != 0;
                     int legs = 0;
+                    bool blockedMissingLeg = false;
                     for (int a = 0; a < 3; a++)
+                    {
                         if (HitsBlockLeg(y, t, a, coords[a]))
+                        {
                             legs++;
+                        }
+                        else if (isProt)
+                        {
+                            bool anyFree = false;
+                            for (int h = 0; h < 4; h++)
+                                if (protectedMask48![16 * a + coords[a][h]] == null)
+                                {
+                                    anyFree = true;
+                                    break;
+                                }
+                            if (!anyFree)
+                                blockedMissingLeg = true;
+                        }
+                    }
                     if (legs == 3)
                     {
                         curAct |= 1UL << t;
                         continue;
                     }
-                    if (((editable >> t) & 1UL) == 0)
+                    if (blockedMissingLeg || ((editable >> t) & 1UL) == 0 || FindIsoEscapeAxis(t) == -2)
                         continue;
                     int coreBonus = ((frozen >> t) & 1UL) != 0 ? 18 : 0;
-                    int sharedTeamBonus = ((teamMask >> t) & 1UL) != 0 ? 14 : 0;
-                    int score = 12 * legs + coreBonus + sharedTeamBonus - 6 * exactTouch[t] + rng.Next(9);
+                    int sharedTeamBonus = !isProt && ((teamMask >> t) & 1UL) != 0 ? 14 : 0;
+                    int protPenalty = isProt ? 24 : 0;
+                    int score = 12 * legs + coreBonus + sharedTeamBonus - protPenalty - 6 * exactTouch[t] + rng.Next(9);
                     donors[count++] = (-score, t);
                 }
 
@@ -41,51 +108,98 @@ internal static partial class RankGpu
                 for (int di = 0; di < Math.Min(count, deficit); di++)
                 {
                     int t = order[di].Product;
+                    int escAxis = FindIsoEscapeAxis(t);
                     for (int a = 0; a < 3; a++)
                     {
                         if (HitsBlockLeg(y, t, a, coords[a]))
                             continue;
                         int mCnt = MissingLocalBasisCoords(y, p, tb, a, curAct, missCoords);
                         int off = Width * t + 16 * a;
-                        int cOpen = mCnt > 0 ? missCoords[0] : coords[a][rng.Next(4)];
+                        int cOpen = -1;
+                        for (int mi = 0; mi < mCnt; mi++)
+                        {
+                            if (CoordAllowed(t, a, missCoords[mi], escAxis))
+                            {
+                                cOpen = missCoords[mi];
+                                break;
+                            }
+                        }
+                        if (cOpen < 0)
+                        {
+                            int start = rng.Next(4);
+                            for (int h = 0; h < 4; h++)
+                            {
+                                int candC = coords[a][(start + h) & 3];
+                                if (CoordAllowed(t, a, candC, escAxis))
+                                {
+                                    cOpen = candC;
+                                    break;
+                                }
+                            }
+                        }
+                        if (cOpen < 0)
+                            continue;
                         y[off + cOpen] = rng.Next(1, p);
                         int cDiag = coords[a][(Array.IndexOf(coords[a], cOpen) ^ 3) & 3];
-                        if (rng.Next(2) == 0)
+                        if (CoordAllowed(t, a, cDiag, escAxis) && rng.Next(2) == 0)
                             y[off + cDiag] = rng.Next(1, p);
                     }
                     curAct |= 1UL << t;
                     teamMask |= 1UL << t;
                 }
 
-                // Fill remaining span deficits without reusing a recruited donor.
+                // Fill remaining span deficits without reusing a recruited or fallback product,
+                // and without overwriting an indispensable leg co-loop or protected coordinate.
                 for (int a = 0; a < 3; a++)
                 {
                     int mCnt = MissingLocalBasisCoords(y, p, tb, a, curAct, missCoords);
+                    if (mCnt == 0)
+                        continue;
+                    ulong usedFallback = 0;
                     for (int mi = 0; mi < mCnt; mi++)
                     {
                         int cMiss = missCoords[mi];
-                        int chosen = -1;
+                        int chosen = -1, chosenEsc = -1;
                         foreach (var donor in order)
                         {
-                            if (((teamMask >> donor.Product) & 1UL) != 0)
+                            int candP = donor.Product;
+                            if (((teamMask >> candP) & 1UL) != 0)
                                 continue;
-                            chosen = donor.Product;
+                            int esc = FindIsoEscapeAxis(candP);
+                            if (esc == -2 || !CoordAllowed(candP, a, cMiss, esc))
+                                continue;
+                            chosen = candP;
+                            chosenEsc = esc;
                             break;
                         }
                         if (chosen < 0)
                         {
-                            // Prefer active products used in the fewest exact blocks.
-                            int bestAct = -1, bestEt = int.MaxValue;
-                            for (ulong bits = curAct & editable; bits != 0; bits &= bits - 1)
+                            ulong coLoopsA = TargetCoLoops(y, p, singleTarget, a, inv);
+                            ulong availAct = curAct & editable & ~usedFallback;
+                            ulong nonCoLoopAct = availAct & ~coLoopsA;
+                            for (int pass = 0; pass < 2 && chosen < 0; pass++)
                             {
-                                int candT = BitOperations.TrailingZeroCount(bits);
-                                if (exactTouch[candT] < bestEt)
+                                ulong searchPool = pass == 0 && nonCoLoopAct != 0 ? nonCoLoopAct : availAct;
+                                int bestAct = -1, bestEsc = -1, bestEt = int.MaxValue;
+                                for (ulong bits = searchPool; bits != 0; bits &= bits - 1)
                                 {
-                                    bestEt = exactTouch[candT];
-                                    bestAct = candT;
+                                    int candT = BitOperations.TrailingZeroCount(bits);
+                                    int esc = FindIsoEscapeAxis(candT);
+                                    if (esc == -2 || !CoordAllowed(candT, a, cMiss, esc))
+                                        continue;
+                                    if (exactTouch[candT] < bestEt)
+                                    {
+                                        bestEt = exactTouch[candT];
+                                        bestAct = candT;
+                                        bestEsc = esc;
+                                    }
+                                }
+                                if (bestAct >= 0)
+                                {
+                                    chosen = bestAct;
+                                    chosenEsc = bestEsc;
                                 }
                             }
-                            chosen = bestAct;
                         }
                         if (chosen < 0)
                             break;
@@ -96,10 +210,22 @@ internal static partial class RankGpu
                                 continue;
                             int off = Width * chosen + 16 * oa;
                             if (!HitsBlockLeg(y, chosen, oa, coords[oa]))
-                                y[off + coords[oa][rng.Next(4)]] = rng.Next(1, p);
+                            {
+                                int start = rng.Next(4);
+                                for (int h = 0; h < 4; h++)
+                                {
+                                    int candC = coords[oa][(start + h) & 3];
+                                    if (CoordAllowed(chosen, oa, candC, chosenEsc))
+                                    {
+                                        y[off + candC] = rng.Next(1, p);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         curAct |= 1UL << chosen;
                         teamMask |= 1UL << chosen;
+                        usedFallback |= 1UL << chosen;
                     }
                 }
                 teamMask |= curAct;

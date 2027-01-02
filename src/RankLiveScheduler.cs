@@ -291,12 +291,12 @@ internal static partial class RankGpu
             Visits[slot]++;
             double circuitMs = !Skip47 && verified == null && (engine == 0 || (round & 63) == 0)
                 ? GraphStep(round) : 0;
-            if (engine == 9 && !DisableJointOverlap)
-                CollectReadyPrimeForJoint(targetCeiling);
+            double preJointPrimeHostMs = engine == 9 && !DisableJointOverlap
+                ? CollectReadyPrimeForJoint(targetCeiling) : 0;
             var hit = Collect(slot, round, fresh, false, ceiling: targetCeiling);
             if (hit != null)
             {
-                Phases.Step(engine, roundStart);
+                Phases.Step(engine, roundStart, preJointPrimeHostMs);
                 return (hit, circuitMs);
             }
             // Credit only results produced by this engine. Concurrent QR, gauge
@@ -386,13 +386,14 @@ internal static partial class RankGpu
                                 JointBatchSeed(settings.Seed, slot, Batches[index]),
                                 batchSize: 6, trials: JointTrials, feasibleLanes: PrimeLanes,
                                 beforeLaunch: () => PrefetchJoint(settings.Seed, verified, inFlightSlot: slot),
-                                overlap: Skip47 && !DisableJointOverlap ? this : null);
+                                overlap: Skip47 && !DisableJointOverlap ? this : null,
+                                hitSink: this);
                             extraPrimeMs = JointOverlapPrimeMs - priorPrimeMs;
                             extraPrimeHostMs = JointOverlapPrimeHostMs - priorPrimeHostMs;
                             jointBatch = true;
                             ms = joint.Ms;
                             reward = Defect.JointGains - gains;
-                            hit = Lift(joint.Hit, joint.P, verified ?? 48);
+                            hit = TakeWorkerProof(targetCeiling);
                             DefectMs += Math.Max(0, watch.Elapsed.TotalMilliseconds - extraPrimeHostMs);
                             break;
                         }
@@ -467,7 +468,7 @@ internal static partial class RankGpu
             if (hit != null)
                 reward += 10;
             Allocation.Charge(engine, ms, elapsed, reward);
-            Phases.Step(engine, roundStart, extraPrimeHostMs);
+            Phases.Step(engine, roundStart, extraPrimeHostMs + preJointPrimeHostMs);
             return (hit, ms + circuitMs + extraPrimeMs);
         }
 

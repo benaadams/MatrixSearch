@@ -1,16 +1,16 @@
-using System.Text.Json;
-
 internal static partial class RankGpu
 {
     sealed partial class LiveState
     {
         // Only the offline paired replay supplies a trace. Normal search never
         // allocates an offer list or runs the incumbent through a second time.
-        internal sealed class ShortlistTrace(bool useAlternate)
+        internal sealed class ShortlistTrace(bool useAlternate, bool requireLiveSwitch = false)
         {
             internal readonly bool UseAlternate = useAlternate;
+            internal readonly bool RequireLiveSwitch = requireLiveSwitch;
             internal NonlinearScore Incumbent;
             internal NonlinearScore? Alternate;
+            internal bool LiveSwitched;
             internal string PreparedOffer = "unchanged";
             internal readonly List<string> PassOffers = [];
 
@@ -47,54 +47,64 @@ internal static partial class RankGpu
 
             internal ShortlistReplay(LiveState.PrimeLane[] checkpoint, int seed)
             {
-                lanes = JsonSerializer.Deserialize<LiveState.PrimeLane[]>(JsonSerializer.SerializeToUtf8Bytes(checkpoint))!;
+                lanes = Array.ConvertAll(checkpoint, static lane => lane.CloneForReplay());
                 random = new Random(seed);
             }
 
             internal IEnumerable<ShortlistPair> Run(int maxJobs, bool runCuda)
             {
-                while (maxJobs > 0)
+                LiveState.DrainBackgroundExactFlats();
+                bool prevSyncFlats = LiveState.SettleExactFlatsSynchronously;
+                LiveState.SettleExactFlatsSynchronously = true;
+                try
                 {
-                    var (requested, jobs) = planner.PlanJointJobsReadOnly(46, random.Next(), Math.Min(6, maxJobs), lanes);
-                    maxJobs -= requested;
-                    var progress = new JointProgress[jobs.Length];
-                    for (int k = 0; k < jobs.Length; k++)
+                    while (maxJobs > 0)
                     {
-                        var job = jobs[k];
-                        if (job.PrimeLane == null)
-                            continue;
-                        Planned++;
-                        byte[] snapshot = JsonSerializer.SerializeToUtf8Bytes(job.PrimeLane);
-                        var selected = Prepare(job, k, snapshot, useAlternate: true);
-                        var state = progress[k] = selected.Progress[0];
-                        if (state.MultiNonlinearTried)
-                            Tried++;
-                        if (!state.MultiNonlinearApplied)
-                            continue;
-                        Applied++;
-                        if (!state.MultiCoverage.ShortlistSwitched)
-                            continue;
+                        var (requested, jobs) = planner.PlanJointJobsReadOnly(46, random.Next(), Math.Min(6, maxJobs), lanes);
+                        maxJobs -= requested;
+                        var progress = new JointProgress[jobs.Length];
+                        for (int k = 0; k < jobs.Length; k++)
+                        {
+                            var job = jobs[k];
+                            if (job.PrimeLane == null)
+                                continue;
+                            Planned++;
+                            var selected = Prepare(job, k, job.PrimeLane, useAlternate: true);
+                            var state = progress[k] = selected.Progress[0];
+                            if (state.MultiNonlinearTried)
+                                Tried++;
+                            if (!state.MultiNonlinearApplied)
+                                continue;
+                            Applied++;
+                            if (!state.MultiCoverage.ShortlistSwitched)
+                                continue;
 
-                        var original = Prepare(job, k, snapshot, useAlternate: false);
-                        var a = original.Progress[0].Shortlist!;
-                        var b = state.Shortlist!;
-                        if (!original.Progress[0].MultiNonlinearApplied || a.Incumbent != b.Incumbent ||
-                            a.Alternate != b.Alternate || b.Alternate == null)
-                            throw new InvalidDataException("Shortlist finalists changed on paired replay.");
-                        yield return new(job.ParentRank, job.P, job.PrimeLane.Origin, job.Seed, k, job.CutTurn,
-                            job.Parent.Errors, Execute(original, runCuda), Execute(selected, runCuda));
+                            var original = Prepare(job, k, job.PrimeLane, useAlternate: false);
+                            progress[k] = original.Progress[0];
+                            var a = original.Progress[0].Shortlist!;
+                            var b = state.Shortlist!;
+                            if (!original.Progress[0].MultiNonlinearApplied || a.Incumbent != b.Incumbent ||
+                                a.Alternate != b.Alternate || b.Alternate == null || !a.LiveSwitched || !b.LiveSwitched)
+                                throw new InvalidDataException("Shortlist finalists changed on paired replay.");
+                            yield return new(job.ParentRank, job.P, job.PrimeLane.Origin, job.Seed, k, job.CutTurn,
+                                job.Parent.Errors, Execute(original, runCuda), Execute(selected, runCuda));
+                        }
+                        // Advance planning counters and width history along the incumbent arm.
+                        // Neither arm can replace a parent used by a later pair.
+                        planner.CommitJobSelections(new(46, requested, jobs, progress, [], [], []), lanes);
                     }
-                    // Advance planning counters and width history only. Neither
-                    // arm can replace a parent used by a later pair.
-                    planner.CommitJobSelections(new(46, requested, jobs, progress, [], [], []), lanes);
+                }
+                finally
+                {
+                    LiveState.SettleExactFlatsSynchronously = prevSyncFlats;
                 }
             }
 
-            private static PreparedJointBatch Prepare(PlannedJointJob job, int k, byte[] snapshot, bool useAlternate)
+            private static PreparedJointBatch Prepare(PlannedJointJob job, int k, LiveState.PrimeLane sourceLane, bool useAlternate)
             {
-                var lane = JsonSerializer.Deserialize<LiveState.PrimeLane>(snapshot)!;
+                var lane = sourceLane.CloneForReplay();
                 job = job with { PrimeLane = lane };
-                var state = new JointProgress { Shortlist = new(useAlternate) };
+                var state = new JointProgress { Shortlist = new(useAlternate, requireLiveSwitch: true) };
                 state.Alive = TryPrepareJointJob(job, k, ref state, out var window);
                 return new(46, 1, [job], [state], [window], [0], []);
             }
@@ -108,14 +118,11 @@ internal static partial class RankGpu
                 if (!state.Alive || !window.Perturbed || state.BlockRecruitMode)
                     throw new InvalidDataException("Invalid nonlinear replay window.");
                 var worker = new LiveDefect();
-                window.Residual = new(window.P);
-                state.BeforeCudaErrors = CountJointErrors(window.X, window.P, window.Residual);
-                state.PrecomputedBeforeCudaErrors = true;
+                InitializePreparedWindow(ref window, ref state);
                 int[]? hit = null;
                 if (runCuda)
                 {
-                    var pass = PrepareJoint(window.X, window.P, window.Starts, window.Axes, null, window.Rng.Next(),
-                        Trials, blocks: window.Blocks, accept: window.Accept, residual: window.Residual);
+                    var pass = PrepareInitialJointPass(ref window, Trials);
                     hit = worker.CommitAndExecuteJointBatch(batch with { Pass0Preps = [pass] }, Trials).Hit;
                 }
                 else

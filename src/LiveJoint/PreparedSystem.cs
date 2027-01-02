@@ -122,7 +122,6 @@ internal static partial class RankGpu
             residual ??= GC.AllocateUninitializedArray<int>(4096);
             FieldResidual(x, p, residual);
             residualFactors = x;
-            rhsFactors = null;
             return residual;
         }
 

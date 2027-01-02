@@ -132,7 +132,7 @@ internal static partial class RankGpu
                         ScoreCoordinateValues(x, p, residual, offB + i, inv, scoresB[(16 * i)..(16 * i + p)]);
                     }
 
-                    CoupledEdit cheapest = default, widest = default;
+                    CoupledEdit cheapest = default, widest = default, pairFallback = default;
                     for (int i = 0; i < 256; i++)
                     {
                         ReadOnlySpan<byte> column = columns.Slice(i * rows, rows);
@@ -165,17 +165,24 @@ internal static partial class RankGpu
                                 int both = table.ModP[u + v + inv[q]];
                                 int next = errors + scoresA[16 * ca + va] + scoresB[16 * cb + vb]
                                     + histogram[u] + histogram[v] - histogram[0] - histogram[both];
-                                if (next > errors ||
+                                if (next > errors + 1 ||
                                     (diffA == 1 && x[ia] != baseX[ia] && va == baseX[ia]) ||
                                     (diffB == 1 && x[ib] != baseX[ib] && vb == baseX[ib]) ||
                                     !PreservesRows(table, quiet[..nQuiet], x, offA, offB, offF, sa, sb, sf, ca, cb, alpha, beta))
                                     continue;
 
-                                stats.Projected++;
                                 UInt128 projection = 0;
                                 for (int j = 0; j < rows; j++)
                                     projection |= (UInt128)table.MulMod[(column[j] << 4) | inv[q]] << (4 * j);
                                 var edit = new CoupledEdit(ia, ib, alpha, beta, next, column.Count(q), projection);
+                                if (next > errors)
+                                {
+                                    if (edit.Cleared > pairFallback.Cleared)
+                                        pairFallback = edit;
+                                    continue;
+                                }
+
+                                stats.Projected++;
                                 InsertMove(moves, ref count, new(edit, default, next, edit.Cleared));
                                 if (edit.BetterThan(cheapest))
                                     cheapest = edit;
@@ -190,6 +197,11 @@ internal static partial class RankGpu
                         reps[nReps++] = cheapest;
                         if (widest.Projection != cheapest.Projection)
                             reps[nReps++] = widest;
+                    }
+                    else if (pairFallback.Alpha != 0)
+                    {
+                        stats.Projected++;
+                        reps[nReps++] = pairFallback;
                     }
                 }
                 AddCoupledPairs(x, residual, errors, rows, reps[..nReps], moves, ref count, ref stats);
@@ -280,8 +292,9 @@ internal static partial class RankGpu
                 MultiWitnessProfile parent, HomogeneousQuotient quotient, int[]? evalBasis,
                 ReadOnlySpan<bool> locks, ReadOnlySpan<int> lockedBlocks, int[] invCells,
                 in SubproblemSummary initSub, bool initClean, bool checkFullSub,
-                int[] cand, int[] cRes, out CoupledStats stats, out bool obstructed)
+                int[] cand, int[] cRes, out int[] acceptedCand, out CoupledStats stats, out bool obstructed)
             {
+                acceptedCand = cand;
                 obstructed = true;
                 stats = default;
                 InlineBuf8<CoupledMove> edits = default;
@@ -289,52 +302,73 @@ internal static partial class RankGpu
                 if (count == 0)
                     return false;
 
+                int baseErrors = residual.Length - residual.AsSpan().Count(0);
                 CountOriginalInvisibleCoverage(x, p, residual, invCells, out int covered, out int exact);
                 CountInvisibleAndColdFast(x, p, residual, out int invisible, out int cold);
                 var check = quotient.Check(residual);
+                int[] workCand = cand;
+                int jacobianProbes = 0, maxClearedProbed = 0;
+                bool pairProbed = false;
                 for (int i = 0; i < count; i++)
                 {
                     ref readonly var edit = ref edits[i];
-                    x.CopyTo(cand, 0);
+                    if (jacobianProbes > 0 && edit.Cleared <= maxClearedProbed && (!edit.IsPair || pairProbed))
+                        continue;
+
+                    x.CopyTo(workCand, 0);
                     residual.CopyTo(cRes, 0);
-                    ApplyDelta(cand, cRes, edit.First.A, edit.First.Alpha);
-                    ApplyDelta(cand, cRes, edit.First.B, edit.First.Beta);
+                    ApplyDelta(workCand, cRes, edit.First.A, edit.First.Alpha);
+                    ApplyDelta(workCand, cRes, edit.First.B, edit.First.Beta);
                     if (edit.IsPair)
                     {
-                        ApplyDelta(cand, cRes, edit.Second.A, edit.Second.Alpha);
-                        ApplyDelta(cand, cRes, edit.Second.B, edit.Second.Beta);
+                        ApplyDelta(workCand, cRes, edit.Second.A, edit.Second.Alpha);
+                        ApplyDelta(workCand, cRes, edit.Second.B, edit.Second.Beta);
                     }
                     if (edit.Errors != cRes.Length - cRes.AsSpan().Count(0) ||
                         edit.Cleared != CountAnnihilatedWitnesses(fresh.Witnesses, cRes, p))
                         throw new InvalidOperationException("Coupled refinement prediction drift.");
-                    if (!lockedBlocks.IsEmpty && !BlocksAreExact(cand, p, lockedBlocks, cRes))
+                    if (!lockedBlocks.IsEmpty && !BlocksAreExact(workCand, p, lockedBlocks, cRes))
                         continue;
                     if (edit.Errors == 0)
                     {
+                        acceptedCand = workCand;
                         stats.RowsCleared = edit.Cleared;
                         stats.PairKept = edit.IsPair;
                         obstructed = false;
                         return true;
                     }
-                    CountOriginalInvisibleCoverage(cand, p, cRes, invCells, out int nextCovered, out int nextExact);
+                    CountOriginalInvisibleCoverage(workCand, p, cRes, invCells, out int nextCovered, out int nextExact);
                     if (nextCovered < covered || nextExact < exact ||
                         !PreservesCleared(parent.Witnesses, residual, cRes) ||
                         !PreservesCleared(parent.HomogeneousGuards ?? [], residual, cRes))
                         continue;
-                    CountInvisibleAndColdFast(cand, p, cRes, out int nextInvisible, out int nextCold);
+                    CountInvisibleAndColdFast(workCand, p, cRes, out int nextInvisible, out int nextCold);
                     if (nextCold > cold || nextInvisible > invisible)
                         continue;
                     var nextCheck = quotient.Check(cRes);
                     if ((check.LinearCompatible && !nextCheck.LinearCompatible) || nextCheck.Violations > check.Violations ||
-                        !HelperCandidateValid(cand, p, evalBasis, in initSub, initClean, checkFullSub))
+                        !HelperCandidateValid(workCand, p, evalBasis, in initSub, initClean, checkFullSub))
                         continue;
 
                     // An annihilated old row need not reduce the new Jacobian obstruction.
-                    // Rebuild only for the first eligible finalist and never mutate its cached array.
-                    var next = GetJacobianObstructionWitness(cand, p, cRes);
+                    // Probe up to three distinct guard-passing finalists (cheapest, wider cleared count,
+                    // and first two-product pair), allocating fresh factor storage after any rejected probe
+                    // so an array cached in ArrayWitnessCache is never mutated in place.
+                    var next = GetJacobianObstructionWitness(workCand, p, cRes);
+                    jacobianProbes++;
+                    if (edit.Cleared > maxClearedProbed)
+                        maxClearedProbed = edit.Cleared;
+                    if (edit.IsPair)
+                        pairProbed = true;
                     if (next.NormalWeight > fresh.NormalWeight ||
-                        (next.NormalWeight == fresh.NormalWeight && edit.Errors == residual.Length - residual.AsSpan().Count(0)))
-                        return false;
+                        (next.NormalWeight == fresh.NormalWeight && edit.Errors == baseErrors))
+                    {
+                        if (jacobianProbes >= 3)
+                            return false;
+                        workCand = new int[x.Length];
+                        continue;
+                    }
+                    acceptedCand = workCand;
                     stats.RowsCleared = edit.Cleared;
                     stats.PairKept = edit.IsPair;
                     obstructed = next.Obstructed;

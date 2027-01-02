@@ -115,6 +115,7 @@ internal static partial class RankGpu
             Defect.JointShortlistTailSystems,
             Defect.JointShortlistTailTried,
             Defect.JointShortlistTailAccepted,
+            Defect.JointUnchangedPass0Starts,
             Defect.JointUnchangedRecruitStarts,
             Defect.JointChangedTieTried,
             Defect.JointChangedTieOffered,

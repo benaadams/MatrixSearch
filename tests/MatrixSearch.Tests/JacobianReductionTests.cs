@@ -19,8 +19,16 @@ public sealed class JacobianReductionTests
             .First(l => l.GetProperty("Rank").GetInt32() == rank && l.GetProperty("P").GetInt32() == p);
         int[] x = lane.GetProperty("FeasibleBest").Deserialize<int[]>()!;
         int[] residual = FieldResidual(x, p);
-        var eager = ComputeMultiWitnessObstructionCore(x, p, 0, 24, residual, retainReduction: true);
+        var eager = ComputeMultiWitnessObstructionCore(x, p, 0, 24, residual, retainReduction: true, out var strongEager);
+        Assert.NotNull(strongEager);
+        Assert.NotNull(eager.Reduction);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        Assert.True(eager.Reduction.TryGetTarget(out var afterGc));
+        Assert.Same(strongEager, afterGc);
         var expected = ParentReduction(eager, x, residual);
+        Assert.Same(strongEager, expected);
         var deferred = ComputeMultiWitnessObstructionCore(x, p, 0, 24, residual, retainReduction: false);
 
         Assert.NotNull(deferred.Reduction);
@@ -48,21 +56,21 @@ public sealed class JacobianReductionTests
     public void SingleWitnessDefersRowsUntilConcurrentParentRequests()
     {
         const int p = 11;
+        string caller = $"{nameof(SingleWitnessDefersRowsUntilConcurrentParentRequests)}_{Guid.NewGuid():N}";
         int[] x = new int[Width];
         x[1] = 3;
         x[21] = 5;
         x[39] = 7;
         int[] residual = FieldResidual(x, p);
-        var single = GetJacobianObstructionWitness(x, p, residual);
-        var small = GetMultiWitnessObstructionBasis(x, p, 8, residual, retainReduction: true);
-        var full = GetMultiWitnessObstructionBasis(x, p, 24, residual);
+        var single = GetJacobianObstructionWitness(x, p, residual, caller);
+        var small = GetMultiWitnessObstructionBasis(x, p, 8, residual, retainReduction: true, caller);
+        var full = GetMultiWitnessObstructionBasis(x, p, 24, residual, caller: caller);
         Assert.Equal(8, small.Witnesses.Length);
         Assert.Equal(24, full.Witnesses.Length);
         Assert.Equal(single.Witness, small.Witnesses[0]);
         Assert.NotNull(full.Reduction);
         Assert.Same(full.Reduction, small.Reduction);
         Assert.False(full.Reduction.TryGetTarget(out _));
-        const string caller = nameof(SingleWitnessDefersRowsUntilConcurrentParentRequests);
         var before = JacobianStats[caller];
         Assert.Equal(1, before.WitnessBuilds);
         Assert.Equal(2, before.WitnessHits);
@@ -71,7 +79,7 @@ public sealed class JacobianReductionTests
 
         var results = new HomogeneousQuotient[8];
         Parallel.For(0, results.Length, i =>
-            results[i] = ParentReduction(i % 2 == 0 ? small : full, x, residual));
+            results[i] = ParentReduction(i % 2 == 0 ? small : full, x, residual, caller));
         Assert.All(results, value => Assert.Same(results[0], value));
         var built = JacobianStats[caller];
         Assert.Equal(1, built.ReductionRebuilds);
@@ -79,10 +87,12 @@ public sealed class JacobianReductionTests
         Assert.Equal(before.DeferredBytes, built.CopiedBytes);
 
         full.Reduction.SetTarget(null);
-        var replacement = ParentReduction(small, x, residual);
+        var replacement = ParentReduction(small, x, residual, caller);
         Assert.NotSame(results[0], replacement);
         Assert.True(results[0].ParentRemainder.SequenceEqual(replacement.ParentRemainder));
-        Assert.Same(replacement, ParentReduction(full, x, residual));
+        Assert.Same(replacement, ParentReduction(full, x, residual, caller));
         Assert.Equal(2, JacobianStats[caller].ReductionRebuilds);
+        GC.KeepAlive(results);
+        GC.KeepAlive(replacement);
     }
 }

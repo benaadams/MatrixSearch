@@ -184,7 +184,7 @@ internal static partial class RankGpu
 
             int[] res = FieldResidual(baseX, p);
             int initErr = res.Length - res.AsSpan().Count(0);
-            var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res, retainReduction: true);
+            var mw = GetMultiWitnessObstructionBasis(baseX, p, maxWitnesses: 20, res, out HomogeneousQuotient? retainedQuotient);
             int m = mw.Witnesses.Length;
             baseWitnesses = mw.Witnesses;
             if (mw.NormalWeight == 0 || m == 0)
@@ -263,9 +263,9 @@ internal static partial class RankGpu
             NonlinearTrial winner = default;
             NonlinearTrial? alternate = null;
             HomogeneousQuotient? solveQuotient = (initClean || support.FinalProjectedCompatible) && PrimeFieldSimd.IsSmallPrime(p)
-                ? ParentReduction(mw, baseX, res)
+                ? (retainedQuotient ?? ParentReduction(mw, baseX, res))
                 : null;
-            HomogeneousQuotient? evalQuotient = solveQuotient;
+            HomogeneousQuotient? evalQuotient = solveQuotient ?? retainedQuotient;
             bool adaptiveTried = false, altCokernelTried = false;
             int[] altCand = new int[baseX.Length];
             int[] altRes = new int[4096];
@@ -430,18 +430,77 @@ internal static partial class RankGpu
             }
 
             // Leave trial generation and feedback cuts driven by the original score.
-            if (trace != null)
+            bool shortlistSwitched = false;
+            int[]? precomputedHelperAxis = null;
+            int[]? precomputedHelperIds = null;
+            bool precomputedEnforcedHelpers = false;
+            int[]? precomputedBeforeHelperRes = null;
+            if (alternate is { } candAlt && bestCand != null && bestRes != null && winner.Mask != 0 &&
+                (allowPartialCover || (winner.Score.FullCover && candAlt.Score.FullCover)))
+            {
+                if (trace != null)
+                {
+                    trace.Incumbent = winner.Score;
+                    trace.Alternate = candAlt.Score;
+                }
+
+                // Run linear helper projection on both finalists with a matched RNG seed in both
+                // live search and paired trace replay so helper outcomes, window sizing, and RNG
+                // advancement stay identical between production and replay.
+                evalQuotient ??= ParentReduction(mw, baseX, res);
+                int helperSeed = rng.Next();
+
+                bool winSingleLeg = strictSingleLegHelpers || winner.Score.Check.LinearCompatible || winner.Score.Check.Violations <= 8;
+                int[]? winBeforeHelperRes = targetCoupled && !winSingleLeg ? bestRes.ToArray() : null;
+                int[] winHelperAxis = ProjectLinearHelpers(bestCand, bestRes, p, evalBasis, winner.Score.Errors, winner.Mask,
+                    lockedCol48, initSub, initClean, checkFullSub, winSingleLeg, new Random(helperSeed), out int[] winHelperIds);
+                var winPostScore = ScorePostHelperFinalist(bestCand, bestRes, p, invCells, initCover.ColdErrors, initCover.InvisibleErrors, mw.Witnesses, evalQuotient);
+
+                bool altSingleLeg = strictSingleLegHelpers || candAlt.Score.Check.LinearCompatible || candAlt.Score.Check.Violations <= 8;
+                int[]? altBeforeHelperRes = targetCoupled && !altSingleLeg ? altRes.ToArray() : null;
+                int[] altHelperAxis = ProjectLinearHelpers(altCand, altRes, p, evalBasis, candAlt.Score.Errors, candAlt.Mask,
+                    lockedCol48, initSub, initClean, checkFullSub, altSingleLeg, new Random(helperSeed), out int[] altHelperIds);
+                var altPostScore = ScorePostHelperFinalist(altCand, altRes, p, invCells, initCover.ColdErrors, initCover.InvisibleErrors, mw.Witnesses, evalQuotient);
+
+                bool keepAlt = (allowPartialCover || altPostScore.FullCover) &&
+                    (altPostScore.Improves(winPostScore, primaryMSolve) ||
+                     (altPostScore.Check.Quiet && !winPostScore.Check.Quiet && altPostScore.Errors <= winPostScore.Errors + 2) ||
+                     (altPostScore.Errors <= winPostScore.Errors &&
+                      altPostScore.Invisible <= winPostScore.Invisible &&
+                      altPostScore.Cold <= winPostScore.Cold &&
+                      altPostScore.Cleared >= Math.Min(winPostScore.Cleared, primaryMSolve) &&
+                      altPostScore.Check.Violations < winPostScore.Check.Violations));
+
+                if (trace != null)
+                    trace.LiveSwitched = keepAlt;
+
+                bool selectAlt = trace != null
+                    ? (trace.RequireLiveSwitch ? (trace.UseAlternate && keepAlt) : trace.UseAlternate)
+                    : keepAlt;
+                if (selectAlt)
+                {
+                    winner = candAlt;
+                    bestCand = altCand;
+                    (bestRes, altRes) = (altRes, bestRes!);
+                    precomputedHelperAxis = altHelperAxis;
+                    precomputedHelperIds = altHelperIds;
+                    precomputedEnforcedHelpers = altSingleLeg;
+                    precomputedBeforeHelperRes = altBeforeHelperRes;
+                    shortlistSwitched = true;
+                }
+                else
+                {
+                    precomputedHelperAxis = winHelperAxis;
+                    precomputedHelperIds = winHelperIds;
+                    precomputedEnforcedHelpers = winSingleLeg;
+                    precomputedBeforeHelperRes = winBeforeHelperRes;
+                }
+            }
+            else if (trace != null)
             {
                 trace.Incumbent = winner.Score;
-                trace.Alternate = alternate?.Score;
-                if (!trace.UseAlternate)
-                    alternate = null;
-            }
-            if (alternate is { } selected)
-            {
-                winner = selected;
-                bestCand = altCand;
-                (bestRes, altRes) = (altRes, bestRes!);
+                trace.Alternate = null;
+                trace.LiveSwitched = false;
             }
             var best = winner.Score;
             if (bestCand == null || bestRes == null || winner.Mask == 0)
@@ -463,12 +522,25 @@ internal static partial class RankGpu
             nonlinearMask = winner.Mask;
             beforeHelperWitnessesCleared = Math.Max(0, best.Cleared);
 
-            bool enforceSingleLegHelpers = strictSingleLegHelpers || best.Check.LinearCompatible || best.Check.Violations <= 8;
+            bool enforceSingleLegHelpers;
+            int[] lockedHelperAxis;
+            if (precomputedHelperAxis != null && precomputedHelperIds != null)
+            {
+                enforceSingleLegHelpers = precomputedEnforcedHelpers;
+                lockedHelperAxis = precomputedHelperAxis;
+                helperWindowIds = precomputedHelperIds;
+                if (precomputedBeforeHelperRes != null)
+                    precomputedBeforeHelperRes.CopyTo(altRes, 0);
+            }
+            else
+            {
+                enforceSingleLegHelpers = strictSingleLegHelpers || best.Check.LinearCompatible || best.Check.Violations <= 8;
+                if (targetCoupled && !enforceSingleLegHelpers)
+                    bestRes.CopyTo(altRes, 0);
+                lockedHelperAxis = ProjectLinearHelpers(bestCand, bestRes, p, evalBasis, best.Errors, nonlinearMask,
+                    lockedCol48, initSub, initClean, checkFullSub, enforceSingleLegHelpers, rng, out helperWindowIds);
+            }
             enforcedSingleLegHelpers = enforceSingleLegHelpers;
-            if (targetCoupled && !enforceSingleLegHelpers)
-                bestRes.CopyTo(altRes, 0);
-            int[] lockedHelperAxis = ProjectLinearHelpers(bestCand, bestRes, p, evalBasis, best.Errors, nonlinearMask,
-                lockedCol48, initSub, initClean, checkFullSub, enforceSingleLegHelpers, rng, out helperWindowIds);
 
             bool coupledTried = false, coupledKept = false;
             CoupledStats coupled = default;
@@ -483,7 +555,7 @@ internal static partial class RankGpu
                     coupledTried = true;
                     coupledKept = system.TryRefineCoupled(bestCand, bestRes, nonlinearMask, fresh, mw, evalQuotient!,
                         evalBasis, lockedCol48, lockedExactBlocks, invCells, initSub, initClean, checkFullSub,
-                        cand, cRes, out coupled, out stillObstructed);
+                        cand, cRes, out int[] acceptedCoupledCand, out coupled, out stillObstructed);
                     if (coupledKept)
                     {
                         // Nonlinear edits commute with the disjoint helpers. Report the revised
@@ -493,7 +565,7 @@ internal static partial class RankGpu
                                 altRes[u] = Mod(altRes[u] + cRes[u] - bestRes[u], p);
                         beforeHelperWitnessesCleared = CountAnnihilatedWitnesses(mw.Witnesses,
                             enforceSingleLegHelpers ? cRes : altRes, p);
-                        bestCand = cand;
+                        bestCand = acceptedCoupledCand;
                         bestRes = cRes;
                     }
                 }
@@ -512,7 +584,7 @@ internal static partial class RankGpu
                 support.ProjectedTested, support.InitialProjectedCompatible, support.FinalProjectedCompatible,
                 support.ProjectedReselections, altCokernelTried,
                 winner.FromAlt && (best.Check.Quiet || finalFullCheck.Quiet),
-                enforceSingleLegHelpers, ShortlistSwitched: alternate.HasValue,
+                enforceSingleLegHelpers, ShortlistSwitched: shortlistSwitched,
                 CoupledTried: coupledTried, CoupledEvaluated: coupled.Evaluated, CoupledKept: coupledKept,
                 CoupledProjected: coupled.Projected, CoupledPairs: coupled.Pairs,
                 CoupledCompletePairs: coupled.CompletePairs, CoupledPairKept: coupled.PairKept,
@@ -543,6 +615,19 @@ internal static partial class RankGpu
                 stillObstructed = GetJacobianObstructionWitness(bestCand, p, bestRes).Obstructed;
             outcome = finalComplete ? NonlinearRepairOutcome.StrictFullCover : NonlinearRepairOutcome.PartialExploratory;
             return true;
+        }
+
+        private static NonlinearScore ScorePostHelperFinalist(int[] candX, int[] candRes, int p, int[] invCells,
+            int initColdErrors, int initInvisibleErrors, (int Cell, int Weight)[][] baseWitnesses, HomogeneousQuotient quotient)
+        {
+            int err = candRes.Length - candRes.AsSpan().Count(0);
+            CountOriginalInvisibleCoverage(candX, p, candRes, invCells, out int contrib, out int exactCleared);
+            bool complete = initColdErrors == 0 && invCells.Length == initInvisibleErrors &&
+                contrib == initInvisibleErrors;
+            int cleared = CountAnnihilatedWitnesses(baseWitnesses, candRes, p);
+            var check = quotient.Check(candRes);
+            CountInvisibleAndColdFast(candX, p, candRes, out int invNow, out int coldNow);
+            return new(err, invNow, coldNow, cleared, complete, contrib, exactCleared, check);
         }
 
         private static void CountOriginalInvisibleCoverage(int[] candX, int prime, int[] candRes, int[] origInvCells,

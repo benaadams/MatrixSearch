@@ -93,12 +93,10 @@ internal static partial class RankGpu
         internal bool TryCandidate(ReadOnlySpan<byte> slice, int score, int checkedCount)
         {
             scratch ??= new int[prep.X.Length];
-            if (!TryReplayJointDelta(prep, slice, score, scratch))
+            if (!TryReplayJointDelta(prep, slice, score, scratch, seekingTie))
                 return false;
             if (seekingTie)
             {
-                if (scratch.AsSpan().SequenceEqual(prep.X))
-                    return false;
                 alternative = scratch;
                 return true;
             }
@@ -129,7 +127,8 @@ internal static partial class RankGpu
         }
     }
 
-    private static bool TryReplayJointDelta(JointPrepared prep, ReadOnlySpan<byte> slice, int score, int[] y)
+    private static bool TryReplayJointDelta(JointPrepared prep, ReadOnlySpan<byte> slice, int score, int[] y,
+        bool rejectUnchanged = false)
     {
         int p = prep.P;
         prep.X.CopyTo(y, 0);
@@ -146,6 +145,8 @@ internal static partial class RankGpu
                 for (int u = 0; u < image.Length; u++)
                     y[start + u] = (y[start + u] + v * image[u]) % p;
         }
+        if (rejectUnchanged && y.AsSpan().SequenceEqual(prep.X))
+            return false;
         if (score != 0 && (!HasProducts(y) || prep.Accept?.Invoke(y) == false))
             return false;
         // Even a zero score must be checked against the independently rebuilt tensor.

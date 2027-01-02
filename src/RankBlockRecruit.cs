@@ -161,7 +161,7 @@ internal static partial class RankGpu
 
                 bool cleanOrig = !idBasis && (seed & 3) == 0;
                 int[] cleanBase = cleanOrig ? UnapplyBasisFrame(sourceX, basisInv48!, p) : sourceX.ToArray();
-                int[]? cleanBasis = cleanOrig ? null : basisInv48;
+                int[]? cleanBasis = cleanOrig ? InvertFrame48(basisInv48, p) : basisInv48;
                 if (TryCompensatedCleanSwapPolish(cleanBase, p, cleanBasis, maxSteps: 24, rng, out int[] cleanPolished))
                     cleanBase = cleanPolished;
                 int[] cRes = FieldResidual(cleanBase, p);
@@ -186,7 +186,7 @@ internal static partial class RankGpu
                 // All 216 blocks already pass >=7 activity and 4D local spans: directly open zero coordinates
                 // increasing deficient 16D paired ranks and >=8 local 2x2 matrix-rank sums in a private buffer,
                 // then polish before returning an unlocked-target window.
-                int[]? evalBasis = unappliedFrame ? null : basisInv48;
+                int[]? evalBasis = unappliedFrame ? InvertFrame48(basisInv48, p) : basisInv48;
                 bool enforceSums = strassenMode || sub.PairedDeficientBlocks == 0;
                 if (!TryOpenPairedAndRankSumDeficits(baseX, p, evalBasis, [], enforceSums, 20, 36, rng,
                         out int[] yPair, out ulong pairEdited) &&
@@ -397,7 +397,7 @@ internal static partial class RankGpu
             if ((seed & 1) != 0)
             {
                 InlineBuf64<int> noExactTouch = default;
-                if (TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, [blockId], noExactTouch, rng, strassenMode,
+                if (TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, [blockId], [], noExactTouch, rng, strassenMode,
                     out workX, out recruitedBlockMask, out windowIds))
                 {
                     grouped = true;

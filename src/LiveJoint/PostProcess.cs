@@ -36,8 +36,16 @@ internal static partial class RankGpu
             {
                 result.ClosureTried = true;
                 if (LiveState.TrySolveExactWindowLinearClosure(st.X, st.P, st.Starts, st.Axes, st.Blocks, st.Accept,
-                    out int[] candidate, out result.ImprovedErrors, out result.Consistent))
+                    out int[] candidate, out int impErrors, out bool consistent))
+                {
+                    result.Consistent = consistent;
+                    result.ImprovedErrors = impErrors;
                     result.Improved = candidate;
+                }
+                else
+                {
+                    result.Consistent = consistent;
+                }
             }
         }
 
@@ -70,7 +78,8 @@ internal static partial class RankGpu
 
         // Verify every post-GPU state before committing any closure. Report witness
         // clearance against the original GPU result even if linear closure improves it.
-        private (int[]? Hit, double Ms, int P) FinishJointBatch(PreparedJointBatch batch, double totalMs)
+        private (int[]? Hit, double Ms, int P) FinishJointBatch(PreparedJointBatch batch, double totalMs,
+            LiveState? hitSink = null)
         {
             var results = new JointPostResult[batch.LiveMap.Length];
             long finishCheck = Phases.Mark();
@@ -79,12 +88,55 @@ internal static partial class RankGpu
                 int k = batch.LiveMap[i];
                 CheckAfterPass(batch.ActiveStates[k], batch.Progress[k], ref results[i]);
             }
-            if (results.Length == 1)
-                Check(0);
-            else
-                Parallel.For(0, results.Length, Check);
+            try
+            {
+                if (results.Length == 1)
+                    Check(0);
+                else
+                    Parallel.For(0, results.Length, Check);
+            }
+            catch
+            {
+                RescueExactLuClosures(results, batch, hitSink);
+                throw;
+            }
 
             Phases.Named("joint.finishCheck", finishCheck);
+            // Persist every exact LU closure in the batch before committing non-zero
+            // drops so sibling exceptions or early returns cannot lose any exact hit.
+            int[]? bestLuHit = null;
+            int bestLuP = 7;
+            for (int i = 0; i < results.Length; i++)
+            {
+                if (results[i] is not { ClosureTried: true, Improved: { } imp, ImprovedErrors: 0 })
+                    continue;
+                int k = batch.LiveMap[i];
+                ref readonly var st = ref batch.ActiveStates[k];
+                ref readonly var state = ref batch.Progress[k];
+                int[] compact = CompactJointHit(st, state, imp);
+                PublishExactBatchHit(batch, hitSink, compact, st.P);
+                if (bestLuHit == null || compact.Length < bestLuHit.Length)
+                {
+                    bestLuHit = compact;
+                    bestLuP = st.P;
+                }
+            }
+            if (bestLuHit != null)
+            {
+                for (int i = 0; i < results.Length; i++)
+                {
+                    ref readonly var result = ref results[i];
+                    if (!result.ClosureTried)
+                        continue;
+                    JointExactLuTried++;
+                    if (result.Consistent)
+                        JointExactLuConsistent++;
+                    if (result.Improved != null && result.ImprovedErrors == 0)
+                        JointExactLuClosures++;
+                }
+                return (bestLuHit, totalMs, bestLuP);
+            }
+
             for (int i = 0; i < results.Length; i++)
             {
                 int k = batch.LiveMap[i];
@@ -99,11 +151,6 @@ internal static partial class RankGpu
                         JointExactLuConsistent++;
                     if (result.Improved != null)
                     {
-                        if (result.ImprovedErrors == 0)
-                        {
-                            JointExactLuClosures++;
-                            return (CompactJointHit(st, state, result.Improved), totalMs, st.P);
-                        }
                         JointExactLuDrops++;
                         finalErrors = result.ImprovedErrors;
                         RetainPassResult(ref st, ref state, result.Improved, finalErrors, fromClosure: true);
@@ -123,6 +170,21 @@ internal static partial class RankGpu
                 CommitWindowOutcome(st, state, batch.Jobs[k].Target, finalErrors);
             }
             return (null, totalMs, batch.Jobs[batch.LiveMap[0]].P);
+        }
+
+        private static void RescueExactLuClosures(JointPostResult[] results, PreparedJointBatch batch, LiveState? hitSink)
+        {
+            if (hitSink == null)
+                return;
+            int len = Math.Min(results.Length, batch.LiveMap.Length);
+            for (int i = 0; i < len; i++)
+            {
+                if (results[i] is not { ClosureTried: true, Improved: { } imp, ImprovedErrors: 0 })
+                    continue;
+                int k = batch.LiveMap[i];
+                ref readonly var st = ref batch.ActiveStates[k];
+                PublishExactBatchHit(batch, hitSink, CompactJointHit(st, batch.Progress[k], imp), st.P);
+            }
         }
     }
 }

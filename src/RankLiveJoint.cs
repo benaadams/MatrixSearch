@@ -43,6 +43,7 @@ internal static partial class RankGpu
         public long JointShortlistTailSystems { get; set; }
         public long JointShortlistTailTried { get; set; }
         public long JointShortlistTailAccepted { get; set; }
+        public long JointUnchangedPass0Starts { get; set; }
         public long JointUnchangedRecruitStarts { get; set; }
         public long JointChangedTieTried { get; set; }
         public long JointChangedTieOffered { get; set; }
@@ -175,14 +176,47 @@ internal static partial class RankGpu
             return true;
         }
 
-        internal void DrainStagedJoint()
+        internal void DrainStagedJoint(LiveState? hitSink = null)
         {
+            List<Exception>? batchErrors = null;
+            for (int s = 0; s < 2; s++)
+            {
+                var list = stagedJoint[s];
+                while (list.Count > 0)
+                {
+                    var item = list[0];
+                    list.RemoveAt(0);
+                    try
+                    {
+                        var batch = item.Work.GetAwaiter().GetResult();
+                        PersistExactPreparedCandidates(batch, hitSink);
+                    }
+                    catch (Exception ex)
+                    {
+                        batchErrors ??= [];
+                        batchErrors.Add(ex);
+                    }
+                }
+            }
+            if (batchErrors is { Count: 1 })
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(batchErrors[0]).Throw();
+            if (batchErrors is { Count: > 1 })
+                throw new AggregateException(batchErrors);
+        }
+
+        internal void PeekExactStagedJoint(LiveState? hitSink)
+        {
+            if (hitSink == null)
+                return;
             for (int s = 0; s < 2; s++)
             {
                 var list = stagedJoint[s];
                 for (int i = 0; i < list.Count; i++)
-                    list[i].Work.GetAwaiter().GetResult();
-                list.Clear();
+                {
+                    var work = list[i].Work;
+                    if (work.IsCompletedSuccessfully)
+                        PersistExactPreparedCandidates(work.GetAwaiter().GetResult(), hitSink);
+                }
             }
         }
 
@@ -250,7 +284,8 @@ internal static partial class RankGpu
             int screenWidthIdx,
             bool screenExcluded,
             bool screenViable,
-            Task holdTask)
+            Task holdTask,
+            int stagedTrials = 0)
         {
             var (_, _, parent) = lane.SelectFeasibleParentEntry(lane.JointVisits);
             var job = new PlannedJointJob(
@@ -285,8 +320,8 @@ internal static partial class RankGpu
                 };
                 var accept = BuildWindowGuard(preparedCandidate, lane.P, lane);
                 var window = new JointWindow(job, preparedCandidate, [], [], null, accept, new Random(seed ^ 0x5bd1e995), perturbed: changed);
-                var pass0 = PrepareJoint(preparedCandidate, lane.P, [], [], null, seed, trials: 16, accept: accept);
-                return new PreparedJointBatch(rank, 1, [job], [progress], [window], [0], [pass0]);
+                var pass0 = PrepareJoint(preparedCandidate, lane.P, [], [], null, seed, trials: Math.Max(1, stagedTrials), accept: accept);
+                return new PreparedJointBatch(rank, 1, [job], [progress], [window], [0], [pass0], Trials: stagedTrials);
             }, TaskScheduler.Default);
             stagedJoint[slot].Add(new(seed, 1, 1, 0, 0, [lane], work));
         }
@@ -306,9 +341,9 @@ internal static partial class RankGpu
 
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
             int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null,
-            LiveState? overlap = null)
+            LiveState? overlap = null, LiveState? hitSink = null)
         {
-            if ((uint)slot < 2 && stagedJoint[slot].Count > 0)
+            while ((uint)slot < 2 && stagedJoint[slot].Count > 0)
             {
                 var list = stagedJoint[slot];
                 int pickIdx = 0;
@@ -325,21 +360,23 @@ internal static partial class RankGpu
                 long waitStart = Phases.Mark();
                 var prepBatch = item.Work.GetAwaiter().GetResult();
                 Phases.Add(Phases.Stage, waitStart);
-                if (prepBatch.Rank == rank)
+                if (prepBatch.Rank == rank && (prepBatch.Trials == 0 || prepBatch.Trials == trials))
                     return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch,
-                        slot == 1 && rank == 46 ? overlap : null, item.PickedLanes);
+                        slot == 1 && rank == 46 ? overlap : null, item.PickedLanes, hitSink ?? overlap);
+                PersistExactPreparedCandidates(prepBatch, hitSink ?? overlap);
             }
-            return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes, beforeLaunch);
+            return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes, beforeLaunch, hitSink ?? overlap);
         }
 
         internal (int[]? Hit, double Ms, int P) JointRepairBatch(int rank, int seed, int batchSize = 4, int trials = 2048,
-            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
+            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null,
+            LiveState? hitSink = null)
         {
             long syncStart = Phases.Mark();
             var (requestedCount, jobs) = PlanJointJobsReadOnly(rank, seed, batchSize, feasibleLanes, slotBias: 0);
             var prepBatch = BuildPreparedJointBatch(rank, requestedCount, jobs, trials);
             Phases.Add(Phases.Rebuild, syncStart);
-            return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch);
+            return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch, hitSink: hitSink);
         }
     }
 }

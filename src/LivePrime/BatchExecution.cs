@@ -37,7 +37,7 @@ internal static partial class RankGpu
             {
                 var gens = new long[slots.Length];
                 for (int i = 0; i < slots.Length; i++)
-                    gens[i] = slots[i].Lane.ExternalCurrentGeneration;
+                    gens[i] = slots[i].ExpectedExternalGeneration;
                 return gens;
             }
         }
@@ -472,7 +472,8 @@ internal static partial class RankGpu
                     UseAnchor: false, PerturbAnchor: false, AnchorKnownFeasible: false,
                     CleanGuard: false, FloorGuard: false, FloorGuardMinRank: 0,
                     AtCrossFloor: false, CrossFloorTargetMinRank: 0, IsContinuation: true,
-                    ExpectedGeneration: lane.CurrentGeneration);
+                    ExpectedGeneration: lane.CurrentGeneration,
+                    ExpectedExternalGeneration: lane.ExternalCurrentGeneration);
                 inputs[i] = startX;
                 preps[i] = prep;
                 totalOff += prep.Rank + 1;
@@ -509,7 +510,8 @@ internal static partial class RankGpu
                 UseAnchor: true, PerturbAnchor: false, AnchorKnownFeasible: true,
                 CleanGuard: false, FloorGuard: false, FloorGuardMinRank: 0,
                 AtCrossFloor: false, CrossFloorTargetMinRank: 0, IsContinuation: false,
-                ExpectedGeneration: lane.CurrentGeneration);
+                ExpectedGeneration: lane.CurrentGeneration,
+                ExpectedExternalGeneration: lane.ExternalCurrentGeneration);
             var plan = new PrimeBatchPlan(rank, 17, 64, PrimeDispatches, PrimeDispatches + 1, [sl]);
             var prepared = new PreparedPrimeBatch(plan, [startX], [prep], prep.Rank + 1, prep.Terms.Length);
             var buf = RentPrimeBuffers();

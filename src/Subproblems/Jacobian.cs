@@ -105,8 +105,19 @@ internal static partial class RankGpu
         }
 
         internal static MultiWitnessProfile GetMultiWitnessObstructionBasis(int[] x, int p, int maxWitnesses = 24,
-            int[]? precomputedResidual = null, bool retainReduction = false, [CallerMemberName] string caller = "")
+            int[]? precomputedResidual = null, bool retainReduction = false, [CallerMemberName] string caller = "") =>
+            retainReduction
+                ? GetMultiWitnessObstructionBasis(x, p, maxWitnesses, precomputedResidual, out _, caller)
+                : GetMultiWitnessObstructionBasisCore(x, p, maxWitnesses, precomputedResidual, retainReduction: false, out _, caller);
+
+        internal static MultiWitnessProfile GetMultiWitnessObstructionBasis(int[] x, int p, int maxWitnesses,
+            int[]? precomputedResidual, out HomogeneousQuotient? retainedReduction, [CallerMemberName] string caller = "") =>
+            GetMultiWitnessObstructionBasisCore(x, p, maxWitnesses, precomputedResidual, retainReduction: true, out retainedReduction, caller);
+
+        private static MultiWitnessProfile GetMultiWitnessObstructionBasisCore(int[] x, int p, int maxWitnesses,
+            int[]? precomputedResidual, bool retainReduction, out HomogeneousQuotient? retainedReduction, string caller)
         {
+            retainedReduction = null;
             if (!PrimeFieldSimd.IsSmallPrime(p) || x.Length == 0 || x.Length % Width != 0)
                 return new(0, p, 0, 0, 0, []);
             int capW = Math.Max(1, maxWitnesses);
@@ -114,6 +125,8 @@ internal static partial class RankGpu
                 (cached.Witnesses.Length >= capW || cached.Witnesses.Length == cached.NormalWeight))
             {
                 Interlocked.Increment(ref CountersForJacobian(caller).WitnessHits);
+                if (retainReduction)
+                    cached.Reduction?.TryGetTarget(out retainedReduction);
                 return cached.Witnesses.Length > capW ? cached with { Witnesses = cached.Witnesses[..capW] } : cached;
             }
 
@@ -128,12 +141,14 @@ internal static partial class RankGpu
                 {
                     Interlocked.Increment(ref CountersForJacobian(caller).WitnessHits);
                     ArrayMultiWitnessCache.AddOrUpdate(x, byHash);
+                    if (retainReduction)
+                        byHash.Reduction?.TryGetTarget(out retainedReduction);
                     return byHash.Witnesses.Length > capW ? byHash with { Witnesses = byHash.Witnesses[..capW] } : byHash;
                 }
             }
 
             var built = ComputeMultiWitnessObstructionCore(x, p, hash, Math.Max(24, capW), precomputedResidual,
-                retainReduction, caller);
+                retainReduction, out retainedReduction, caller);
             ArrayMultiWitnessCache.AddOrUpdate(x, built);
             if (built.Witnesses.Length > 0 || built.NormalWeight == 0)
             {
@@ -226,6 +241,7 @@ internal static partial class RankGpu
             byte[] inv = table.Inv;
             byte[] modP = table.ModP;
             byte[] mulMod = table.MulMod;
+            pivOff.Clear();
             pivLen.Clear();
             rowTouched.Clear();
             work.Clear();
@@ -416,11 +432,16 @@ internal static partial class RankGpu
         }
 
         internal static MultiWitnessProfile ComputeMultiWitnessObstructionCore(int[] x, int p, ulong hash, int maxWitnesses,
-            int[]? precomputedResidual, bool retainReduction, [CallerMemberName] string caller = "")
+            int[]? precomputedResidual, bool retainReduction, [CallerMemberName] string caller = "") =>
+            ComputeMultiWitnessObstructionCore(x, p, hash, maxWitnesses, precomputedResidual, retainReduction, out _, caller);
+
+        internal static MultiWitnessProfile ComputeMultiWitnessObstructionCore(int[] x, int p, ulong hash, int maxWitnesses,
+            int[]? precomputedResidual, bool retainReduction, out HomogeneousQuotient? retainedReduction,
+            [CallerMemberName] string caller = "")
         {
             var counters = CountersForJacobian(caller);
             Interlocked.Increment(ref counters.WitnessBuilds);
-            return BuildJacobianProfile(x, p, hash, maxWitnesses, precomputedResidual, retainReduction, counters, null, out _);
+            return BuildJacobianProfile(x, p, hash, maxWitnesses, precomputedResidual, retainReduction, counters, null, out retainedReduction);
         }
 
         private static MultiWitnessProfile BuildJacobianProfile(int[] x, int p, ulong hash, int maxWitnesses,

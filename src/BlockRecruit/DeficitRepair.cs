@@ -111,7 +111,19 @@ internal static partial class RankGpu
                         lockedCol48[16 * a + ebc[a][h]] = true;
             }
 
-            Evaluate216FastGate(baseX, p, evalBasis, out int initDef, out int initSpan);
+            bool hasDualFrame = evalBasis is { Length: Width } && !IsIdentityFrame48(evalBasis);
+            Evaluate216FastGate(baseX, p, null, out int initCurDef, out int initCurSpan);
+            int initOrigDef = 0, initOrigSpan = 0, initOrigPaired = 0, initOrigRankSum = 0;
+            int[]? origBuf = null;
+            if (hasDualFrame)
+            {
+                origBuf = UnapplyBasisFrame(baseX, evalBasis!, p);
+                var origInit = Evaluate216SingleFrame(origBuf, default, fromOriginalFrame: true, p: p);
+                initOrigDef = origInit.DeficientBlocks;
+                initOrigSpan = origInit.SpanDeficientBlocks;
+                initOrigPaired = origInit.PairedDeficientBlocks;
+                initOrigRankSum = origInit.LocalRankSumDeficientBlocks;
+            }
             int[] y = baseX.ToArray();
             InlineBuf256<int> deficitBuffer = default;
             Span<int> before = deficitBuffer[..216];
@@ -182,12 +194,30 @@ internal static partial class RankGpu
                     nextY[e.Id] = e.Val;
                     if (!FullFeasible(nextY, p))
                         continue;
-                    Evaluate216FastGate(nextY, p, evalBasis, out int dOut, out int sOut);
-                    if (dOut > initDef || sOut > initSpan)
+                    Evaluate216FastGate(nextY, p, null, out int dOut, out int sOut);
+                    if (dOut > initCurDef || sOut > initCurSpan)
                         continue;
                     if (PairedDeficitGain(nextY, p, e.Id, includeRankSums, inv, before, deficientOnly: false) <= 0)
                         continue;
+                    if (hasDualFrame)
+                    {
+                        RestoreOriginalFrame(nextY, evalBasis!, p, origBuf!);
+                        Evaluate216FastGate(origBuf!, p, null, out int origDef, out int origSpan);
+                        if (origDef > initOrigDef || origSpan > initOrigSpan)
+                            continue;
+                        var origSub = Evaluate216SingleFrame(origBuf!, default, fromOriginalFrame: true, p: p);
+                        if (origSub.PairedDeficientBlocks > initOrigPaired ||
+                            (includeRankSums && origSub.LocalRankSumDeficientBlocks > initOrigRankSum))
+                            continue;
+                        initOrigDef = origSub.DeficientBlocks;
+                        initOrigSpan = origSub.SpanDeficientBlocks;
+                        initOrigPaired = origSub.PairedDeficientBlocks;
+                        if (includeRankSums)
+                            initOrigRankSum = origSub.LocalRankSumDeficientBlocks;
+                    }
                     y = nextY;
+                    initCurDef = dOut;
+                    initCurSpan = sOut;
                     editedProdsMask |= 1UL << (e.Id / Width);
                     anyChanged = true;
                     stepAccepted = true;
@@ -201,12 +231,23 @@ internal static partial class RankGpu
                 return false;
 
             // Private-buffer constrained single-coordinate descent: recover from transient residual increases
-            // while holding the improved activity, 4D span, 16D paired-rank, and local rank-sum counts non-regressing.
-            var curSub = Evaluate216(y, p, evalBasis);
+            // while holding the improved activity, 4D span, 16D paired-rank, and local rank-sum counts non-regressing
+            // independently in both the working frame and any protected restored frame.
+            var curSub = Evaluate216SingleFrame(y, default, fromOriginalFrame: false, p: p);
             int capDef = curSub.DeficientBlocks;
             int capSpan = curSub.SpanDeficientBlocks;
             int capPaired = curSub.PairedDeficientBlocks;
             int capRankSum = curSub.LocalRankSumDeficientBlocks;
+            int capOrigDef = initOrigDef, capOrigSpan = initOrigSpan, capOrigPaired = initOrigPaired, capOrigRankSum = initOrigRankSum;
+            if (hasDualFrame)
+            {
+                RestoreOriginalFrame(y, evalBasis!, p, origBuf!);
+                var origCur = Evaluate216SingleFrame(origBuf!, default, fromOriginalFrame: true, p: p);
+                capOrigDef = origCur.DeficientBlocks;
+                capOrigSpan = origCur.SpanDeficientBlocks;
+                capOrigPaired = origCur.PairedDeficientBlocks;
+                capOrigRankSum = origCur.LocalRankSumDeficientBlocks;
+            }
             var polishMoves = new List<(int De, int Tie, int Id, int Val)>(128);
 
             for (int it = 0; it < maxPolishSteps; it++)
@@ -239,14 +280,29 @@ internal static partial class RankGpu
                     nextY[mv.Id] = mv.Val;
                     if (!FullFeasible(nextY, p))
                         continue;
-                    Evaluate216FastGate(nextY, p, evalBasis, out int dOut, out int sOut);
+                    Evaluate216FastGate(nextY, p, null, out int dOut, out int sOut);
                     if (dOut > capDef || sOut > capSpan)
                         continue;
-                    var nextSub = Evaluate216(nextY, p, evalBasis);
+                    var nextSub = Evaluate216SingleFrame(nextY, default, fromOriginalFrame: false, p: p);
                     if (nextSub.PairedDeficientBlocks > capPaired)
                         continue;
                     if (includeRankSums && nextSub.LocalRankSumDeficientBlocks > capRankSum)
                         continue;
+                    if (hasDualFrame)
+                    {
+                        RestoreOriginalFrame(nextY, evalBasis!, p, origBuf!);
+                        Evaluate216FastGate(origBuf!, p, null, out int origDef, out int origSpan);
+                        if (origDef > capOrigDef || origSpan > capOrigSpan)
+                            continue;
+                        var origNext = Evaluate216SingleFrame(origBuf!, default, fromOriginalFrame: true, p: p);
+                        if (origNext.PairedDeficientBlocks > capOrigPaired ||
+                            (includeRankSums && origNext.LocalRankSumDeficientBlocks > capOrigRankSum))
+                            continue;
+                        capOrigDef = origNext.DeficientBlocks;
+                        capOrigSpan = origNext.SpanDeficientBlocks;
+                        capOrigPaired = origNext.PairedDeficientBlocks;
+                        capOrigRankSum = origNext.LocalRankSumDeficientBlocks;
+                    }
                     y = nextY;
                     capDef = nextSub.DeficientBlocks;
                     capSpan = nextSub.SpanDeficientBlocks;

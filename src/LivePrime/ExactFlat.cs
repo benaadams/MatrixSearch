@@ -342,6 +342,17 @@ internal static partial class RankGpu
             long? budgetStartTimestamp = null, double? budgetMs = null) =>
             ResolveExactFlats(x, p, viable, out _, budgetStartTimestamp, budgetMs);
 
+        [ThreadStatic]
+        internal static bool SettleExactFlatsSynchronously;
+
+        internal static void DrainBackgroundExactFlats()
+        {
+            Task? worker;
+            lock (flatGate)
+                worker = flatWorker;
+            worker?.GetAwaiter().GetResult();
+        }
+
         private static void ResolveExactFlats(int[] x, int p, List<ulong> viable,
             out bool anyUnsettled, long? budgetStartTimestamp = null, double? budgetMs = null)
         {
@@ -349,6 +360,7 @@ internal static partial class RankGpu
             long phaseStart = Stopwatch.GetTimestamp();
             long checkStart = budgetStartTimestamp ?? phaseStart;
             double maxInlineMs = budgetMs ?? FlatInlineBudgetMs;
+            bool syncAll = SettleExactFlatsSynchronously;
             ulong candidate = HashFactors64(x);
             for (int i = viable.Count - 1; i >= 0; i--)
             {
@@ -360,16 +372,31 @@ internal static partial class RankGpu
                 {
                     if (!flatVerdicts.TryAdd(key, FlatVerdict.Queued))
                     {
-                        anyUnsettled = true;
-                        continue;
+                        if (!syncAll)
+                        {
+                            anyUnsettled = true;
+                            continue;
+                        }
+                        DrainBackgroundExactFlats();
+                        if (!flatVerdicts.TryGetValue(key, out verdict) || verdict == FlatVerdict.Queued)
+                            verdict = SettleExactFlat(x, set, p, key);
                     }
-                    if (Stopwatch.GetElapsedTime(checkStart).TotalMilliseconds > maxInlineMs)
+                    else if (!syncAll && Stopwatch.GetElapsedTime(checkStart).TotalMilliseconds > maxInlineMs)
                     {
                         QueueExactFlat(x, p, set, key);
                         anyUnsettled = true;
                         continue;
                     }
-                    verdict = SettleExactFlat(x, set, p, key);
+                    else
+                    {
+                        verdict = SettleExactFlat(x, set, p, key);
+                    }
+                }
+                else if (syncAll && verdict == FlatVerdict.Queued)
+                {
+                    DrainBackgroundExactFlats();
+                    if (!flatVerdicts.TryGetValue(key, out verdict) || verdict == FlatVerdict.Queued)
+                        verdict = SettleExactFlat(x, set, p, key);
                 }
                 if (verdict == FlatVerdict.Queued)
                 {

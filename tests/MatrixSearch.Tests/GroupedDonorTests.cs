@@ -54,18 +54,27 @@ public sealed class GroupedDonorTests
             ulong nine = LiveState.FindDonorGroup(x, P, residual, sub, seed + 4 * 42);
             Assert.NotEqual(0UL, nine & (1UL << anchor));
             CheckProjectedRanks(x, nine, sub.WorstBlock, 9);
+
+            ulong wide = LiveState.FindDonorGroup(x, P, residual, sub, seed + 6 * 42);
+            Assert.NotEqual(0UL, wide & (1UL << anchor));
+            int wideCount = System.Numerics.BitOperations.PopCount(wide);
+            Assert.True(wideCount is 10 or 12);
+            CheckProjectedRanks(x, wide, sub.WorstBlock, wideCount, maxRankOverride: 6);
         }
     }
 
-    /// <summary>Check the editable window, locked subset and every fixed factor.</summary>
+    /// <summary>Check the editable window, locked subset and every fixed factor across team, transversal and nine-donor shapes.</summary>
     [Theory]
-    [InlineData(false, false, 8)]
-    [InlineData(false, true, 8)]
-    [InlineData(true, true, 8)]
-    [InlineData(false, false, 9)]
-    [InlineData(false, true, 9)]
-    [InlineData(true, true, 9)]
-    public void GroupedRecruitmentKeepsAllOtherProductsFixed(bool multi, bool strassenMode, int donorCount)
+    [InlineData(false, false, 8, false)]
+    [InlineData(false, true, 8, false)]
+    [InlineData(true, true, 8, false)]
+    [InlineData(false, false, 8, true)]
+    [InlineData(false, true, 8, true)]
+    [InlineData(true, true, 8, true)]
+    [InlineData(false, false, 9, false)]
+    [InlineData(false, true, 9, false)]
+    [InlineData(true, true, 9, false)]
+    public void GroupedRecruitmentKeepsAllOtherProductsFixed(bool multi, bool strassenMode, int donorCount, bool transversal)
     {
         int[] x = Parent();
         int[] before = (int[])x.Clone();
@@ -73,7 +82,7 @@ public sealed class GroupedDonorTests
         int groupedCount = 0;
         for (int draw = 1; draw < 16; draw += 2)
         {
-            int seed = donorCount == 9 ? draw + 4 * 42 : draw;
+            int seed = donorCount == 9 ? draw + 4 * 42 : transversal ? draw + 2 * 42 : draw;
             int[] proposal, targets, slots;
             ulong locked;
             bool grouped;
@@ -99,8 +108,13 @@ public sealed class GroupedDonorTests
             Assert.Equal(169, targets[0]);
             Assert.Equal(4 + donorCount, slots.Length);
             ulong window = Mask(slots);
-            if (donorCount == 8)
+            if (donorCount == 8 && !transversal)
                 Assert.Contains(Teams, team => (Mask(team) & window) == Mask(team));
+            if (donorCount == 8 && transversal)
+            {
+                foreach (int[] group in Teams)
+                    Assert.NotEqual(0UL, window & Mask(group));
+            }
             CheckProjectedRanks(x, window & ~active, targets[0], donorCount);
             Assert.Equal(active, locked & active);
             Assert.Equal(0UL, locked & ~window);
@@ -120,13 +134,15 @@ public sealed class GroupedDonorTests
 
     // Recompute on the original parent with scalar elimination, independently
     // of the incremental byte bases used by the window selector.
-    private static void CheckProjectedRanks(int[] x, ulong donors, int block, int count = 8)
+    private static void CheckProjectedRanks(int[] x, ulong donors, int block, int count = 8, int? maxRankOverride = null)
     {
         int[] ids = Enumerable.Range(0, 46).Where(t => (donors & (1UL << t)) != 0).ToArray();
         Assert.Equal(count, ids.Length);
         int[] ranks = [Rank(0), Rank(1), Rank(2)];
+        int minAllowed = maxRankOverride.HasValue ? 3 : 4;
+        int maxAllowed = maxRankOverride ?? (4 + count - 7);
         foreach (int r in ranks)
-            Assert.InRange(r, 4, 4 + count - 7);
+            Assert.InRange(r, minAllowed, maxAllowed);
         if (count == 9)
         {
             foreach (int omitted in ids)

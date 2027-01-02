@@ -168,6 +168,23 @@ internal static partial class LiveRepair
         int score = FillResidual(current, p, residual);
         bool enforceClean = cleanGuard && score > 0 && p >= 7 && PreservesFourLawAndFeasible(current, p);
         int capacity = WorkerLimit;
+        if (score is > 0 and <= 24 && p >= 3 && budget >= 400 && watch.ElapsedMilliseconds + 250 < budget)
+        {
+            int groupedSeed = rng.Next();
+            if (TrySelectIsolatedGroupedTerms(current, residual, p, groupedSeed, out int[] groupedTerms))
+            {
+                int tuckerWorkers = Math.Min(capacity, budget >= 900 ? 4 : 2);
+                long groupedLimit = Math.Min(budget, watch.ElapsedMilliseconds + Math.Min(650, budget / 3));
+                var groupedExact = SolveTuckerCompressed(current, residual, p, groupedTerms, groupedSeed, watch,
+                    groupedLimit, tuckerWorkers, out _, skipCompoundScreen: true);
+                if (groupedExact != null)
+                {
+                    if (Audit.Check("live", groupedExact, p) != 0)
+                        throw new InvalidDataException("Invalid grouped Tucker CP-SAT assignment");
+                    return groupedExact;
+                }
+            }
+        }
         if (blockExplore && score > 0 && p >= 3 && watch.ElapsedMilliseconds + 50 < budget)
         {
             int workers = Math.Min(capacity, budget >= 900 ? 4 : 2);
@@ -238,7 +255,7 @@ internal static partial class LiveRepair
             if (Audit.Check("live", current, p) != score)
                 throw new InvalidDataException("Invalid slice result");
         }
-        int[] coupledWidths = score <= 16 ? [20, 24, 16, 24] : [16, 20, 24, 12];
+        int[] coupledWidths = score <= 16 ? [20, 12, 24, 16] : [16, 20, 24, 12];
         for (int round = 0; score > 1 && watch.ElapsedMilliseconds + 15 < budget; round++)
         {
             var errors = Enumerable.Range(0, 4096).Where(u => residual[u] != 0).ToArray();

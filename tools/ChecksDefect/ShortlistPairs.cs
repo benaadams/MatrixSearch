@@ -22,7 +22,13 @@ internal static partial class DefectChecks
         using var doc = JsonDocument.Parse(stream);
         var lanes = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
             .Where(l => l.GetProperty("Rank").GetInt32() is >= 40 and <= 46)
-            .Select(l => l.Deserialize<LiveState.PrimeLane>()!)
+            .Select(l =>
+            {
+                var lane = l.Deserialize<LiveState.PrimeLane>()!;
+                if (lane.P is 7 or 11 or 13 && lane.FeasibleBest.Length == lane.Rank * Width && lane.FeasibleErrors > 4096)
+                    lane.FeasibleErrors = FieldResidual(lane.FeasibleBest, lane.P).Count(static v => v != 0);
+                return lane;
+            })
             .ToArray();
         Require(lanes.Any(l => l.P is 7 or 11 or 13 && l.FeasibleBest.Length == l.Rank * Width &&
             l.FeasibleErrors is > 0 and <= 4096), "Expected a lower-rank checkpoint with feasible parents.");
