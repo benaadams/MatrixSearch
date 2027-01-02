@@ -80,6 +80,12 @@ internal static partial class RankGpu
                     continue;
                 if (!expand)
                     return group;
+                if (d == 6 && (draw & 3) == 3)
+                {
+                    ulong wide = search.CombineWideTeams(group, first, pool & ~group, draw >> 2);
+                    if (wide != 0)
+                        return wide;
+                }
                 if (d == 6 && (draw & 2) != 0)
                 {
                     ulong nine = search.CombineTeams(group, first, pool & ~group, draw >> 2);
@@ -109,6 +115,38 @@ internal static partial class RankGpu
             private InlineBuf256<byte> basis;
             private int visitsLeft = 32_768;
             private int rankX, rankY, rankZ;
+
+            // Combine two disjoint six-donor teams into 10, 11, or 12 donors (14 to 16
+            // total slots) while keeping all three projected off-block ranks at most 6.
+            public readonly ulong CombineWideTeams(ulong first, int anchor, ulong remaining, uint draw)
+            {
+                if (BitOperations.PopCount(remaining) < 6)
+                    return 0;
+                var trial = this;
+                int next = PickGroupMember(remaining, ref draw);
+                ulong second = trial.Extend(next, remaining ^ (1UL << next), 6, 3, 0, 0, 0);
+                if (second == 0)
+                    return 0;
+                uint mode = draw % 3;
+                draw /= 3;
+                return mode switch
+                {
+                    // 5 + 5 = 10 donors (14 total slots)
+                    0 => (first ^ (1UL << PickGroupMember(first ^ (1UL << anchor), ref draw))) |
+                         (second ^ (1UL << PickGroupMember(second ^ (1UL << next), ref draw))),
+                    // 6 + 4 = 10 donors (14 total slots)
+                    1 => CombineSixAndFour(first, second, next, draw),
+                    // 6 + 6 = 12 donors (16 total slots)
+                    _ => first | second,
+                };
+
+                static ulong CombineSixAndFour(ulong teamA, ulong teamB, int anchorB, uint seedDraw)
+                {
+                    ulong drop1 = 1UL << PickGroupMember(teamB ^ (1UL << anchorB), ref seedDraw);
+                    ulong drop2 = 1UL << PickGroupMember(teamB ^ (1UL << anchorB) ^ drop1, ref seedDraw);
+                    return teamA | (teamB ^ drop1 ^ drop2);
+                }
+            }
 
             // Combine five members of the first team with four of a disjoint
             // second team. Preserve the first bases for the eight-donor fallback
@@ -345,28 +383,35 @@ internal static partial class RankGpu
         }
 
         // Restore 16D leg spans and >= 64 matrix-rank sums strictly using absorber products
-        // in `absorberMask` (outside `targetBlock` and `protectedBlocks`) so every product
-        // outside the grouped window stays byte-for-byte fixed.
+        // in `absorberMask`, protecting `targetBlock` and designated `protectedBlocks` by
+        // validating exactness after each proposed edit while leaving non-window products fixed.
         private static void RestoreWindowFeasibilityOffBlock(int[] y, int p, int targetBlock,
-            ulong absorberMask, ReadOnlySpan<int> protectedBlocks, Random rng)
+            ulong absorberMask, ReadOnlySpan<int> protectedBlocks, ReadOnlySpan<int> targets, Random rng)
         {
             if (absorberMask == 0)
                 return;
-            Span<bool> lockedCol48 = stackalloc bool[Width];
-            lockedCol48.Clear();
+            Span<bool> targetCol48 = stackalloc bool[Width];
+            targetCol48.Clear();
             var tCoords = BlockCoords216[targetBlock];
             for (int a = 0; a < 3; a++)
                 foreach (int c in tCoords[a])
-                    lockedCol48[16 * a + c] = true;
+                    targetCol48[16 * a + c] = true;
+
+            int[] res = FieldResidual(y, p);
+            var exactList = new List<int>(1 + protectedBlocks.Length);
+            if (BlocksAreExact(y, p, [targetBlock], res))
+                exactList.Add(targetBlock);
             foreach (int pb in protectedBlocks)
             {
-                if ((uint)pb >= 216)
-                    continue;
-                var pCoords = BlockCoords216[pb];
-                for (int a = 0; a < 3; a++)
-                    foreach (int c in pCoords[a])
-                        lockedCol48[16 * a + c] = true;
+                if ((uint)pb < 216 && pb != targetBlock && !exactList.Contains(pb) && BlocksAreExact(y, p, [pb], res))
+                    exactList.Add(pb);
             }
+            int[] exactToKeep = [.. exactList];
+            var fullSpanTargets = new List<int>(targets.Length);
+            foreach (int tb in targets)
+                if ((uint)tb < 216 && BlockHasFullLocalSpan(y, p, tb))
+                    fullSpanTargets.Add(tb);
+            int[] spanTargets = [.. fullSpanTargets];
 
             Span<int> inv = stackalloc int[p];
             for (int v = 1; v < p; v++)
@@ -377,8 +422,17 @@ internal static partial class RankGpu
             for (ulong bits = absorberMask; bits != 0; bits &= bits - 1)
                 absorbers[absCount++] = BitOperations.TrailingZeroCount(bits);
 
-            int[] res = FieldResidual(y, p);
             int n = y.Length / Width;
+
+            bool PreservesProtectedAndSpans()
+            {
+                if (exactToKeep.Length > 0 && !BlocksAreExact(y, p, exactToKeep, res))
+                    return false;
+                for (int i = 0; i < spanTargets.Length; i++)
+                    if (!BlockHasFullLocalSpan(y, p, spanTargets[i]))
+                        return false;
+                return true;
+            }
 
             // 1. Restore any missing 16D leg basis direction on absorbers.
             Span<int> basis16 = stackalloc int[16 * 16];
@@ -415,7 +469,7 @@ internal static partial class RankGpu
                     continue;
                 for (int c = 0; c < 16 && dim < 16; c++)
                 {
-                    if (((pivMask >> c) & 1u) != 0 || lockedCol48[16 * a + c])
+                    if (((pivMask >> c) & 1u) != 0 || targetCol48[16 * a + c])
                         continue;
                     int bestPos = -1, bestVal = 1, bestDe = int.MaxValue;
                     for (int ai = 0; ai < absCount; ai++)
@@ -425,12 +479,21 @@ internal static partial class RankGpu
                             continue;
                         ScoreCoordinateValues(y, p, res, pos, inv, deltas);
                         for (int v = 1; v < p; v++)
-                            if (deltas[v] < bestDe)
+                        {
+                            if (deltas[v] >= bestDe)
+                                continue;
+                            ApplySingleCoordResidualDelta(y, p, res, pos, 0, v);
+                            y[pos] = v;
+                            bool ok = PreservesProtectedAndSpans() && FullPairedRanks(y, p);
+                            ApplySingleCoordResidualDelta(y, p, res, pos, v, 0);
+                            y[pos] = 0;
+                            if (ok)
                             {
                                 bestDe = deltas[v];
                                 bestPos = pos;
                                 bestVal = v;
                             }
+                        }
                     }
                     if (bestPos >= 0)
                     {
@@ -461,21 +524,24 @@ internal static partial class RankGpu
                         int bestCoord = -1, bestVal = 1, bestDe = int.MaxValue;
                         for (int c = 0; c < 16; c++)
                         {
-                            if (lockedCol48[16 * a + c] || y[legOff + c] != 0)
+                            if (targetCol48[16 * a + c] || y[legOff + c] != 0)
                                 continue;
                             y[legOff + c] = 1;
                             int rkAfter = MatrixRank4x4(y.AsSpan(legOff, 16), p);
                             y[legOff + c] = 0;
                             if (rkAfter <= rkBefore)
                                 continue;
-                            ScoreCoordinateValues(y, p, res, legOff + c, inv, deltas);
+                            int pos = legOff + c;
+                            ScoreCoordinateValues(y, p, res, pos, inv, deltas);
                             for (int v = 1; v < p; v++)
                             {
                                 if (deltas[v] >= bestDe)
                                     continue;
-                                y[legOff + c] = v;
-                                bool ok = FullPairedRanks(y, p);
-                                y[legOff + c] = 0;
+                                ApplySingleCoordResidualDelta(y, p, res, pos, 0, v);
+                                y[pos] = v;
+                                bool ok = PreservesProtectedAndSpans() && FullPairedRanks(y, p);
+                                ApplySingleCoordResidualDelta(y, p, res, pos, v, 0);
+                                y[pos] = 0;
                                 if (ok)
                                 {
                                     bestDe = deltas[v];
@@ -500,8 +566,9 @@ internal static partial class RankGpu
         }
 
         private static bool TryRecruitGroupedWindow(int[] x, int p, ReadOnlySpan<int> residual,
-            in SubproblemSummary sub, int seed, ReadOnlySpan<int> targets, ReadOnlySpan<int> exactTouch,
-            Random rng, bool strassenMode, out int[] proposal, out ulong team, out int[] slots)
+            in SubproblemSummary sub, int seed, ReadOnlySpan<int> targets, ReadOnlySpan<int> protectedBlocks,
+            ReadOnlySpan<int> exactTouch, Random rng, bool strassenMode,
+            out int[] proposal, out ulong team, out int[] slots)
         {
             proposal = x;
             team = 0;
@@ -518,25 +585,16 @@ internal static partial class RankGpu
             for (ulong bits = window; bits != 0; bits &= bits - 1)
                 windowSlots[wi++] = BitOperations.TrailingZeroCount(bits);
 
-            var disjointExactList = new List<int>(20);
+            var designatedList = new List<int>(protectedBlocks.Length);
+            foreach (int b in protectedBlocks)
             {
-                var (tm0, tm1, tm2) = BlockMaskTriples216[sub.WorstBlock];
-                ushort m0 = SubmatrixMasks36[tm0], m1 = SubmatrixMasks36[tm1], m2 = SubmatrixMasks36[tm2];
-                for (int b = 0; b < 216; b++)
+                if ((uint)b < 216 && b != sub.WorstBlock && !designatedList.Contains(b) &&
+                    (residual.IsEmpty ? BlocksAreExact(x, p, [b]) : BlocksAreExact(x, p, [b], residual)))
                 {
-                    if (b == sub.WorstBlock)
-                        continue;
-                    var (bm0, bm1, bm2) = BlockMaskTriples216[b];
-                    if ((SubmatrixMasks36[bm0] & m0) == 0 &&
-                        (SubmatrixMasks36[bm1] & m1) == 0 &&
-                        (SubmatrixMasks36[bm2] & m2) == 0 &&
-                        !residual.IsEmpty && BlocksAreExact(x, p, [b], residual))
-                    {
-                        disjointExactList.Add(b);
-                    }
+                    designatedList.Add(b);
                 }
             }
-            int[] disjointExact = [.. disjointExactList];
+            int[] designatedExact = [.. designatedList];
 
             int[]?[]? worstBlockLock48 = null;
             int[] candidate = new int[x.Length];
@@ -544,8 +602,9 @@ internal static partial class RankGpu
             {
                 x.CopyTo(candidate, 0);
                 bool seedExact = strassenMode && (targets.Length == 1 || attempt < 2);
-                bool clearOffBlock = seedExact && attempt == 1;
+                bool clearOffBlock = seedExact && attempt == 0;
                 ulong opened = seedExact ? SeedGroupedBlock(candidate, p, sub, donors, rng, clearOffBlock) : 0;
+                ulong strassenTeam = opened;
                 if (!seedExact)
                 {
                     opened |= RecruitDonors(candidate, p, targets, exactTouch, 0, rng, window);
@@ -553,14 +612,18 @@ internal static partial class RankGpu
                 else if (targets.Length > 1)
                 {
                     worstBlockLock48 ??= BuildLockedBlockMask48(sub.WorstBlock);
-                    ulong strassenTeam = opened;
-                    _ = RecruitDonors(candidate, p, targets[1..], exactTouch, 0, rng, window,
+                    ulong secondaryTeam = RecruitDonors(candidate, p, targets[1..], exactTouch, 0, rng, window,
                         worstBlockLock48, strassenTeam, isolatedExactBlock: sub.WorstBlock);
-                    opened = strassenTeam;
+                    opened = strassenTeam | secondaryTeam;
                 }
                 if (seedExact && !BlocksAreExact(candidate, p, [sub.WorstBlock]))
                     continue;
-                RestoreWindowFeasibilityOffBlock(candidate, p, sub.WorstBlock, window & ~opened, disjointExact, rng);
+                if (designatedExact.Length > 0 && !BlocksAreExact(candidate, p, designatedExact))
+                    continue;
+                ulong absorberPool = seedExact ? (window & ~strassenTeam) : (window & ~opened);
+                RestoreWindowFeasibilityOffBlock(candidate, p, sub.WorstBlock, absorberPool, designatedExact, targets, rng);
+                if (designatedExact.Length > 0 && !BlocksAreExact(candidate, p, designatedExact))
+                    continue;
                 bool spansPass = true;
                 foreach (int block in targets)
                 {
@@ -575,7 +638,7 @@ internal static partial class RankGpu
                 if (seedExact)
                 {
                     candidate = PolishGroupedWindowSpillover(
-                        candidate, residual, p, sub.WorstBlock, opened, window, windowSlots, targets, rng);
+                        candidate, p, sub.WorstBlock, opened, window, windowSlots, targets, designatedExact, rng);
                 }
                 proposal = candidate;
                 team = opened;
@@ -586,31 +649,20 @@ internal static partial class RankGpu
         }
 
         // Cancel off-block Strassen spillover strictly within `windowSlots` before CUDA Pass 0
-        // while keeping `targetBlock` and every coordinate-disjoint parent exact block exact
-        // and leaving all products outside `windowMask` byte-for-byte untouched.
+        // while keeping `targetBlock` and designated `protectedBlocks` exact and leaving all
+        // products outside `windowMask` byte-for-byte untouched.
         private static int[] PolishGroupedWindowSpillover(
-            int[] recruitedX, ReadOnlySpan<int> parentRes, int p, int targetBlock,
-            ulong teamMask, ulong windowMask, int[] windowSlots, ReadOnlySpan<int> targets, Random rng)
+            int[] recruitedX, int p, int targetBlock, ulong teamMask, ulong windowMask,
+            int[] windowSlots, ReadOnlySpan<int> targets, ReadOnlySpan<int> designatedProtected, Random rng)
         {
             if (windowSlots.Length == 0 || p is < 2 or > 15)
                 return recruitedX;
 
             int[] startRes = FieldResidual(recruitedX, p);
-            var protectedList = new List<int>(20) { targetBlock };
-            var (tm0, tm1, tm2) = BlockMaskTriples216[targetBlock];
-            ushort mask0 = SubmatrixMasks36[tm0], mask1 = SubmatrixMasks36[tm1], mask2 = SubmatrixMasks36[tm2];
-            for (int b = 0; b < 216; b++)
+            var protectedList = new List<int>(1 + designatedProtected.Length) { targetBlock };
+            foreach (int b in designatedProtected)
             {
-                if (b == targetBlock)
-                    continue;
-                var (bm0, bm1, bm2) = BlockMaskTriples216[b];
-                if ((SubmatrixMasks36[bm0] & mask0) != 0 ||
-                    (SubmatrixMasks36[bm1] & mask1) != 0 ||
-                    (SubmatrixMasks36[bm2] & mask2) != 0)
-                {
-                    continue;
-                }
-                if ((parentRes.IsEmpty || BlocksAreExact(recruitedX, p, [b], parentRes)) &&
+                if ((uint)b < 216 && b != targetBlock && !protectedList.Contains(b) &&
                     BlocksAreExact(recruitedX, p, [b], startRes))
                 {
                     protectedList.Add(b);
@@ -618,12 +670,7 @@ internal static partial class RankGpu
             }
             int[] protectedBlocks = [.. protectedList];
             int[] targetsArr = targets.ToArray();
-            int[]?[] teamLock = protectedBlocks.Length > 1
-                ? BuildLockedMultiBlockMask48(protectedBlocks)
-                : BuildLockedBlockMask48(targetBlock);
-            int[]?[]? commonLock = protectedBlocks.Length > 1
-                ? BuildLockedMultiBlockMask48(protectedBlocks.AsSpan(1))
-                : null;
+            int[]?[] teamLock = BuildLockedBlockMask48(targetBlock);
 
             var locks = new int[]?[windowSlots.Length][];
             int[] starts = new int[windowSlots.Length];
@@ -631,9 +678,8 @@ internal static partial class RankGpu
             {
                 int prod = windowSlots[i];
                 starts[i] = prod * Width;
-                var map = ((teamMask >> prod) & 1UL) != 0 ? teamLock : commonLock;
-                if (map != null)
-                    locks[i] = map;
+                if (((teamMask >> prod) & 1UL) != 0)
+                    locks[i] = teamLock;
             }
 
             bool AcceptWithResidual(int[] cand, ReadOnlySpan<int> candRes)

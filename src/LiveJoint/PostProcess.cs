@@ -36,8 +36,16 @@ internal static partial class RankGpu
             {
                 result.ClosureTried = true;
                 if (LiveState.TrySolveExactWindowLinearClosure(st.X, st.P, st.Starts, st.Axes, st.Blocks, st.Accept,
-                    out int[] candidate, out result.ImprovedErrors, out result.Consistent))
+                    out int[] candidate, out int impErrors, out bool consistent))
+                {
+                    result.Consistent = consistent;
+                    result.ImprovedErrors = impErrors;
                     result.Improved = candidate;
+                }
+                else
+                {
+                    result.Consistent = consistent;
+                }
             }
         }
 
@@ -80,10 +88,18 @@ internal static partial class RankGpu
                 int k = batch.LiveMap[i];
                 CheckAfterPass(batch.ActiveStates[k], batch.Progress[k], ref results[i]);
             }
-            if (results.Length == 1)
-                Check(0);
-            else
-                Parallel.For(0, results.Length, Check);
+            try
+            {
+                if (results.Length == 1)
+                    Check(0);
+                else
+                    Parallel.For(0, results.Length, Check);
+            }
+            catch
+            {
+                RescueExactLuClosures(results, batch, hitSink);
+                throw;
+            }
 
             Phases.Named("joint.finishCheck", finishCheck);
             // Persist every exact LU closure in the batch before committing non-zero
@@ -154,6 +170,21 @@ internal static partial class RankGpu
                 CommitWindowOutcome(st, state, batch.Jobs[k].Target, finalErrors);
             }
             return (null, totalMs, batch.Jobs[batch.LiveMap[0]].P);
+        }
+
+        private static void RescueExactLuClosures(JointPostResult[] results, PreparedJointBatch batch, LiveState? hitSink)
+        {
+            if (hitSink == null)
+                return;
+            int len = Math.Min(results.Length, batch.LiveMap.Length);
+            for (int i = 0; i < len; i++)
+            {
+                if (results[i] is not { ClosureTried: true, Improved: { } imp, ImprovedErrors: 0 })
+                    continue;
+                int k = batch.LiveMap[i];
+                ref readonly var st = ref batch.ActiveStates[k];
+                hitSink.QueueWorkerHit(CompactJointHit(st, batch.Progress[k], imp), st.P);
+            }
         }
     }
 }

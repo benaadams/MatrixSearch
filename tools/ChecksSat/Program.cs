@@ -263,7 +263,8 @@ Check(binary, 2, 17, 1200);
         useQuotient: true, remaining: 100, widenWatch, deadline: 150, widenRng);
     Require(lowRem.ScreenCalls == 0, $"Expected 0 screen calls when widening/Tucker cannot run, got {lowRem.ScreenCalls}");
 
-    // 3. Isolated single-block R46 F11 Split parent selects an admissible 13-product grouped Tucker window:
+    // 3. Isolated single-block R46 F11 Split parent rejects excluded 13-product (5+4) windows and
+    //    escalates to an admissible 14..16-product grouped Tucker window surviving IsWindowCompoundDead:
     string splitFixture = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "checks", "nonlinear-controls.json");
     if (File.Exists(splitFixture))
     {
@@ -272,10 +273,14 @@ Check(binary, 2, 17, 1200);
             .Single(l => l.GetProperty("Rank").GetInt32() == 46 && l.GetProperty("P").GetInt32() == 11)
             .GetProperty("FeasibleBest").Deserialize<int[]>()!;
         int[] splitRes = LiveRepair.Residual(split46, 11);
+        int[] dead54Offsets = new[] { 0, 1, 2, 3, 4, 6, 8, 10, 12, 22, 29, 40, 41 }.Select(t => 48 * t).ToArray();
+        Require(LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, dead54Offsets, 7),
+            "Expected 13-product 5+4 Split window to be excluded by exterior-rank screen");
         Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, 7, out int[] groupedTerms) &&
-            groupedTerms.Length == 13 &&
-            new[] { 22 * 48, 29 * 48, 40 * 48, 41 * 48 }.All(groupedTerms.Contains),
-            "Expected 13-product grouped Tucker window containing all four local active products");
+            groupedTerms.Length is >= 14 and <= 16 &&
+            new[] { 22 * 48, 29 * 48, 40 * 48, 41 * 48 }.All(groupedTerms.Contains) &&
+            !LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, groupedTerms, 7),
+            "Expected surviving 14..16-product grouped Tucker window containing all four local active products");
     }
 }
 int pid = client.WorkerId;

@@ -397,7 +397,7 @@ internal static partial class RankGpu
             if ((seed & 1) != 0)
             {
                 InlineBuf64<int> noExactTouch = default;
-                if (TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, [blockId], noExactTouch, rng, strassenMode,
+                if (TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, [blockId], [], noExactTouch, rng, strassenMode,
                     out workX, out recruitedBlockMask, out windowIds))
                 {
                     grouped = true;

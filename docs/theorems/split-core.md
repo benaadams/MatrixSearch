@@ -4,7 +4,7 @@ Fix the `FeasibleBest` array in the `orbit/Split` lane with `Rank = 46` and `P =
 
 **Theorem.** Any exact decomposition of $T_4$ over $\mathbb{F}_ {11}$ retaining at least 36 of those 42 core products has at least 48 products. In particular, even with one extra slot, every exact repair of this parent at rank 46 or 47 must give up at least seven core products.
 
-At length 46 the [eight-donor corollary](#corollary-for-eight-donors-at-rank-46) requires changing at least nine core products. Both bounds allow all four local products to change freely.
+At length 46 the [nine-donor corollary](#corollary-for-nine-donors-at-rank-46) requires changing at least ten core products. Both bounds allow all four local products to change freely.
 
 The retained products are fixed as rank-one tensors, up to permutation and factor rescalings preserving their outer products. All replacement factors are arbitrary. This is an ordinary tensor rank bound conditional on retaining part of one finite-field parent. It gives no unrestricted rank bound for $T_4$, no border rank bound and no restriction on intermediate improvements in residual weight.
 
@@ -111,7 +111,31 @@ The verifier covers all $\binom{42}{8}=118{,}030{,}185$ sets by the same increas
 
 Choose such a donor $t$, write $F=S\setminus\{t\}$ and call two affected modes $X,Y$. Before either retraction, choose a replacement factor outside $Y_0+\mathrm{span}\{y_j:j\in F\}$. Such a factor exists since the projected $Y$ unfolding of $Q_S$ has greater rank than that of $Q_F$. Retract $Y$ onto this subspace while killing that replacement factor. Retract $X$ onto $X_0+\mathrm{span}\{x_j:j\in F\}$ while killing $x_t$. Together these maps fix $Q_F$, remove the original donor $t$ and remove at least one replacement term. The seven-donor result gives $\mathrm{rank}\,Q_S\ge1+\mathrm{rank}\,Q_F\ge13$. With the 34 retained products this requires at least 47 products.
 
-The same argument gives a necessary condition for a length-46 repair with nine donors. If deleting one donor lowers projected rank on two legs, the two retractions leave an eight-donor tensor of rank at least 13 and kill at least one replacement. This requires at least 14 replacements, exceeding the 13 available. This test only excludes groups with such a donor.
+The same argument gives a necessary condition for a length-46 repair with nine donors. If deleting one donor lowers projected rank on two legs, the two retractions leave an eight-donor tensor of rank at least 13 and kill at least one replacement. This requires at least 14 replacements, exceeding the 13 available.
+
+## Corollary for nine donors at rank 46
+
+**Corollary.** Any exact decomposition of $T_4$ over $\mathbb{F}_ {11}$ retaining at least 33 of the same 42 core products has at least 47 products. Every exact repair of this parent at rank 46 must change at least ten core products.
+
+Fix 33 core products and let $S \subset C$ be the nine remaining donors. An exact repair at rank 46 has at most $4 + 9 = 13$ products available for $Q_S = M + \sum_{t \in S} D_t$.
+
+1. **Projected rank at least seven.** If some mode unfolding modulo its local 4-dimensional block space has rank at least seven, single-leg retraction onto that local space kills seven replacement terms while ordinary coordinate projections onto the block on the other two modes leave $M$, giving $\mathrm{rank}(Q_S) \ge 7 + 7 = 14$. Across all $\binom{42}{9} = 445{,}891{,}810$ nine-donor subsets, the verifier prunes $445{,}799{,}065$ sets by this bound, leaving $92{,}745$ nine-sets with all three projected off-block ranks at most six.
+2. **Two-leg deletion retraction to eight donors.** Among those $92{,}745$ nine-sets, $82{,}780$ contain at least one donor $t \in S$ whose deletion lowers projected off-block rank on two or more modes. As noted above, the two-leg retraction onto $S \setminus \lbrace t \rbrace$ kills $t$ and at least one replacement product while fixing $Q_{S \setminus \lbrace t \rbrace}$, so the eight-donor corollary implies $\mathrm{rank}(Q_S) \ge 1 + \mathrm{rank}(Q_{S \setminus \lbrace t \rbrace}) \ge 14$.
+3. **Koszul exterior flattenings on the drop-free nine-sets (including all $3{,}780$ two-team $5 + 4$ windows).** For each of the remaining $9{,}965$ drop-free nine-sets, let $C_S \in \mathbb{F}_ {11}^{d_0 \times d_1 \times d_2}$ be the concise Tucker core of $Q_S$, with $d_a \le 4 + 6 = 10$. For any $m = 2q + 1 \le d_a$ and any linear map $\Pi : \mathbb{F}_ {11}^{d_a} \to W = \mathbb{F}_ {11}^m$, the [Koszul exterior flattening](exact-flat-redecomposition-by-kruskal-pencils.md)
+
+$$
+K_q^{(a)}(\Pi(C_S)) : \Lambda^q W \otimes (\mathbb{F}_ {11}^{d_b})^{\ast} \to \Lambda^{q+1} W \otimes \mathbb{F}_ {11}^{d_c}
+$$
+
+maps every rank-one tensor $w \otimes u \otimes v$ to $(w \wedge -) \otimes (u \otimes v^{\mathsf{T}})$ of matrix rank at most $\binom{2q}{q}$. By subadditivity, $\mathrm{rank}(Q_S) \le 13$ forces $\mathrm{rank}(K_q^{(a)}(\Pi(C_S))) \le \binom{2q}{q} \cdot 13$, namely $26$ at $(m, q) = (3, 1)$ and $78$ at $(m, q) = (5, 2)$. Using the explicit deterministic Vandermonde projection matrices $\Pi = [I_m \mid V_{\mathrm{shift}}]$ with $(V_{\mathrm{shift}})_ {s, r - m} \equiv (1 + ((s + \mathrm{shift}) \bmod 10))^{r - m + 1} \pmod{11}$ for $\mathrm{shift} \in \lbrace 0, 1, 2 \rbrace$:
+
+| Nine-donor family | Tested sets | $m = 3$ $(\mathrm{rk} > 26)$ | $m = 5$ $(\mathrm{rk} > 78)$ | Surviving at $k = 13$ |
+|---|---:|---:|---:|---:|
+| All two-team $5 + 4$ sets (Vandermonde basis) | 3,780 | 3,763 | 17 | 0 |
+| All two-team $5 + 4$ sets (`LiveSat` seed-0 screen) | 3,780 | 3,670 | 110 | 0 |
+| All drop-free nine-sets across $\binom{42}{9}$ (Vandermonde basis) | 9,965 | 9,943 | 22 | 0 |
+
+Every nine-element subset $S \subset C$ therefore satisfies $\mathrm{rank}(Q_S) \ge 14$, so $33$ retained core products plus $Q_S$ require at least $33 + 14 = 47$ products. This exclusion applies specifically to exact rank-46 decompositions retaining at least 33 fixed core products of this $\mathbb{F}_ {11}$ `orbit/Split` parent; two-team windows of 10 to 12 donors ($14$ to $16$ total slots, such as $5 + 5$, $6 + 4$, $6 + 5$ and $6 + 6$) retain concise Tucker cores of size at most $10 \times 10 \times 10$ and survive these exterior-rank bounds.
 
 ## Verification
 

@@ -435,26 +435,18 @@ internal static partial class RankGpu
             int[]? precomputedHelperIds = null;
             bool precomputedEnforcedHelpers = false;
             int[]? precomputedBeforeHelperRes = null;
-            if (trace != null)
-            {
-                trace.Incumbent = winner.Score;
-                trace.Alternate = alternate?.Score;
-                if (!trace.UseAlternate)
-                    alternate = null;
-                if (alternate is { } selectedTrace)
-                {
-                    winner = selectedTrace;
-                    bestCand = altCand;
-                    (bestRes, altRes) = (altRes, bestRes!);
-                    shortlistSwitched = true;
-                }
-            }
-            else if (alternate is { } candAlt && bestCand != null && bestRes != null && winner.Mask != 0 &&
+            if (alternate is { } candAlt && bestCand != null && bestRes != null && winner.Mask != 0 &&
                 (allowPartialCover || (winner.Score.FullCover && candAlt.Score.FullCover)))
             {
-                // Run linear helper projection on both finalists with a matched RNG seed so the
-                // shortlist switch only overrides the incumbent when the quotient-discrepancy
-                // advantage actually materializes into a better post-helper state.
+                if (trace != null)
+                {
+                    trace.Incumbent = winner.Score;
+                    trace.Alternate = candAlt.Score;
+                }
+
+                // Run linear helper projection on both finalists with a matched RNG seed in both
+                // live search and paired trace replay so helper outcomes, window sizing, and RNG
+                // advancement stay identical between production and replay.
                 evalQuotient ??= ParentReduction(mw, baseX, res);
                 int helperSeed = rng.Next();
 
@@ -478,11 +470,18 @@ internal static partial class RankGpu
                       altPostScore.Cold <= winPostScore.Cold &&
                       altPostScore.Cleared >= Math.Min(winPostScore.Cleared, primaryMSolve) &&
                       altPostScore.Check.Violations < winPostScore.Check.Violations));
-                if (keepAlt)
+
+                if (trace != null)
+                    trace.LiveSwitched = keepAlt;
+
+                bool selectAlt = trace != null
+                    ? (trace.RequireLiveSwitch ? (trace.UseAlternate && keepAlt) : trace.UseAlternate)
+                    : keepAlt;
+                if (selectAlt)
                 {
                     winner = candAlt;
                     bestCand = altCand;
-                    bestRes = altRes;
+                    (bestRes, altRes) = (altRes, bestRes!);
                     precomputedHelperAxis = altHelperAxis;
                     precomputedHelperIds = altHelperIds;
                     precomputedEnforcedHelpers = altSingleLeg;
@@ -496,6 +495,12 @@ internal static partial class RankGpu
                     precomputedEnforcedHelpers = winSingleLeg;
                     precomputedBeforeHelperRes = winBeforeHelperRes;
                 }
+            }
+            else if (trace != null)
+            {
+                trace.Incumbent = winner.Score;
+                trace.Alternate = null;
+                trace.LiveSwitched = false;
             }
             var best = winner.Score;
             if (bestCand == null || bestRes == null || winner.Mask == 0)

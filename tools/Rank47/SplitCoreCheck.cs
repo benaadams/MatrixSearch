@@ -215,6 +215,147 @@ Check(visitedEight == Choose(42, 8) && singleWitness == 210 && doubleWitness == 
 Console.WriteLine($"Among {visitedEight:N0} eight-element sets, {singleWitness + doubleWitness:N0} have projected ranks at most five.");
 Console.WriteLine($"Of those, {singleWitness} have one donor whose removal lowers at least two ranks and {doubleWitness:N0} have two.");
 
+// Verify the nine-donor corollary at rank 46:
+// 1. Direct exterior-rank exclusion of all 3,780 two-team (5 + 4) nine-donor sets.
+// 2. Complete enumeration of all C(42, 9) = 445,891,810 nine-donor sets: 92,745 have
+//    projected ranks <= 6, 82,780 reduce to the eight-donor bound by two-leg deletion
+//    retraction, and all 9,965 drop-free nine-sets fail deterministic m in {3, 5}
+//    Koszul exterior-rank bounds (2 * 13 = 26 and 6 * 13 = 78) on their concise Tucker core.
+byte[] mod11 = Enumerable.Range(0, 256).Select(v => (byte)(v % P)).ToArray();
+byte[] inv11 = Basis.Inverse.Select(v => (byte)v).ToArray();
+byte[][][] outsideBytes = terms.Select(t => axes.Select(a => outside[t][a].Select(v => (byte)v).ToArray()).ToArray()).ToArray();
+ulong activeMask = Mask(active);
+int[] parentResidual = new int[4096];
+for (int i = 0; i < 16; i++)
+    for (int j = 0; j < 16; j++)
+        for (int k = 0; k < 16; k++)
+        {
+            int target = i % 4 == j / 4 && j % 4 == k / 4 && k % 4 == i / 4 ? 1 : 0;
+            int val = target;
+            foreach (int t in terms)
+                val -= legs[t][0][i] * legs[t][1][j] * legs[t][2][k];
+            val %= P;
+            parentResidual[(i << 8) | (j << 4) | k] = val < 0 ? val + P : val;
+        }
+
+var ext3 = BuildExteriorBlocks(3, 1);
+var ext5 = BuildExteriorBlocks(5, 2);
+
+int fiveFourTotal = 0, fiveFourVand3 = 0, fiveFourVand5 = 0;
+for (int i = 0; i < teams.Count; i++)
+{
+    int[] ti = Products(teams[i]);
+    for (int omit1 = 0; omit1 < 6; omit1++)
+    {
+        ulong f5 = teams[i] ^ (1UL << ti[omit1]);
+        for (int j = 0; j < teams.Count; j++)
+        {
+            if (j == i)
+                continue;
+            int[] tj = Products(teams[j]);
+            for (int o2a = 0; o2a < 6; o2a++)
+                for (int o2b = o2a + 1; o2b < 6; o2b++)
+                {
+                    ulong group = f5 | (teams[j] ^ (1UL << tj[o2a]) ^ (1UL << tj[o2b]));
+                    fiveFourTotal++;
+                    var (d0, d1, d2, core) = BuildConciseCore(activeMask | group, parentResidual, legs, inv11, mod11);
+                    if (ExceedsVandermondeKoszul(core, d0, d1, d2, 13, 3, 2, ext3, 3, inv11, mod11))
+                        fiveFourVand3++;
+                    else if (ExceedsVandermondeKoszul(core, d0, d1, d2, 13, 5, 6, ext5, 10, inv11, mod11))
+                        fiveFourVand5++;
+                    else
+                        throw new InvalidDataException("Unexpected surviving 5+4 nine-donor window");
+                }
+        }
+    }
+}
+Check(fiveFourTotal == 3780 && fiveFourVand3 == 3763 && fiveFourVand5 == 17, "five-plus-four Koszul exclusion");
+Console.WriteLine($"All {fiveFourTotal:N0} two-team (5+4) nine-donor sets excluded at k=13 ({fiveFourVand3:N0} by 3-slice Koszul, {fiveFourVand5} by 5-slice Koszul).");
+
+var topPairs = new List<(int K0, int K1)>();
+for (int k0 = 0; k0 <= other.Length - 9; k0++)
+    for (int k1 = k0 + 1; k1 <= other.Length - 8; k1++)
+        topPairs.Add((k0, k1));
+
+long totalVisitedNine = 0;
+int totalRankSixNine = 0, totalDropNine = 0, totalVand3Nine = 0, totalVand5Nine = 0;
+Parallel.ForEach(
+    topPairs,
+    () => (Visited: 0L, RankSix: 0, Drop: 0, Vand3: 0, Vand5: 0,
+        Bases: new[] { new FastByteBasis(12, 8, inv11, mod11), new FastByteBasis(12, 8, inv11, mod11), new FastByteBasis(12, 8, inv11, mod11) }),
+    (pair, _, local) =>
+    {
+        var b = local.Bases;
+        b[0].Count = b[1].Count = b[2].Count = 0;
+        int t0 = other[pair.K0], t1 = other[pair.K1];
+        b[0].Push(outsideBytes[t0][0]);
+        b[1].Push(outsideBytes[t0][1]);
+        b[2].Push(outsideBytes[t0][2]);
+        b[0].Push(outsideBytes[t1][0]);
+        b[1].Push(outsideBytes[t1][1]);
+        b[2].Push(outsideBytes[t1][2]);
+
+        void GrowNine(int start, int depth, ulong mask)
+        {
+            if (depth == 9)
+            {
+                local.Visited++;
+                local.RankSix++;
+                if (!PassesNineDropFree(mask, outsideBytes, inv11, mod11))
+                {
+                    local.Drop++;
+                    return;
+                }
+                var (d0, d1, d2, core) = BuildConciseCore(activeMask | mask, parentResidual, legs, inv11, mod11);
+                if (ExceedsVandermondeKoszul(core, d0, d1, d2, 13, 3, 2, ext3, 3, inv11, mod11))
+                    local.Vand3++;
+                else if (ExceedsVandermondeKoszul(core, d0, d1, d2, 13, 5, 6, ext5, 10, inv11, mod11))
+                    local.Vand5++;
+                else
+                    throw new InvalidDataException("Unexpected surviving nine-donor set");
+                return;
+            }
+            int last = other.Length - (9 - depth);
+            for (int k = start; k <= last; k++)
+            {
+                int t = other[k];
+                int c0 = b[0].Count, c1 = b[1].Count, c2 = b[2].Count;
+                if (b[0].Push(outsideBytes[t][0]) <= 6 &&
+                    b[1].Push(outsideBytes[t][1]) <= 6 &&
+                    b[2].Push(outsideBytes[t][2]) <= 6)
+                {
+                    GrowNine(k + 1, depth + 1, mask | (1UL << t));
+                }
+                else
+                {
+                    local.Visited += Choose(other.Length - 1 - k, 9 - 1 - depth);
+                }
+                b[0].Count = c0;
+                b[1].Count = c1;
+                b[2].Count = c2;
+            }
+        }
+
+        GrowNine(pair.K1 + 1, 2, (1UL << t0) | (1UL << t1));
+        return local;
+    },
+    local =>
+    {
+        Interlocked.Add(ref totalVisitedNine, local.Visited);
+        Interlocked.Add(ref totalRankSixNine, local.RankSix);
+        Interlocked.Add(ref totalDropNine, local.Drop);
+        Interlocked.Add(ref totalVand3Nine, local.Vand3);
+        Interlocked.Add(ref totalVand5Nine, local.Vand5);
+    });
+
+Check(totalVisitedNine == Choose(42, 9) &&
+    totalRankSixNine == 92745 &&
+    totalDropNine == 82780 &&
+    totalVand3Nine == 9943 &&
+    totalVand5Nine == 22, "nine-set corollary counts");
+Console.WriteLine($"Among {totalVisitedNine:N0} nine-element sets, {totalRankSixNine:N0} have projected ranks at most six.");
+Console.WriteLine($"Of those, {totalDropNine:N0} reduce to eight donors by two-leg deletion and all {totalVand3Nine + totalVand5Nine:N0} drop-free sets fail Koszul bounds ({totalVand3Nine:N0} at m=3, {totalVand5Nine} at m=5).");
+
 int[] Products(ulong mask) => terms.Where(t => (mask & (1UL << t)) != 0).ToArray();
 static ulong Mask(int[] g) => g.Aggregate(0UL, (m, t) => m | (1UL << t));
 
@@ -312,6 +453,285 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
+static bool PassesNineDropFree(ulong group, byte[][][] outsideBytes, byte[] inv11, byte[] mod11)
+{
+    Span<int> g = stackalloc int[9];
+    int n = 0;
+    for (ulong bits = group; bits != 0; bits &= bits - 1)
+        g[n++] = BitOperations.TrailingZeroCount(bits);
+    Span<byte> mat = stackalloc byte[12 * 9];
+    Span<int> cols = stackalloc int[12];
+    int dropMask = 0;
+    for (int a = 0; a < 3; a++)
+    {
+        for (int r = 0; r < 12; r++)
+            for (int c = 0; c < 9; c++)
+                mat[r * 9 + c] = outsideBytes[g[c]][a][r];
+        int rk = 0;
+        for (int c = 0; c < 9 && rk < 12; c++)
+        {
+            int piv = -1;
+            for (int r = rk; r < 12; r++)
+                if (mat[r * 9 + c] != 0)
+                {
+                    piv = r;
+                    break;
+                }
+            if (piv < 0)
+                continue;
+            if (piv != rk)
+                for (int j = c; j < 9; j++)
+                    (mat[rk * 9 + j], mat[piv * 9 + j]) = (mat[piv * 9 + j], mat[rk * 9 + j]);
+            byte sc = inv11[mat[rk * 9 + c]];
+            for (int j = c; j < 9; j++)
+                mat[rk * 9 + j] = mod11[mat[rk * 9 + j] * sc];
+            for (int r = 0; r < 12; r++)
+            {
+                if (r == rk || mat[r * 9 + c] == 0)
+                    continue;
+                byte nf = (byte)(11 - mat[r * 9 + c]);
+                for (int j = c; j < 9; j++)
+                    mat[r * 9 + j] = mod11[mat[r * 9 + j] + nf * mat[rk * 9 + j]];
+            }
+            cols[rk++] = c;
+        }
+        if (rk > 6)
+            return false;
+        for (int r = 0; r < rk; r++)
+        {
+            int zeros = 0;
+            for (int c = 0; c < 9; c++)
+                if (mat[r * 9 + c] == 0)
+                    zeros++;
+            if (zeros != 8)
+                continue;
+            int bit = 1 << cols[r];
+            if ((dropMask & bit) != 0)
+                return false;
+            dropMask |= bit;
+        }
+    }
+    return true;
+}
+
+static (int D0, int D1, int D2, byte[] Core) BuildConciseCore(
+    ulong windowMask, int[] parentRes, int[][][] legs, byte[] inv11, byte[] mod11)
+{
+    int[] goal = (int[])parentRes.Clone();
+    for (ulong bits = windowMask; bits != 0; bits &= bits - 1)
+    {
+        int t = BitOperations.TrailingZeroCount(bits);
+        for (int i = 0; i < 16; i++)
+        {
+            int xi = legs[t][0][i];
+            if (xi == 0)
+                continue;
+            for (int j = 0; j < 16; j++)
+            {
+                int xj = legs[t][1][j];
+                if (xj == 0)
+                    continue;
+                int ab = mod11[xi * xj];
+                int baseRow = (i << 8) | (j << 4);
+                for (int l = 0; l < 16; l++)
+                    goal[baseRow + l] = mod11[goal[baseRow + l] + ab * legs[t][2][l]];
+            }
+        }
+    }
+    int[][] pivots = new int[3][];
+    int[] dims = new int[3];
+    byte[] work = new byte[256 * 16];
+    Span<int> pivBuf = stackalloc int[16];
+    for (int a = 0; a < 3; a++)
+    {
+        Array.Clear(work);
+        for (int h = 0; h < 256; h++)
+        {
+            int h0 = h >> 4, h1 = h & 15;
+            for (int i = 0; i < 16; i++)
+            {
+                int idx = a switch
+                {
+                    0 => (i << 8) | (h0 << 4) | h1,
+                    1 => (h0 << 8) | (i << 4) | h1,
+                    _ => (h0 << 8) | (h1 << 4) | i,
+                };
+                work[h * 16 + i] = (byte)goal[idx];
+            }
+        }
+        int rk = 0;
+        for (int c = 0; c < 16 && rk < 256; c++)
+        {
+            int piv = -1;
+            for (int r = rk; r < 256; r++)
+                if (work[r * 16 + c] != 0)
+                {
+                    piv = r;
+                    break;
+                }
+            if (piv < 0)
+                continue;
+            if (piv != rk)
+                for (int j = c; j < 16; j++)
+                    (work[rk * 16 + j], work[piv * 16 + j]) = (work[piv * 16 + j], work[rk * 16 + j]);
+            byte sc = inv11[work[rk * 16 + c]];
+            for (int j = c; j < 16; j++)
+                work[rk * 16 + j] = mod11[work[rk * 16 + j] * sc];
+            for (int r = rk + 1; r < 256; r++)
+            {
+                byte f = work[r * 16 + c];
+                if (f == 0)
+                    continue;
+                byte nf = (byte)(11 - f);
+                for (int j = c; j < 16; j++)
+                    work[r * 16 + j] = mod11[work[r * 16 + j] + nf * work[rk * 16 + j]];
+            }
+            pivBuf[rk++] = c;
+        }
+        dims[a] = rk;
+        pivots[a] = pivBuf[..rk].ToArray();
+    }
+    int d0 = dims[0], d1 = dims[1], d2 = dims[2];
+    byte[] core = new byte[d0 * d1 * d2];
+    for (int i = 0; i < d0; i++)
+        for (int j = 0; j < d1; j++)
+            for (int l = 0; l < d2; l++)
+                core[(i * d1 + j) * d2 + l] = (byte)goal[(pivots[0][i] << 8) | (pivots[1][j] << 4) | pivots[2][l]];
+    return (d0, d1, d2, core);
+}
+
+static bool ExceedsVandermondeKoszul(
+    byte[] core, int d0, int d1, int d2, int k, int m, int mult,
+    (int Row, int Slice, int Col, bool Neg)[] blocks, int binom, byte[] inv11, byte[] mod11)
+{
+    int limit = mult * k;
+    Span<byte> proj = stackalloc byte[m * 16];
+    Span<int> slices = stackalloc int[m * 256];
+    for (int a = 0; a < 3; a++)
+    {
+        int da = a == 0 ? d0 : (a == 1 ? d1 : d2);
+        int db = a == 0 ? d1 : (a == 1 ? d2 : d0);
+        int dc = a == 0 ? d2 : (a == 1 ? d0 : d1);
+        if (da < m)
+            continue;
+        int rows = binom * db, cols = binom * dc;
+        if (Math.Min(rows, cols) <= limit)
+            continue;
+        int slArea = db * dc;
+        for (int shift = 0; shift < 3; shift++)
+        {
+            proj[..(m * da)].Clear();
+            for (int s = 0; s < m; s++)
+            {
+                proj[s * da + s] = 1;
+                int baseVal = 1 + ((s + shift) % 10);
+                int pow = 1;
+                for (int rem = m; rem < da; rem++)
+                {
+                    pow = pow * baseVal % 11;
+                    proj[s * da + rem] = (byte)pow;
+                }
+            }
+            slices[..(m * slArea)].Clear();
+            for (int i0 = 0; i0 < d0; i0++)
+                for (int i1 = 0; i1 < d1; i1++)
+                {
+                    int b01 = (i0 * d1 + i1) * d2;
+                    for (int i2 = 0; i2 < d2; i2++)
+                    {
+                        byte val = core[b01 + i2];
+                        if (val == 0)
+                            continue;
+                        int ca = a == 0 ? i0 : (a == 1 ? i1 : i2);
+                        int cb = a == 0 ? i1 : (a == 1 ? i2 : i0);
+                        int cc = a == 0 ? i2 : (a == 1 ? i0 : i1);
+                        int bc = cb * dc + cc;
+                        for (int s = 0; s < m; s++)
+                        {
+                            byte w = proj[s * da + ca];
+                            if (w != 0)
+                                slices[s * slArea + bc] += w * val;
+                        }
+                    }
+                }
+            for (int idx = 0; idx < m * slArea; idx++)
+                slices[idx] %= 11;
+            byte[] mat = new byte[rows * cols];
+            foreach (var blk in blocks)
+            {
+                int slOff = blk.Slice * slArea;
+                for (int r = 0; r < db; r++)
+                {
+                    int mr = blk.Row * db + r;
+                    for (int c = 0; c < dc; c++)
+                    {
+                        int v = slices[slOff + r * dc + c];
+                        if (v != 0)
+                            mat[mr * cols + blk.Col * dc + c] = (byte)(blk.Neg ? 11 - v : v);
+                    }
+                }
+            }
+            if (MatrixRankMod11(mat, rows, cols, inv11, mod11) > limit)
+                return true;
+        }
+    }
+    return false;
+}
+
+static int MatrixRankMod11(byte[] mat, int rows, int cols, byte[] inv11, byte[] mod11)
+{
+    int rk = 0;
+    for (int c = 0; c < cols && rk < rows; c++)
+    {
+        int piv = -1;
+        for (int r = rk; r < rows; r++)
+            if (mat[r * cols + c] != 0)
+            {
+                piv = r;
+                break;
+            }
+        if (piv < 0)
+            continue;
+        if (piv != rk)
+            for (int j = c; j < cols; j++)
+                (mat[rk * cols + j], mat[piv * cols + j]) = (mat[piv * cols + j], mat[rk * cols + j]);
+        byte sc = inv11[mat[rk * cols + c]];
+        for (int j = c; j < cols; j++)
+            mat[rk * cols + j] = mod11[mat[rk * cols + j] * sc];
+        for (int r = rk + 1; r < rows; r++)
+        {
+            byte f = mat[r * cols + c];
+            if (f == 0)
+                continue;
+            byte nf = (byte)(11 - f);
+            for (int j = c; j < cols; j++)
+                mat[r * cols + j] = mod11[mat[r * cols + j] + nf * mat[rk * cols + j]];
+        }
+        rk++;
+    }
+    return rk;
+}
+
+static (int Row, int Slice, int Col, bool Neg)[] BuildExteriorBlocks(int m, int q)
+{
+    int[] dom = Enumerable.Range(0, 1 << m).Where(mask => BitOperations.PopCount((uint)mask) == q).ToArray();
+    int[] cod = Enumerable.Range(0, 1 << m).Where(mask => BitOperations.PopCount((uint)mask) == q + 1).ToArray();
+    var list = new List<(int, int, int, bool)>(dom.Length * (m - q));
+    for (int col = 0; col < dom.Length; col++)
+    {
+        int mask = dom[col];
+        for (int s = 0; s < m; s++)
+        {
+            if ((mask & (1 << s)) != 0)
+                continue;
+            int row = Array.IndexOf(cod, mask | (1 << s));
+            bool neg = (BitOperations.PopCount((uint)(mask & ((1 << s) - 1))) & 1) != 0;
+            list.Add((row, s, col, neg));
+        }
+    }
+    return [.. list];
+}
+
 sealed class Basis(int width, int capacity)
 {
     const int P = 11;
@@ -342,6 +762,44 @@ sealed class Basis(int width, int capacity)
         for (int j = 0; j < width; j++)
             dst[j] = row[j] * inv % P;
         pivot[Count++] = q;
+        return Count;
+    }
+}
+
+sealed class FastByteBasis(int width, int capacity, byte[] inv11, byte[] mod11)
+{
+    readonly byte[] rows = new byte[capacity * width];
+    readonly int[] pivots = new int[capacity];
+    public int Count;
+
+    public int Push(byte[] source)
+    {
+        Span<byte> v = stackalloc byte[width];
+        source.AsSpan().CopyTo(v);
+        for (int r = 0; r < Count; r++)
+        {
+            byte f = v[pivots[r]];
+            if (f == 0)
+                continue;
+            byte nf = (byte)(11 - f);
+            int bOff = r * width;
+            for (int j = 0; j < width; j++)
+                v[j] = mod11[v[j] + nf * rows[bOff + j]];
+        }
+        for (int j = 0; j < width; j++)
+        {
+            if (v[j] == 0)
+                continue;
+            if (Count < pivots.Length)
+            {
+                byte sc = inv11[v[j]];
+                int dst = Count * width;
+                for (int c = 0; c < width; c++)
+                    rows[dst + c] = mod11[v[c] * sc];
+                pivots[Count] = j;
+            }
+            return ++Count;
+        }
         return Count;
     }
 }

@@ -41,6 +41,7 @@ internal static partial class RankGpu
                 return 0;
 
             long collectStart = Phases.Mark();
+            double commitBefore = PrimeCommitMs;
             long liftsBefore = Lifts;
             int verifiedBefore = CountEligibleVerifiedWorkerProofs(ceiling);
             try
@@ -56,8 +57,9 @@ internal static partial class RankGpu
             finally
             {
                 double collectMs = Stopwatch.GetElapsedTime(collectStart).TotalMilliseconds;
+                double innerCommitMs = PrimeCommitMs - commitBefore;
                 Wall[PrimeEngine] += collectMs;
-                Phases.Add(PrimeEngine, Phases.Commit, collectStart);
+                Phases.Add(PrimeEngine, Phases.Commit, Math.Max(0, collectMs - innerCommitMs));
                 FlushPendingPrimeReward();
             }
         }

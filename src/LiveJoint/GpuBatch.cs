@@ -35,26 +35,29 @@ internal static partial class RankGpu
 
     private static readonly ConcurrentQueue<JointHostBuffers> asyncJointBuffers = new();
 
-    internal sealed class JointAsyncPending(int systemCount, float batchMs)
+    internal sealed class JointAsyncPending(int systemCount, float batchMs, (int[] X, int Errors, float Ms)[]? results = null)
     {
         internal readonly float BatchMs = batchMs;
-        internal readonly (int[] X, int Errors, float Ms)[] Results = new (int[] X, int Errors, float Ms)[systemCount];
+        internal readonly (int[] X, int Errors, float Ms)[] Results = results ?? new (int[] X, int Errors, float Ms)[systemCount];
         internal double ProcessMs;
         internal Task Work = Task.CompletedTask;
     }
 
-    internal static unsafe JointAsyncPending LaunchJointBatchAsync(JointPrepared[] systems, int engineForPhases, Action? beforeLaunch = null)
+    internal static unsafe JointAsyncPending LaunchJointBatchAsync(JointPrepared[] systems, int engineForPhases,
+        Action? beforeLaunch = null, (int[] X, int Errors, float Ms)[]? callerResults = null)
     {
+        if (callerResults != null)
+            ArgumentOutOfRangeException.ThrowIfLessThan(callerResults.Length, systems.Length, nameof(callerResults));
         Span<int> active = systems.Length <= 64 ? stackalloc int[systems.Length] : new int[systems.Length];
         int m = 0;
         int totalOff = 0, totalTerms = 0, totalRhs = 0, topScoresLen = 0, topDeltaLen = 0;
-        var emptyCheckResults = new (int[] X, int Errors, float Ms)[systems.Length];
+        var targetResults = callerResults ?? new (int[] X, int Errors, float Ms)[systems.Length];
         for (int s = 0; s < systems.Length; s++)
         {
             var sys = systems[s];
             if (sys.PackedTerms.IsEmpty)
             {
-                emptyCheckResults[s] = (sys.X, sys.Rhs.Count(v => v != 0), 0);
+                targetResults[s] = (sys.X, sys.Rhs.Count(v => v != 0), 0);
                 continue;
             }
             active[m++] = s;
@@ -66,11 +69,7 @@ internal static partial class RankGpu
             topDeltaLen += sys.Cols * keep;
         }
         if (m == 0)
-        {
-            var trivial = new JointAsyncPending(systems.Length, 0);
-            emptyCheckResults.CopyTo(trivial.Results, 0);
-            return trivial;
-        }
+            return new JointAsyncPending(systems.Length, 0, targetResults);
 
         long packStart = Phases.Mark();
         if (!asyncJointBuffers.TryDequeue(out var buf))
@@ -140,8 +139,7 @@ internal static partial class RankGpu
             }
             Phases.Add(engineForPhases, Phases.Gpu, gpuStart);
 
-            var pending = new JointAsyncPending(systems.Length, batchMs);
-            emptyCheckResults.CopyTo(pending.Results, 0);
+            var pending = new JointAsyncPending(systems.Length, batchMs, targetResults);
             int[] activeArr = active[..m].ToArray();
             float perMs = batchMs / m;
             long queued = Phases.Mark();

@@ -4,11 +4,13 @@ internal static partial class RankGpu
     {
         // Only the offline paired replay supplies a trace. Normal search never
         // allocates an offer list or runs the incumbent through a second time.
-        internal sealed class ShortlistTrace(bool useAlternate)
+        internal sealed class ShortlistTrace(bool useAlternate, bool requireLiveSwitch = false)
         {
             internal readonly bool UseAlternate = useAlternate;
+            internal readonly bool RequireLiveSwitch = requireLiveSwitch;
             internal NonlinearScore Incumbent;
             internal NonlinearScore? Alternate;
+            internal bool LiveSwitched;
             internal string PreparedOffer = "unchanged";
             internal readonly List<string> PassOffers = [];
 
@@ -82,7 +84,7 @@ internal static partial class RankGpu
                             var a = original.Progress[0].Shortlist!;
                             var b = state.Shortlist!;
                             if (!original.Progress[0].MultiNonlinearApplied || a.Incumbent != b.Incumbent ||
-                                a.Alternate != b.Alternate || b.Alternate == null)
+                                a.Alternate != b.Alternate || b.Alternate == null || !a.LiveSwitched || !b.LiveSwitched)
                                 throw new InvalidDataException("Shortlist finalists changed on paired replay.");
                             yield return new(job.ParentRank, job.P, job.PrimeLane.Origin, job.Seed, k, job.CutTurn,
                                 job.Parent.Errors, Execute(original, runCuda), Execute(selected, runCuda));
@@ -102,7 +104,7 @@ internal static partial class RankGpu
             {
                 var lane = sourceLane.CloneForReplay();
                 job = job with { PrimeLane = lane };
-                var state = new JointProgress { Shortlist = new(useAlternate) };
+                var state = new JointProgress { Shortlist = new(useAlternate, requireLiveSwitch: true) };
                 state.Alive = TryPrepareJointJob(job, k, ref state, out var window);
                 return new(46, 1, [job], [state], [window], [0], []);
             }
@@ -116,14 +118,11 @@ internal static partial class RankGpu
                 if (!state.Alive || !window.Perturbed || state.BlockRecruitMode)
                     throw new InvalidDataException("Invalid nonlinear replay window.");
                 var worker = new LiveDefect();
-                window.Residual = new(window.P);
-                state.BeforeCudaErrors = CountJointErrors(window.X, window.P, window.Residual);
-                state.PrecomputedBeforeCudaErrors = true;
+                InitializePreparedWindow(ref window, ref state);
                 int[]? hit = null;
                 if (runCuda)
                 {
-                    var pass = PrepareJoint(window.X, window.P, window.Starts, window.Axes, null, window.Rng.Next(),
-                        Trials, blocks: window.Blocks, accept: window.Accept, residual: window.Residual);
+                    var pass = PrepareInitialJointPass(ref window, Trials);
                     hit = worker.CommitAndExecuteJointBatch(batch with { Pass0Preps = [pass] }, Trials).Hit;
                 }
                 else

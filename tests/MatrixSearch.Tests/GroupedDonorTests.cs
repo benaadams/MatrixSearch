@@ -54,6 +54,12 @@ public sealed class GroupedDonorTests
             ulong nine = LiveState.FindDonorGroup(x, P, residual, sub, seed + 4 * 42);
             Assert.NotEqual(0UL, nine & (1UL << anchor));
             CheckProjectedRanks(x, nine, sub.WorstBlock, 9);
+
+            ulong wide = LiveState.FindDonorGroup(x, P, residual, sub, seed + 6 * 42);
+            Assert.NotEqual(0UL, wide & (1UL << anchor));
+            int wideCount = System.Numerics.BitOperations.PopCount(wide);
+            Assert.True(wideCount is 10 or 12);
+            CheckProjectedRanks(x, wide, sub.WorstBlock, wideCount, maxRankOverride: 6);
         }
     }
 
@@ -128,13 +134,15 @@ public sealed class GroupedDonorTests
 
     // Recompute on the original parent with scalar elimination, independently
     // of the incremental byte bases used by the window selector.
-    private static void CheckProjectedRanks(int[] x, ulong donors, int block, int count = 8)
+    private static void CheckProjectedRanks(int[] x, ulong donors, int block, int count = 8, int? maxRankOverride = null)
     {
         int[] ids = Enumerable.Range(0, 46).Where(t => (donors & (1UL << t)) != 0).ToArray();
         Assert.Equal(count, ids.Length);
         int[] ranks = [Rank(0), Rank(1), Rank(2)];
+        int minAllowed = maxRankOverride.HasValue ? 3 : 4;
+        int maxAllowed = maxRankOverride ?? (4 + count - 7);
         foreach (int r in ranks)
-            Assert.InRange(r, 4, 4 + count - 7);
+            Assert.InRange(r, minAllowed, maxAllowed);
         if (count == 9)
         {
             foreach (int omitted in ids)

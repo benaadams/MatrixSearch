@@ -71,7 +71,12 @@ internal static partial class RankGpu
             state.BlockRecruitUnapplied = unapplied;
             int p = job.P;
             int[] starts = Array.ConvertAll(slots, static t => t * Width);
-            var locks = RecruitmentLocks(x, p, slots, mask, targets, protectedBlocks);
+            var exactTargetList = new List<int>(targets.Length);
+            for (int i = 0; i < targets.Length; i++)
+                if (LiveState.BlocksAreExact(x, p, [targets[i]]))
+                    exactTargetList.Add(targets[i]);
+            int[] exactTargets = [.. exactTargetList];
+            var locks = RecruitmentLocks(slots, mask, exactTargets, protectedBlocks);
             var axes = LiveState.SelectBlockAwareJointAxes(x, p, slots, locks, rng);
             var basis = unapplied ? LiveState.InvertFrame48(lane.BasisInv, p) : lane.BasisInv;
             bool guardRanks = mask == 0;
@@ -83,6 +88,8 @@ internal static partial class RankGpu
             bool Accept(int[] cand)
             {
                 if (!TargetsPass(cand, p, targets, requireSpan))
+                    return false;
+                if (exactTargets.Length > 0 && !LiveState.BlocksAreExact(cand, p, exactTargets))
                     return false;
                 if (protectedBlocks.Length > 0 && !LiveState.BlocksAreExact(cand, p, protectedBlocks))
                     return false;
@@ -103,17 +110,10 @@ internal static partial class RankGpu
         // Protected exact coordinates stay locked on the entire window. Team
         // products additionally lock the coordinates of each exact recruitment
         // target, while non-exact targets stay editable under Accept's span/activity guard.
-        private static int[]?[][]? RecruitmentLocks(int[] x, int p, int[] slots, ulong mask,
-            int[] targets, int[] protectedBlocks)
+        private static int[]?[][]? RecruitmentLocks(int[] slots, ulong mask,
+            ReadOnlySpan<int> exactTargets, int[] protectedBlocks)
         {
-            Span<int> exactTargets = stackalloc int[targets.Length];
-            int exactCount = 0;
-            if (mask != 0)
-            {
-                for (int i = 0; i < targets.Length; i++)
-                    if (LiveState.BlocksAreExact(x, p, [targets[i]]))
-                        exactTargets[exactCount++] = targets[i];
-            }
+            int exactCount = (mask != 0) ? exactTargets.Length : 0;
             if (exactCount == 0 && protectedBlocks.Length == 0)
                 return null;
 

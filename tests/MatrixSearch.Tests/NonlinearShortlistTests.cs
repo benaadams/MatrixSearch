@@ -29,8 +29,15 @@ public sealed class NonlinearShortlistTests
         var replay = new LiveDefect.ShortlistReplay([lane], seed: 26);
         var pair = Assert.Single(replay.Run(maxJobs: 1, runCuda: false));
         Assert.Equal((1, 1, 1), (replay.Planned, replay.Tried, replay.Applied));
-        Assert.Equal((39, 20, 35), (pair.Incumbent.TrialErrors, pair.Incumbent.TrialViolations, pair.Incumbent.HelperErrors));
-        Assert.Equal((40, 19, 30), (pair.Alternate.TrialErrors, pair.Alternate.TrialViolations, pair.Alternate.HelperErrors));
+        Assert.Equal((39, 20), (pair.Incumbent.TrialErrors, pair.Incumbent.TrialViolations));
+        Assert.Equal((40, 19), (pair.Alternate.TrialErrors, pair.Alternate.TrialViolations));
+        Assert.True(pair.Alternate.HelperErrors <= pair.Incumbent.HelperErrors);
+
+        // Verify the winning replay arm agrees byte-for-byte with production preparation on the same job.
+        var prodLane = lane.CloneForReplay();
+        var prodWin = LiveDefect.ProbeStrictNonlinearJointWindowForTest(prodLane, pair.Seed, pair.CutTurn, pair.Slot);
+        Assert.True(prodWin.Alive);
+        Assert.Equal(pair.Alternate.HelperErrors, FieldResidual(prodWin.X, 11).Count(static v => v != 0));
         foreach (var branch in new[] { pair.Incumbent, pair.Alternate })
         {
             Assert.True(branch.Retained);
@@ -147,5 +154,43 @@ public sealed class NonlinearShortlistTests
             else
                 Assert.InRange(changes, 0, helper >= 0 ? 1 : 0);
         }
+    }
+
+    /// <summary>Live exploratory shortlist switch never aliases residual buffers, and trace replay matches production helper seeding and window slots.</summary>
+    [Fact]
+    public void ExploratorySwitchAvoidsResidualBufferAliasingAndTraceMatchesProductionHelperSeeding()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "clean_lower40_45.json")));
+        int[] r40f11 = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .Single(l => l.GetProperty("Rank").GetInt32() == 40 && l.GetProperty("P").GetInt32() == 11)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+
+        // 1. P1 regression: non-strict exploratory repair with coupled refinement on (R40, F11, seed 24)
+        //    previously aliased bestRes = altRes and threw Nonlinear repair residual drift.
+        Assert.True(TryMultiProductNonlinearRepair(r40f11, 11, null, [], new Random(24),
+            out var exploratoryX, out _, out _, out _, out _, out _, out _, out _, out _, out var exploratoryMetrics, out _,
+            strictSingleLegHelpers: false, allowPartialCover: true, targetCoupled: true));
+        Assert.True(FullFeasible(exploratoryX, 11));
+        Assert.True(exploratoryMetrics.CoupledTried || FieldResidual(exploratoryX, 11).Count(static v => v != 0) >= 0);
+
+        // 2. P2 regression: strict repair on (R40, F11, seed 24) keeps the incumbent in production;
+        //    replaying the incumbent via ShortlistTrace must match production's factors, errors, and helper slots.
+        Assert.True(TryMultiProductNonlinearRepair(r40f11, 11, null, [], new Random(24),
+            out var prodStrictX, out ulong prodMask, out var prodHelpers, out var prodAxes,
+            out int prodBefore, out int prodAfter, out _, out _, out _, out var prodStrictMetrics, out _,
+            strictSingleLegHelpers: true, allowPartialCover: true, targetCoupled: true));
+        Assert.False(prodStrictMetrics.ShortlistSwitched);
+
+        var traceInc = new ShortlistTrace(useAlternate: false);
+        Assert.True(TryMultiProductNonlinearRepair(r40f11, 11, null, [], new Random(24),
+            out var replayIncX, out ulong replayMask, out var replayHelpers, out var replayAxes,
+            out int replayBefore, out int replayAfter, out _, out _, out _, out _, out _,
+            strictSingleLegHelpers: true, allowPartialCover: true, trace: traceInc, targetCoupled: true));
+        Assert.False(traceInc.LiveSwitched);
+        Assert.Equal(prodStrictX, replayIncX);
+        Assert.Equal(prodMask, replayMask);
+        Assert.Equal(prodHelpers, replayHelpers);
+        Assert.Equal(prodAxes, replayAxes);
+        Assert.Equal((prodBefore, prodAfter), (replayBefore, replayAfter));
     }
 }

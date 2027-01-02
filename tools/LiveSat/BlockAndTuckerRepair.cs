@@ -550,10 +550,10 @@ internal static partial class LiveRepair
         return minSum;
     }
 
-    // Select an admissible <= 13-product grouped window (active local products + projected-rank-screened
-    // donors, enforcing the 9-donor single-leg drop screen at rank 46 with 4 active products) when all
-    // residual errors sit inside one deficient <2, 2, 2> block with zero two-leg donors, enabling exact
-    // 3-leg Tucker-subspace CP-SAT solving directly on the certified >= 13-product subproblem.
+    // Select a compound/Koszul-screened grouped window (active local products + projected-rank-screened
+    // donors, enforcing the 9-donor single-leg drop screen at width 13 and escalating to 10..12 donors
+    // with projected off-block ranks <= 6 when every <= 13-product grouped window is algebraically dead)
+    // when all residual errors sit inside one deficient <2, 2, 2> block with zero two-leg donors.
     internal static bool TrySelectIsolatedGroupedTerms(int[] x, int[] residual, int p, int seed, out int[] termOffsets)
     {
         termOffsets = [];
@@ -718,11 +718,66 @@ internal static partial class LiveRepair
             return 0;
         }
 
+        bool TryAcceptDonors(ulong donors, int maxTotal, out int[] acceptedOffsets)
+        {
+            acceptedOffsets = [];
+            if (donors == 0)
+                return false;
+            ulong window = scan.WorstActive | donors;
+            int total = BitOperations.PopCount(window);
+            if (total > maxTotal)
+                return false;
+            int[] candidate = new int[total];
+            int idx = 0;
+            for (ulong bits = window; bits != 0; bits &= bits - 1)
+                candidate[idx++] = 48 * BitOperations.TrailingZeroCount(bits);
+            if (IsWindowCompoundDead(x, residual, p, candidate, seed))
+                return false;
+            acceptedOffsets = candidate;
+            return true;
+        }
+
+        ulong GrowGroup(ulong group, int targetDonors, int maxProjRank)
+        {
+            while (BitOperations.PopCount(group) < targetDonors)
+            {
+                ulong best = 0;
+                int bestSum = int.MaxValue;
+                for (ulong bits = pool & ~group; bits != 0; bits &= bits - 1)
+                {
+                    int t = BitOperations.TrailingZeroCount(bits);
+                    ulong cand = group | (1UL << t);
+                    int r0 = ProjectedRank(cand, 0);
+                    if (r0 > maxProjRank)
+                        continue;
+                    int r1 = ProjectedRank(cand, 1);
+                    if (r1 > maxProjRank)
+                        continue;
+                    int r2 = ProjectedRank(cand, 2);
+                    if (r2 > maxProjRank)
+                        continue;
+                    int sum = r0 + r1 + r2;
+                    if (sum < bestSum)
+                    {
+                        bestSum = sum;
+                        best = 0;
+                    }
+                    if (sum == bestSum)
+                        best |= 1UL << t;
+                }
+                if (best == 0)
+                    return 0;
+                group |= 1UL << PickBit(best);
+            }
+            return group;
+        }
+
         int first = PickBit(pool);
         ulong remPool = pool ^ (1UL << first);
-        ulong chosenDonors = 0;
         bool needNine = scan.MinActive == 4 && n == 46;
-        for (int cap = needNine ? 3 : 1; cap <= 3 && chosenDonors == 0; cap++)
+        ulong team1 = 0, team2 = 0;
+        int secondAnchor = -1;
+        for (int cap = needNine ? 3 : 1; cap <= 3; cap++)
         {
             int d = 7 - scan.MinActive + cap;
             if (scan.MinActive + d > 13)
@@ -731,45 +786,83 @@ internal static partial class LiveRepair
             ulong g1 = ExtendGroup(first, remPool, d, cap, 0, 0, 0);
             if (g1 == 0)
                 continue;
-            if (!needNine)
+            if (!needNine && TryAcceptDonors(g1, 13, out termOffsets))
+                return true;
+            if (d == 6)
             {
-                chosenDonors = g1;
-                break;
-            }
-            if (d == 6 && BitOperations.PopCount(pool & ~g1) >= 6)
-            {
-                ulong rem2 = pool & ~g1;
-                int secondAnchor = PickBit(rem2);
-                ulong g2 = ExtendGroup(secondAnchor, rem2 ^ (1UL << secondAnchor), 6, 3, 0, 0, 0);
-                if (g2 != 0)
+                team1 = g1;
+                if (BitOperations.PopCount(pool & ~g1) >= 6)
                 {
-                    ulong f5 = g1 ^ (1UL << PickBit(g1 ^ (1UL << first)));
-                    ulong s5 = g2 ^ (1UL << PickBit(g2 ^ (1UL << secondAnchor)));
-                    for (ulong choices = s5 ^ (1UL << secondAnchor); choices != 0;)
+                    ulong rem2 = pool & ~g1;
+                    secondAnchor = PickBit(rem2);
+                    visitsLeft = 32_768;
+                    team2 = ExtendGroup(secondAnchor, rem2 ^ (1UL << secondAnchor), 6, 3, 0, 0, 0);
+                    if (team2 != 0)
                     {
-                        ulong omit = 1UL << PickBit(choices);
-                        choices ^= omit;
-                        if (PassesNine(f5 | (s5 ^ omit)))
+                        ulong f5 = g1 ^ (1UL << PickBit(g1 ^ (1UL << first)));
+                        ulong s5 = team2 ^ (1UL << PickBit(team2 ^ (1UL << secondAnchor)));
+                        for (ulong choices = s5 ^ (1UL << secondAnchor); choices != 0;)
                         {
-                            chosenDonors = f5 | (s5 ^ omit);
-                            break;
+                            ulong omit = 1UL << PickBit(choices);
+                            choices ^= omit;
+                            ulong cand54 = f5 | (s5 ^ omit);
+                            if (PassesNine(cand54) && TryAcceptDonors(cand54, 13, out termOffsets))
+                                return true;
                         }
                     }
                 }
+                // Probe non-(5+4) nine-donor families (e.g. 5+1+1+1+1 or 4+1+1+1+1+1) when 5+4 is dead.
+                for (int alt = 0; alt < 2; alt++)
+                {
+                    ulong seedBase = g1 ^ (1UL << PickBit(g1 ^ (1UL << first)));
+                    if (alt == 1 && BitOperations.PopCount(seedBase ^ (1UL << first)) > 0)
+                        seedBase ^= 1UL << PickBit(seedBase ^ (1UL << first));
+                    ulong grown9 = GrowGroup(seedBase, 9, 6);
+                    if (grown9 != 0 && PassesNine(grown9) && TryAcceptDonors(grown9, 13, out termOffsets))
+                        return true;
+                }
             }
         }
-        if (chosenDonors == 0)
-            return false;
 
-        ulong window = scan.WorstActive | chosenDonors;
-        int total = BitOperations.PopCount(window);
-        if (total > 13)
-            return false;
-        termOffsets = new int[total];
-        int idx = 0;
-        for (ulong bits = window; bits != 0; bits &= bits - 1)
-            termOffsets[idx++] = 48 * BitOperations.TrailingZeroCount(bits);
-        return true;
+        // When every <= 13-product grouped window is excluded by the compound/Koszul rank cuts
+        // (for instance on the certified 46-product F11 Split parent, where <= 9 donors are
+        // unconditionally dead), escalate to 10..12 donors (14..16 products) with projected
+        // off-block ranks <= 6 so the concise Tucker core remains at most 10 x 10 x 10.
+        if (team1 != 0 && team2 != 0 && secondAnchor >= 0)
+        {
+            for (int trial = 0; trial < 4; trial++)
+            {
+                ulong f5 = team1 ^ (1UL << PickBit(team1 ^ (1UL << first)));
+                ulong s5 = team2 ^ (1UL << PickBit(team2 ^ (1UL << secondAnchor)));
+                if (TryAcceptDonors(f5 | s5, 16, out termOffsets))
+                    return true;
+            }
+            for (int trial = 0; trial < 3; trial++)
+            {
+                ulong drop1 = 1UL << PickBit(team2 ^ (1UL << secondAnchor));
+                ulong remDrop = team2 ^ (1UL << secondAnchor) ^ drop1;
+                if (remDrop == 0)
+                    break;
+                ulong drop2 = 1UL << PickBit(remDrop);
+                if (TryAcceptDonors(team1 | (team2 ^ drop1 ^ drop2), 16, out termOffsets))
+                    return true;
+            }
+            ulong s5Wide = team2 ^ (1UL << PickBit(team2 ^ (1UL << secondAnchor)));
+            if (TryAcceptDonors(team1 | s5Wide, 16, out termOffsets))
+                return true;
+            if (TryAcceptDonors(team1 | team2, 16, out termOffsets))
+                return true;
+        }
+        if (team1 != 0)
+        {
+            for (int targetDonors = 10; targetDonors <= 12; targetDonors++)
+            {
+                ulong grownWide = GrowGroup(team1, targetDonors, 6);
+                if (grownWide != 0 && TryAcceptDonors(grownWide, 16, out termOffsets))
+                    return true;
+            }
+        }
+        return false;
     }
 
     // Exact Tucker subspace compression (16x16x16 -> d0 x d1 x d2, d_a <= k):
@@ -780,7 +873,7 @@ internal static partial class LiveRepair
         int seed, Stopwatch watch, long deadline, int workers)
     {
         int k = termOffsets.Length;
-        if (k is < 2 or > 13 || watch.ElapsedMilliseconds + 25 >= deadline)
+        if (k is < 2 or > 16 || watch.ElapsedMilliseconds + 25 >= deadline)
             return null;
 
         int[] goal = (int[])residual.Clone();
@@ -846,7 +939,8 @@ internal static partial class LiveRepair
         }
 
         int d0 = dims[0], d1 = dims[1], d2 = dims[2];
-        if (d0 * d1 * d2 > 1800)
+        int maxCoreCells = k <= 13 ? 1800 : 1200;
+        if (d0 * d1 * d2 > maxCoreCells)
             return null;
 
         int[] core = new int[d0 * d1 * d2];

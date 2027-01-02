@@ -184,8 +184,15 @@ public sealed class JointProofDurabilityAndDualFrameRepairTests
         }
 
         Assert.Equal(0, state.Allocation.Signal[7]);
+        double phaseCommitBefore = Phases.ReadEnginePhaseMsForTest(7, Phases.Commit);
+        double primeCommitBefore = state.PrimeCommitMs;
         double hostMs = state.CollectReadyPrimeForJoint(48);
+        double phaseCommitDelta = Phases.ReadEnginePhaseMsForTest(7, Phases.Commit) - phaseCommitBefore;
+        double innerCommitDelta = state.PrimeCommitMs - primeCommitBefore;
         Assert.True(hostMs >= 0);
+        Assert.True(innerCommitDelta >= 0);
+        // Phases.Commit must record innerCommit + outerOverhead == hostMs once, never hostMs + innerCommit twice.
+        Assert.InRange(phaseCommitDelta, 0, hostMs + 0.05);
         Assert.True(state.Allocation.Signal[7] > 0);
         Assert.Equal(state.Allocation.Signal[7], state.Allocation.LifetimeReward[7]);
 
@@ -195,6 +202,103 @@ public sealed class JointProofDurabilityAndDualFrameRepairTests
         state.EnqueueUncommittedStagedPrimeForTest(1, [(lane, start, startErr)], Task.CompletedTask);
         state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
         Assert.Same(externalWinner, lane.Current);
+    }
+
+    /// <summary>Sibling guard exceptions in FinishJointBatch and async launch failures in CommitAndExecuteJointBatch preserve exact discoveries.</summary>
+    [Fact]
+    public void SiblingFinishFaultAndAsyncLaunchFaultPreserveCompletedExactDiscoveries()
+    {
+        int[] rank48 = LoadRank48Mod(7);
+
+        // 1. Two-window FinishJointBatch fault injection: window 0 finds exact LU closure, window 1's guard throws.
+        using (var luSink = new LiveState())
+        {
+            Assert.ThrowsAny<Exception>(() => luSink.Defect.ProbeFaultedFinishLuRescueForTest(rank48, 7, luSink));
+            var rescuedLu = Assert.Single(luSink.PendingWorkerHits);
+            Assert.Equal(7, rescuedLu.P);
+            Assert.Equal(48 * Width, rescuedLu.Factors.Length);
+            Assert.Equal(0, FieldResidual(rescuedLu.Factors, 7).Count(static v => v != 0));
+        }
+
+        // 2. Overlapped LaunchJointBatchAsync fault injection: slot 0 is a host-only 0-error hit, beforeLaunch throws.
+        using (var asyncSink = new LiveState())
+        {
+            asyncSink.Allocation.Exclude47();
+            asyncSink.Allocation.Credit[7] = 10;
+            int[] start = TraceStart(46, 7, new Random(31), true);
+            int startErr = FieldResidual(start, 7).Count(static v => v != 0);
+            asyncSink.PrimeLanes.Add(new PrimeLane
+            {
+                Rank = 46,
+                P = 7,
+                Origin = "overlap/ready",
+                Best = start,
+                Current = start,
+                Errors = startErr,
+                FeasibleBest = start,
+                FeasibleErrors = startErr,
+            });
+            asyncSink.StagePrimeBatch(slot: 1, rank: 46, seed: 401, batchCount: 1, trials: asyncSink.PrimeTrials, maxDepth: 1);
+            Assert.Single(asyncSink.SimulateZeroDeltaStagedPrimeOutputsForTest(1));
+            Assert.True(asyncSink.CanOverlapJointReplay(default));
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                asyncSink.Defect.ProbeFaultedAsyncLaunchHostHitRescueForTest(rank48, 7, asyncSink));
+            Assert.Contains("Injected async launch failure", ex.Message);
+            var rescuedHost = Assert.Single(asyncSink.PendingWorkerHits);
+            Assert.Equal(7, rescuedHost.P);
+            Assert.Equal(48 * Width, rescuedHost.Factors.Length);
+            Assert.Equal(0, FieldResidual(rescuedHost.Factors, 7).Count(static v => v != 0));
+        }
+    }
+
+    /// <summary>Prepared exact recruitment targets stay protected in Accept across single-block (seed 37) and multi-block (seed 541) windows.</summary>
+    [Theory]
+    [InlineData(37, false)]
+    [InlineData(541, true)]
+    public void RecruitmentAcceptRejectsEditsBreakingPreparedExactPrimaryTarget(int seed, bool multiBlock)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "nonlinear-controls.json")));
+        int[] split46 = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .Single(l => l.GetProperty("Rank").GetInt32() == 46 && l.GetProperty("P").GetInt32() == 11)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        var lane = new PrimeLane
+        {
+            Rank = 46,
+            P = 11,
+            Origin = "orbit/Split",
+            FeasibleBest = split46,
+            FeasibleErrors = 8,
+            FeasibleDeficientBlocks = 1,
+        };
+
+        var win = LiveDefect.ProbeRecruitWindowForTest(lane, seed, cutTurn: 0, multiBlock: multiBlock);
+        Assert.True(BlocksAreExact(win.X, 11, [169]));
+        Assert.NotNull(win.Accept);
+        Assert.True(win.Accept!(win.X));
+
+        // Perturb an unlocked window slot so that it activates all three legs of primary block 169,
+        // breaking block 169's exactness while preserving FullFeasible and local >= 7 activity / 4D spans.
+        var coords169 = BlockCoords216[169];
+        bool testedBreak = false;
+        for (int si = 0; si < win.Starts.Length && !testedBreak; si++)
+        {
+            int baseOff = win.Starts[si];
+            int[] broken = win.X.ToArray();
+            for (int a = 0; a < 3; a++)
+            {
+                int pos = baseOff + 16 * a + coords169[a][0];
+                if (broken[pos] == 0)
+                    broken[pos] = 1;
+                else
+                    broken[pos] = broken[pos] % 10 + 1;
+            }
+            if (BlocksAreExact(broken, 11, [169]) || !FullFeasible(broken, 11))
+                continue;
+            testedBreak = true;
+            Assert.False(win.Accept(broken));
+        }
+        Assert.True(testedBreak);
     }
 
     /// <summary>Locked-column no-op ties skip Accept during changed-tie search and Compute preserves cached Pass-0 RHS bytes.</summary>

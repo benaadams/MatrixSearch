@@ -48,6 +48,12 @@ internal static class Phases
         }
     }
 
+    internal static double ReadEnginePhaseMsForTest(int engine, int phase)
+    {
+        lock (gate)
+            return ms[engine * Count + phase];
+    }
+
     // Named timers answer finer questions; each is reported once per run.
     private static readonly SortedDictionary<string, (double Ms, long Count)> named = new();
 

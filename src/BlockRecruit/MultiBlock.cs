@@ -79,7 +79,7 @@ internal static partial class RankGpu
                 return false;
 
             if ((seed & 1) != 0 && !spansPass &&
-                TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, targets, exactTouch, rng, strassenMode: true,
+                TryRecruitGroupedWindow(baseX, p, baseRes, sub, seed, targets, kept, exactTouch, rng, strassenMode: true,
                     out workX, out recruitedMask, out windowIds))
             {
                 targetBlocks = targets;
