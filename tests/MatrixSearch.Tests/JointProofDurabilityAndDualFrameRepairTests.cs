@@ -364,6 +364,74 @@ public sealed class JointProofDurabilityAndDualFrameRepairTests
         Assert.False(lane.SeenRecentWindow(0x99999UL));
     }
 
+    /// <summary>Staged exact Joint batches survive shutdown drain, Freeze, discarded incompatible consumption, normal consumption, and launch faults with deduplicated raw hits.</summary>
+    [Fact]
+    public void StagedExactJointBatchSurvivesShutdownDrainDiscardedBatchAndDeduplicatesRawHits()
+    {
+        int[] rank48 = LoadRank48Mod(7);
+        int[] nonExact48 = rank48.ToArray();
+        int nz = Array.FindIndex(nonExact48, static v => v != 0);
+        nonExact48[nz] = nonExact48[nz] % 6 + 1;
+        int parentErr = FieldResidual(nonExact48, 7).Count(static v => v != 0);
+
+        PrimeLane MakeLane() => new()
+        {
+            Rank = 48,
+            P = 7,
+            Origin = "staged/exact48",
+            Best = nonExact48,
+            Current = nonExact48,
+            Errors = parentErr,
+            FeasibleBest = nonExact48,
+            FeasibleErrors = parentErr,
+        };
+
+        // 1. Shutdown Drain() with eligible lift ceiling recovers the staged exact rank-48 identity.
+        using (var drainState = new LiveState { liveLiftCeiling = 50 })
+        {
+            drainState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 701, MakeLane(), rank48, 0, false, true, Task.CompletedTask);
+            var proofs = drainState.Drain([], [], 0);
+            var proof = Assert.Single(proofs);
+            Assert.Equal(48 * Width, proof.Length);
+            Assert.True(Exact(proof));
+        }
+
+        // 2. Freeze() harvests staged exact discoveries into PendingWorkerHits before serialization.
+        using (var freezeState = new LiveState { liveLiftCeiling = 50 })
+        {
+            freezeState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 702, MakeLane(), rank48, 0, false, true, Task.CompletedTask);
+            using var frozen = freezeState.Freeze();
+            var hit = Assert.Single(frozen.PendingWorkerHits);
+            Assert.Equal(7, hit.P);
+            Assert.Equal(48 * Width, hit.Factors.Length);
+        }
+
+        // 3. Discarded incompatible staged batch (stagedTrials: 16 vs requested trials: 32) preserves the exact hit.
+        using (var discardState = new LiveState { liveLiftCeiling = 50 })
+        {
+            discardState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 703, MakeLane(), rank48, 0, false, true, Task.CompletedTask, stagedTrials: 16);
+            discardState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 704, MakeLane(), nonExact48, 0, false, true, Task.CompletedTask, stagedTrials: 32);
+            _ = discardState.Defect.ConsumeOrRunJointBatch(0, 46, 705, batchSize: 1, trials: 32, hitSink: discardState);
+            var hit = Assert.Single(discardState.PendingWorkerHits);
+            Assert.Equal(7, hit.P);
+            Assert.Equal(48 * Width, hit.Factors.Length);
+        }
+
+        // 4. Normal consumption and injected launch failure each produce exactly 1 deduplicated raw hit (not 2 identical).
+        using (var consumeState = new LiveState { liveLiftCeiling = 50 })
+        {
+            consumeState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 706, MakeLane(), rank48, 0, false, true, Task.CompletedTask, stagedTrials: 16);
+            _ = consumeState.Defect.ConsumeOrRunJointBatch(0, 46, 707, batchSize: 1, trials: 16, hitSink: consumeState);
+            Assert.Single(consumeState.PendingWorkerHits);
+        }
+        using (var faultState = new LiveState { liveLiftCeiling = 50 })
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                faultState.Defect.ProbeFaultedAsyncLaunchHostHitRescueForTest(rank48, 7, faultState));
+            Assert.Single(faultState.PendingWorkerHits);
+        }
+    }
+
     private static int[] LoadRank48Mod(int p)
     {
         using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "fixtures", "rank48.json")));

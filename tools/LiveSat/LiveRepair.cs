@@ -168,17 +168,21 @@ internal static partial class LiveRepair
         int score = FillResidual(current, p, residual);
         bool enforceClean = cleanGuard && score > 0 && p >= 7 && PreservesFourLawAndFeasible(current, p);
         int capacity = WorkerLimit;
-        if (score is > 0 and <= 24 && p >= 3 && budget >= 400 && watch.ElapsedMilliseconds + 250 < budget &&
-            TrySelectIsolatedGroupedTerms(current, residual, p, rng.Next(), out int[] groupedTerms))
+        if (score is > 0 and <= 24 && p >= 3 && budget >= 400 && watch.ElapsedMilliseconds + 250 < budget)
         {
-            int tuckerWorkers = Math.Min(capacity, budget >= 900 ? 4 : 2);
-            long groupedLimit = Math.Min(budget, watch.ElapsedMilliseconds + Math.Min(650, budget / 3));
-            var groupedExact = SolveTuckerCompressed(current, residual, p, groupedTerms, rng.Next(), watch, groupedLimit, tuckerWorkers);
-            if (groupedExact != null)
+            int groupedSeed = rng.Next();
+            if (TrySelectIsolatedGroupedTerms(current, residual, p, groupedSeed, out int[] groupedTerms))
             {
-                if (Audit.Check("live", groupedExact, p) != 0)
-                    throw new InvalidDataException("Invalid grouped Tucker CP-SAT assignment");
-                return groupedExact;
+                int tuckerWorkers = Math.Min(capacity, budget >= 900 ? 4 : 2);
+                long groupedLimit = Math.Min(budget, watch.ElapsedMilliseconds + Math.Min(650, budget / 3));
+                var groupedExact = SolveTuckerCompressed(current, residual, p, groupedTerms, groupedSeed, watch,
+                    groupedLimit, tuckerWorkers, out _, skipCompoundScreen: true);
+                if (groupedExact != null)
+                {
+                    if (Audit.Check("live", groupedExact, p) != 0)
+                        throw new InvalidDataException("Invalid grouped Tucker CP-SAT assignment");
+                    return groupedExact;
+                }
             }
         }
         if (blockExplore && score > 0 && p >= 3 && watch.ElapsedMilliseconds + 50 < budget)

@@ -241,7 +241,7 @@ for (int i = 0; i < 16; i++)
 var ext3 = BuildExteriorBlocks(3, 1);
 var ext5 = BuildExteriorBlocks(5, 2);
 
-int fiveFourTotal = 0, fiveFourVand3 = 0, fiveFourVand5 = 0;
+int fiveFourTotal = 0, fiveFourDropFail = 0, fiveFourDropFree = 0, fiveFourVand3 = 0, fiveFourVand5 = 0;
 for (int i = 0; i < teams.Count; i++)
 {
     int[] ti = Products(teams[i]);
@@ -258,6 +258,10 @@ for (int i = 0; i < teams.Count; i++)
                 {
                     ulong group = f5 | (teams[j] ^ (1UL << tj[o2a]) ^ (1UL << tj[o2b]));
                     fiveFourTotal++;
+                    if (PassesNineDropFree(group, outsideBytes, inv11, mod11))
+                        fiveFourDropFree++;
+                    else
+                        fiveFourDropFail++;
                     var (d0, d1, d2, core) = BuildConciseCore(activeMask | group, parentResidual, legs, inv11, mod11);
                     if (ExceedsVandermondeKoszul(core, d0, d1, d2, 13, 3, 2, ext3, 3, inv11, mod11))
                         fiveFourVand3++;
@@ -269,8 +273,68 @@ for (int i = 0; i < teams.Count; i++)
         }
     }
 }
-Check(fiveFourTotal == 3780 && fiveFourVand3 == 3763 && fiveFourVand5 == 17, "five-plus-four Koszul exclusion");
-Console.WriteLine($"All {fiveFourTotal:N0} two-team (5+4) nine-donor sets excluded at k=13 ({fiveFourVand3:N0} by 3-slice Koszul, {fiveFourVand5} by 5-slice Koszul).");
+Check(fiveFourTotal == 3780 && fiveFourDropFail == 1008 && fiveFourDropFree == 2772 &&
+    fiveFourVand3 == 3763 && fiveFourVand5 == 17, "five-plus-four Koszul exclusion");
+Console.WriteLine($"All {fiveFourTotal:N0} two-team (5+4) nine-donor sets ({fiveFourDropFail:N0} drop-reducible, {fiveFourDropFree:N0} drop-free) excluded at k=13 ({fiveFourVand3:N0} by 3-slice Koszul, {fiveFourVand5} by 5-slice Koszul).");
+
+int fiveFiveTotal = 0, fiveFiveFail = 0, sixFourTotal = 0, sixFourFail = 0, sixFiveTotal = 0, sixFiveFail = 0, sixSixTotal = 0, sixSixFail = 0;
+for (int i = 0; i < teams.Count; i++)
+{
+    int[] ti = Products(teams[i]);
+    for (int j = 0; j < teams.Count; j++)
+    {
+        if (j == i)
+            continue;
+        int[] tj = Products(teams[j]);
+        if (i < j)
+        {
+            sixSixTotal++;
+            var (d0, d1, d2, core66) = BuildConciseCore(activeMask | teams[i] | teams[j], parentResidual, legs, inv11, mod11);
+            Check(d0 <= 10 && d1 <= 10 && d2 <= 10, "6+6 core dimension");
+            if (ExceedsVandermondeKoszul(core66, d0, d1, d2, 16, 3, 2, ext3, 3, inv11, mod11) ||
+                ExceedsVandermondeKoszul(core66, d0, d1, d2, 16, 5, 6, ext5, 10, inv11, mod11))
+                sixSixFail++;
+
+            for (int o1 = 0; o1 < 6; o1++)
+                for (int o2 = 0; o2 < 6; o2++)
+                {
+                    fiveFiveTotal++;
+                    ulong g55 = (teams[i] ^ (1UL << ti[o1])) | (teams[j] ^ (1UL << tj[o2]));
+                    var (a0, a1, a2, core55) = BuildConciseCore(activeMask | g55, parentResidual, legs, inv11, mod11);
+                    Check(a0 <= 10 && a1 <= 10 && a2 <= 10, "5+5 core dimension");
+                    if (ExceedsVandermondeKoszul(core55, a0, a1, a2, 14, 3, 2, ext3, 3, inv11, mod11) ||
+                        ExceedsVandermondeKoszul(core55, a0, a1, a2, 14, 5, 6, ext5, 10, inv11, mod11))
+                        fiveFiveFail++;
+                }
+        }
+        for (int o2 = 0; o2 < 6; o2++)
+        {
+            sixFiveTotal++;
+            ulong g65 = teams[i] | (teams[j] ^ (1UL << tj[o2]));
+            var (b0, b1, b2, core65) = BuildConciseCore(activeMask | g65, parentResidual, legs, inv11, mod11);
+            Check(b0 <= 10 && b1 <= 10 && b2 <= 10, "6+5 core dimension");
+            if (ExceedsVandermondeKoszul(core65, b0, b1, b2, 15, 3, 2, ext3, 3, inv11, mod11) ||
+                ExceedsVandermondeKoszul(core65, b0, b1, b2, 15, 5, 6, ext5, 10, inv11, mod11))
+                sixFiveFail++;
+        }
+        for (int o2a = 0; o2a < 6; o2a++)
+            for (int o2b = o2a + 1; o2b < 6; o2b++)
+            {
+                sixFourTotal++;
+                ulong g64 = teams[i] | (teams[j] ^ (1UL << tj[o2a]) ^ (1UL << tj[o2b]));
+                var (c0, c1, c2, core64) = BuildConciseCore(activeMask | g64, parentResidual, legs, inv11, mod11);
+                Check(c0 <= 10 && c1 <= 10 && c2 <= 10, "6+4 core dimension");
+                if (ExceedsVandermondeKoszul(core64, c0, c1, c2, 14, 3, 2, ext3, 3, inv11, mod11) ||
+                    ExceedsVandermondeKoszul(core64, c0, c1, c2, 14, 5, 6, ext5, 10, inv11, mod11))
+                    sixFourFail++;
+            }
+    }
+}
+Check(fiveFiveTotal == 756 && fiveFiveFail == 315 &&
+    sixFourTotal == 630 && sixFourFail == 312 &&
+    sixFiveTotal == 252 && sixFiveFail == 0 &&
+    sixSixTotal == 21 && sixSixFail == 0, "wider two-team Koszul counts");
+Console.WriteLine($"Wider two-team Vandermonde m in {{3,5}} counts: 5+5 {fiveFiveTotal - fiveFiveFail}/{fiveFiveTotal} survive ({fiveFiveFail} fail), 6+4 {sixFourTotal - sixFourFail}/{sixFourTotal} survive ({sixFourFail} fail), 6+5 {sixFiveTotal - sixFiveFail}/{sixFiveTotal} survive, 6+6 {sixSixTotal - sixSixFail}/{sixSixTotal} survive.");
 
 var topPairs = new List<(int K0, int K1)>();
 for (int k0 = 0; k0 <= other.Length - 9; k0++)

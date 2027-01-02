@@ -114,7 +114,7 @@ internal static partial class RankGpu
                 ref readonly var st = ref batch.ActiveStates[k];
                 ref readonly var state = ref batch.Progress[k];
                 int[] compact = CompactJointHit(st, state, imp);
-                hitSink?.QueueWorkerHit(compact, st.P);
+                hitSink?.QueueUniqueWorkerHit(compact, st.P);
                 if (bestLuHit == null || compact.Length < bestLuHit.Length)
                 {
                     bestLuHit = compact;
@@ -183,7 +183,7 @@ internal static partial class RankGpu
                     continue;
                 int k = batch.LiveMap[i];
                 ref readonly var st = ref batch.ActiveStates[k];
-                hitSink.QueueWorkerHit(CompactJointHit(st, batch.Progress[k], imp), st.P);
+                hitSink.QueueUniqueWorkerHit(CompactJointHit(st, batch.Progress[k], imp), st.P);
             }
         }
     }

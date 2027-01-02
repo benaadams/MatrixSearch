@@ -263,8 +263,10 @@ Check(binary, 2, 17, 1200);
         useQuotient: true, remaining: 100, widenWatch, deadline: 150, widenRng);
     Require(lowRem.ScreenCalls == 0, $"Expected 0 screen calls when widening/Tucker cannot run, got {lowRem.ScreenCalls}");
 
-    // 3. Isolated single-block R46 F11 Split parent rejects excluded 13-product (5+4) windows and
-    //    escalates to an admissible 14..16-product grouped Tucker window surviving IsWindowCompoundDead:
+    // 3. Isolated single-block R46 F11 Split parent rejects excluded 13-product (5+4) windows,
+    //    samples diverse width-14 grouped windows without replacement across 200 seeds (including
+    //    request seeds 22 and 97 without second-screen rejection), and enters branching CP-SAT
+    //    search within the production 650 ms / 2-worker budget:
     string splitFixture = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "checks", "nonlinear-controls.json");
     if (File.Exists(splitFixture))
     {
@@ -276,11 +278,36 @@ Check(binary, 2, 17, 1200);
         int[] dead54Offsets = new[] { 0, 1, 2, 3, 4, 6, 8, 10, 12, 22, 29, 40, 41 }.Select(t => 48 * t).ToArray();
         Require(LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, dead54Offsets, 7),
             "Expected 13-product 5+4 Split window to be excluded by exterior-rank screen");
-        Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, 7, out int[] groupedTerms) &&
-            groupedTerms.Length is >= 14 and <= 16 &&
-            new[] { 22 * 48, 29 * 48, 40 * 48, 41 * 48 }.All(groupedTerms.Contains) &&
-            !LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, groupedTerms, 7),
-            "Expected surviving 14..16-product grouped Tucker window containing all four local active products");
+
+        var distinctWindows = new HashSet<string>(200);
+        int width14Count = 0;
+        for (int reqSeed = 0; reqSeed < 200; reqSeed++)
+        {
+            int groupedSeed = new Random(reqSeed).Next();
+            Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, groupedSeed, out int[] groupedTerms) &&
+                groupedTerms.Length is >= 14 and <= 16 &&
+                new[] { 22 * 48, 29 * 48, 40 * 48, 41 * 48 }.All(groupedTerms.Contains) &&
+                !LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, groupedTerms, groupedSeed),
+                $"Expected surviving grouped Tucker window on request seed {reqSeed}");
+            if (groupedTerms.Length == 14)
+                width14Count++;
+            distinctWindows.Add(string.Join(',', groupedTerms));
+        }
+        Require(width14Count == 200, $"Expected 200/200 width-14 selections on Split46, got {width14Count}");
+        Require(distinctWindows.Count >= 140,
+            $"Expected >= 140 distinct width-14 grouped windows across 200 seeds, got {distinctWindows.Count}");
+
+        foreach (int probeSeed in new[] { 0, 1, 2, 3, 22, 97 })
+        {
+            int groupedSeed = probeSeed <= 3 ? probeSeed : new Random(probeSeed).Next();
+            Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, groupedSeed, out int[] terms),
+                $"Expected grouped window for seed {probeSeed}");
+            var tuckerWatch = Stopwatch.StartNew();
+            _ = LiveRepair.SolveTuckerCompressed(split46, splitRes, 11, terms, groupedSeed, tuckerWatch, 650, 2,
+                out var tuckerStats, skipCompoundScreen: false);
+            Require(tuckerStats.EnteredSolver && tuckerStats.TunedPresolve && tuckerStats.Branches > 0 && tuckerStats.SolverWallMs > 0,
+                $"Expected wider Tucker CP-SAT to enter branching search within 650 ms on seed {probeSeed}, got branches={tuckerStats.Branches}, wall={tuckerStats.SolverWallMs:F1} ms");
+        }
     }
 }
 int pid = client.WorkerId;

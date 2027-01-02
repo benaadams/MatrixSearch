@@ -23,20 +23,7 @@ internal static partial class RankGpu
 
             // Pre-persist any exact zero-error prepared candidate before running archive
             // offers so a sibling exception in OfferPreparedCandidates cannot lose it.
-            if (effectiveSink != null)
-            {
-                for (int i = 0; i < liveMap.Length; i++)
-                {
-                    int k = liveMap[i];
-                    ref var st = ref batch.ActiveStates[k];
-                    ref readonly var state = ref batch.Progress[k];
-                    if (state.PrecomputedBeforeCudaErrors && state.BeforeCudaErrors == 0 &&
-                        CountJointErrors(st.X, st.P, st.Residual) == 0)
-                    {
-                        effectiveSink.QueueWorkerHit(CompactJointHit(st, state, st.X), st.P);
-                    }
-                }
-            }
+            PersistExactPreparedCandidates(batch, effectiveSink);
 
             // The first three passes rotate all live windows. Only recruitment
             // gets a fourth pass. Mutate the archive in the original job order.
@@ -126,7 +113,7 @@ internal static partial class RankGpu
                     if (state.FlatDead)
                         JointDeadFlatClosed++;
                     int[] compact = CompactJointHit(st, state, exactX);
-                    effectiveSink?.QueueWorkerHit(compact, st.P);
+                    effectiveSink?.QueueUniqueWorkerHit(compact, st.P);
                     if (bestHit == null || compact.Length < bestHit.Length)
                     {
                         bestHit = compact;
@@ -197,6 +184,27 @@ internal static partial class RankGpu
             return finished;
         }
 
+        private static void PersistExactPreparedCandidates(PreparedJointBatch batch, LiveState? hitSink)
+        {
+            if (hitSink == null)
+                return;
+            var liveMap = batch.LiveMap;
+            for (int i = 0; i < liveMap.Length; i++)
+            {
+                int k = liveMap[i];
+                if ((uint)k >= (uint)batch.ActiveStates.Length || (uint)k >= (uint)batch.Progress.Length)
+                    continue;
+                ref var st = ref batch.ActiveStates[k];
+                ref readonly var state = ref batch.Progress[k];
+                if (!state.Alive || st.X is not { Length: > 0 })
+                    continue;
+                if (state.PrecomputedBeforeCudaErrors && state.BeforeCudaErrors != 0)
+                    continue;
+                if (CountJointErrors(st.X, st.P, st.Residual) == 0)
+                    hitSink.QueueUniqueWorkerHit(CompactJointHit(st, state, st.X), st.P);
+            }
+        }
+
         private static void RescueExactJointSlots((int[] X, int Errors, float Ms)[] results, ReadOnlySpan<int> slots,
             PreparedJointBatch batch, LiveState? owner)
         {
@@ -209,7 +217,7 @@ internal static partial class RankGpu
                     continue;
                 int k = slots[i];
                 ref readonly var st = ref batch.ActiveStates[k];
-                owner.QueueWorkerHit(CompactJointHit(st, batch.Progress[k], x), st.P);
+                owner.QueueUniqueWorkerHit(CompactJointHit(st, batch.Progress[k], x), st.P);
             }
         }
 
@@ -438,7 +446,7 @@ internal static partial class RankGpu
             var prep1 = PrepareJoint(st1.X, p, st1.Starts, st1.Axes, null, 2, trials: 4, residual: st1.Residual);
             var prog = new[]
             {
-                new JointProgress { Alive = true, BeforeCudaErrors = 1, PrecomputedBeforeCudaErrors = true },
+                new JointProgress { Alive = true, BeforeCudaErrors = 0, PrecomputedBeforeCudaErrors = true },
                 new JointProgress { Alive = true, BeforeCudaErrors = err1, PrecomputedBeforeCudaErrors = true },
             };
             var batch = new PreparedJointBatch(46, 2, [job0, job1], prog, [st0, st1], [0, 1], [prep0, prep1], Trials: 4);

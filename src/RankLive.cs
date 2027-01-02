@@ -95,6 +95,17 @@ internal static partial class RankGpu
             PendingWorkerHits.Enqueue(new(p, hit));
         }
 
+        internal void QueueUniqueWorkerHit(int[] factors, int p)
+        {
+            var hit = CompactHit(factors);
+            if (hit.Length == 0 || FieldResidual(hit, p).Any(v => v != 0))
+                throw new InvalidDataException("Bad prime worker endpoint");
+            foreach (var existing in PendingWorkerHits)
+                if (existing.P == p && existing.Factors.AsSpan().SequenceEqual(hit))
+                    return;
+            PendingWorkerHits.Enqueue(new(p, hit));
+        }
+
         internal void QueueVerifiedProof(int[]? proof)
         {
             if (proof == null)
@@ -184,6 +195,10 @@ internal static partial class RankGpu
             // A batch still on the thread pool is committed before anything freezes the state.
             if (finish)
             {
+                if (drainCpu)
+                    DrainStep(this, static s => s.Defect.DrainStagedJoint(s), ref drainExceptions);
+                else
+                    DrainStep(this, static s => s.Defect.PeekExactStagedJoint(s), ref drainExceptions);
                 DrainStep((live: this, ceiling), static s =>
                 {
                     try
@@ -1156,7 +1171,7 @@ internal static partial class RankGpu
             deferCertificateFlush = true;
             try
             {
-                RunDrainStep(() => Defect.DrainStagedJoint(), ref drainErrors);
+                RunDrainStep(() => Defect.DrainStagedJoint(this), ref drainErrors);
                 if (!Skip47)
                 {
                     RunDrainStep(() =>

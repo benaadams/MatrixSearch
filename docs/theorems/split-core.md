@@ -121,7 +121,7 @@ Fix 33 core products and let $S \subset C$ be the nine remaining donors. An exac
 
 1. **Projected rank at least seven.** If some mode unfolding modulo its local 4-dimensional block space has rank at least seven, single-leg retraction onto that local space kills seven replacement terms while ordinary coordinate projections onto the block on the other two modes leave $M$, giving $\mathrm{rank}(Q_S) \ge 7 + 7 = 14$. Across all $\binom{42}{9} = 445{,}891{,}810$ nine-donor subsets, the verifier prunes $445{,}799{,}065$ sets by this bound, leaving $92{,}745$ nine-sets with all three projected off-block ranks at most six.
 2. **Two-leg deletion retraction to eight donors.** Among those $92{,}745$ nine-sets, $82{,}780$ contain at least one donor $t \in S$ whose deletion lowers projected off-block rank on two or more modes. As noted above, the two-leg retraction onto $S \setminus \lbrace t \rbrace$ kills $t$ and at least one replacement product while fixing $Q_{S \setminus \lbrace t \rbrace}$, so the eight-donor corollary implies $\mathrm{rank}(Q_S) \ge 1 + \mathrm{rank}(Q_{S \setminus \lbrace t \rbrace}) \ge 14$.
-3. **Koszul exterior flattenings on the drop-free nine-sets (including all $3{,}780$ two-team $5 + 4$ windows).** For each of the remaining $9{,}965$ drop-free nine-sets, let $C_S \in \mathbb{F}_ {11}^{d_0 \times d_1 \times d_2}$ be the concise Tucker core of $Q_S$, with $d_a \le 4 + 6 = 10$. For any $m = 2q + 1 \le d_a$ and any linear map $\Pi : \mathbb{F}_ {11}^{d_a} \to W = \mathbb{F}_ {11}^m$, the [Koszul exterior flattening](exact-flat-redecomposition-by-kruskal-pencils.md)
+3. **Koszul exterior flattenings on the $9{,}965$ drop-free nine-sets (and directly on all $3{,}780$ two-team $5 + 4$ windows).** Among the $3{,}780$ two-team $5 + 4$ nine-sets, $1{,}008$ fail the drop-free condition (and so are already covered by Step 2), while the remaining $2{,}772$ form part of the $9{,}965$ drop-free nine-sets. For each drop-free nine-set (and directly for every $5 + 4$ nine-set), let $C_S \in \mathbb{F}_ {11}^{d_0 \times d_1 \times d_2}$ be the concise Tucker core of $Q_S$, with $d_a \le 4 + 6 = 10$. For any $m = 2q + 1 \le d_a$ and any linear map $\Pi : \mathbb{F}_ {11}^{d_a} \to W = \mathbb{F}_ {11}^m$, the [Koszul exterior flattening](exact-flat-redecomposition-by-kruskal-pencils.md)
 
 $$
 K_q^{(a)}(\Pi(C_S)) : \Lambda^q W \otimes (\mathbb{F}_ {11}^{d_b})^{\ast} \to \Lambda^{q+1} W \otimes \mathbb{F}_ {11}^{d_c}
@@ -129,13 +129,13 @@ $$
 
 maps every rank-one tensor $w \otimes u \otimes v$ to $(w \wedge -) \otimes (u \otimes v^{\mathsf{T}})$ of matrix rank at most $\binom{2q}{q}$. By subadditivity, $\mathrm{rank}(Q_S) \le 13$ forces $\mathrm{rank}(K_q^{(a)}(\Pi(C_S))) \le \binom{2q}{q} \cdot 13$, namely $26$ at $(m, q) = (3, 1)$ and $78$ at $(m, q) = (5, 2)$. Using the explicit deterministic Vandermonde projection matrices $\Pi = [I_m \mid V_{\mathrm{shift}}]$ with $(V_{\mathrm{shift}})_ {s, r - m} \equiv (1 + ((s + \mathrm{shift}) \bmod 10))^{r - m + 1} \pmod{11}$ for $\mathrm{shift} \in \lbrace 0, 1, 2 \rbrace$:
 
-| Nine-donor family | Tested sets | $m = 3$ $(\mathrm{rk} > 26)$ | $m = 5$ $(\mathrm{rk} > 78)$ | Surviving at $k = 13$ |
-|---|---:|---:|---:|---:|
-| All two-team $5 + 4$ sets (Vandermonde basis) | 3,780 | 3,763 | 17 | 0 |
-| All two-team $5 + 4$ sets (`LiveSat` seed-0 screen) | 3,780 | 3,670 | 110 | 0 |
-| All drop-free nine-sets across $\binom{42}{9}$ (Vandermonde basis) | 9,965 | 9,943 | 22 | 0 |
+| Nine-donor family | Tested sets | Drop-reducible | Drop-free | $m = 3$ $(\mathrm{rk} > 26)$ | $m = 5$ $(\mathrm{rk} > 78)$ | Surviving at $k = 13$ |
+|---|---:|---:|---:|---:|---:|---:|
+| All two-team $5 + 4$ sets (Vandermonde basis) | 3,780 | 1,008 | 2,772 | 3,763 | 17 | 0 |
+| All two-team $5 + 4$ sets (`LiveSat` seed-0 screen) | 3,780 | 1,008 | 2,772 | 3,670 | 110 | 0 |
+| All drop-free nine-sets across $\binom{42}{9}$ (Vandermonde basis) | 9,965 | 0 | 9,965 | 9,943 | 22 | 0 |
 
-Every nine-element subset $S \subset C$ therefore satisfies $\mathrm{rank}(Q_S) \ge 14$, so $33$ retained core products plus $Q_S$ require at least $33 + 14 = 47$ products. This exclusion applies specifically to exact rank-46 decompositions retaining at least 33 fixed core products of this $\mathbb{F}_ {11}$ `orbit/Split` parent; two-team windows of 10 to 12 donors ($14$ to $16$ total slots, such as $5 + 5$, $6 + 4$, $6 + 5$ and $6 + 6$) retain concise Tucker cores of size at most $10 \times 10 \times 10$ and survive these exterior-rank bounds.
+Every nine-element subset $S \subset C$ therefore satisfies $\mathrm{rank}(Q_S) \ge 14$, so $33$ retained core products plus $Q_S$ require at least $33 + 14 = 47$ products. This exclusion applies specifically to exact rank-46 decompositions retaining at least 33 fixed core products of this $\mathbb{F}_ {11}$ `orbit/Split` parent. Wider two-team windows of 10 to 12 donors ($14$ to $16$ total slots) still retain concise Tucker cores of size at most $10 \times 10 \times 10$; under the same Vandermonde $m \in \lbrace 3, 5 \rbrace$ exterior-rank bounds, $441$ of $756$ two-team $5 + 5$ sets and $318$ of $630$ two-team $6 + 4$ sets survive at width $14$ ($315$ and $312$ fail, respectively), while all $252$ two-team $6 + 5$ sets at width $15$ and all $21$ two-team $6 + 6$ sets at width $16$ survive those bounds.
 
 ## Verification
 

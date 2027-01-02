@@ -597,15 +597,22 @@ internal static partial class LiveRepair
         if (pool == 0)
             return false;
 
-        uint draw = (uint)seed;
+        var pickRng = new Random(seed ^ 0x6c8e9cf5);
         int PickBit(ulong mask)
         {
-            uint cnt = (uint)BitOperations.PopCount(mask);
-            uint skip = draw % cnt;
-            draw /= cnt;
+            int cnt = BitOperations.PopCount(mask);
+            int skip = cnt <= 1 ? 0 : pickRng.Next(cnt);
             while (skip-- > 0)
                 mask &= mask - 1;
             return BitOperations.TrailingZeroCount(mask);
+        }
+
+        static int ExtractBits(ulong mask, Span<int> dest)
+        {
+            int count = 0;
+            for (ulong bits = mask; bits != 0; bits &= bits - 1)
+                dest[count++] = BitOperations.TrailingZeroCount(bits);
+            return count;
         }
 
         int ProjectedRank(ulong group, int axis, int omit = -1)
@@ -718,6 +725,7 @@ internal static partial class LiveRepair
             return 0;
         }
 
+        int secondSeed = unchecked(seed ^ (int)0x9e3779b9);
         bool TryAcceptDonors(ulong donors, int maxTotal, out int[] acceptedOffsets)
         {
             acceptedOffsets = [];
@@ -731,7 +739,10 @@ internal static partial class LiveRepair
             int idx = 0;
             for (ulong bits = window; bits != 0; bits &= bits - 1)
                 candidate[idx++] = 48 * BitOperations.TrailingZeroCount(bits);
-            if (IsWindowCompoundDead(x, residual, p, candidate, seed))
+            // Screen against both the shared solver seed and an independent second projection seed
+            // so marginal dead windows do not pass selection only to fail inside the solver.
+            if (IsWindowCompoundDead(x, residual, p, candidate, seed) ||
+                IsWindowCompoundDead(x, residual, p, candidate, secondSeed))
                 return false;
             acceptedOffsets = candidate;
             return true;
@@ -772,11 +783,18 @@ internal static partial class LiveRepair
             return group;
         }
 
-        int first = PickBit(pool);
+        Span<int> poolItems = stackalloc int[BitOperations.PopCount(pool)];
+        Span<int> rem2Items = stackalloc int[64];
+        Span<int> t1Members = stackalloc int[6];
+        Span<int> t2Members = stackalloc int[6];
+        Span<ulong> cands54 = stackalloc ulong[90];
+        Span<int> g1Bits = stackalloc int[6];
+        int poolLen = ExtractBits(pool, poolItems);
+        pickRng.Shuffle(poolItems[..poolLen]);
+        int first = poolItems[0];
         ulong remPool = pool ^ (1UL << first);
         bool needNine = scan.MinActive == 4 && n == 46;
         ulong team1 = 0, team2 = 0;
-        int secondAnchor = -1;
         for (int cap = needNine ? 3 : 1; cap <= 3; cap++)
         {
             int d = 7 - scan.MinActive + cap;
@@ -791,32 +809,49 @@ internal static partial class LiveRepair
             if (d == 6)
             {
                 team1 = g1;
-                if (BitOperations.PopCount(pool & ~g1) >= 6)
+                ulong rem2Mask = pool & ~g1;
+                if (BitOperations.PopCount(rem2Mask) >= 6)
                 {
-                    ulong rem2 = pool & ~g1;
-                    secondAnchor = PickBit(rem2);
-                    visitsLeft = 32_768;
-                    team2 = ExtendGroup(secondAnchor, rem2 ^ (1UL << secondAnchor), 6, 3, 0, 0, 0);
+                    int rem2Len = ExtractBits(rem2Mask, rem2Items);
+                    pickRng.Shuffle(rem2Items[..rem2Len]);
+                    for (int ai = 0; ai < rem2Len && team2 == 0; ai++)
+                    {
+                        int anchor2 = rem2Items[ai];
+                        visitsLeft = 32_768;
+                        team2 = ExtendGroup(anchor2, rem2Mask ^ (1UL << anchor2), 6, 3, 0, 0, 0);
+                    }
                     if (team2 != 0)
                     {
-                        ulong f5 = g1 ^ (1UL << PickBit(g1 ^ (1UL << first)));
-                        ulong s5 = team2 ^ (1UL << PickBit(team2 ^ (1UL << secondAnchor)));
-                        for (ulong choices = s5 ^ (1UL << secondAnchor); choices != 0;)
+                        int t1Len = ExtractBits(g1, t1Members);
+                        int t2Len = ExtractBits(team2, t2Members);
+                        int c54Len = 0;
+                        for (int i1 = 0; i1 < t1Len; i1++)
                         {
-                            ulong omit = 1UL << PickBit(choices);
-                            choices ^= omit;
-                            ulong cand54 = f5 | (s5 ^ omit);
-                            if (PassesNine(cand54) && TryAcceptDonors(cand54, 13, out termOffsets))
+                            ulong f5 = g1 ^ (1UL << t1Members[i1]);
+                            for (int j1 = 0; j1 < t2Len; j1++)
+                                for (int j2 = j1 + 1; j2 < t2Len; j2++)
+                                    cands54[c54Len++] = f5 | (team2 ^ (1UL << t2Members[j1]) ^ (1UL << t2Members[j2]));
+                        }
+                        pickRng.Shuffle(cands54[..c54Len]);
+                        int tested54 = 0;
+                        for (int ci = 0; ci < c54Len && tested54 < 8; ci++)
+                        {
+                            if (!PassesNine(cands54[ci]))
+                                continue;
+                            tested54++;
+                            if (TryAcceptDonors(cands54[ci], 13, out termOffsets))
                                 return true;
                         }
                     }
                 }
-                // Probe non-(5+4) nine-donor families (e.g. 5+1+1+1+1 or 4+1+1+1+1+1) when 5+4 is dead.
-                for (int alt = 0; alt < 2; alt++)
+                // Probe non-(5+4) nine-donor families without replacement over anchor omissions.
+                int g1Count = ExtractBits(g1 ^ (1UL << first), g1Bits);
+                pickRng.Shuffle(g1Bits[..g1Count]);
+                for (int alt = 0; alt < Math.Min(2, g1Count); alt++)
                 {
-                    ulong seedBase = g1 ^ (1UL << PickBit(g1 ^ (1UL << first)));
-                    if (alt == 1 && BitOperations.PopCount(seedBase ^ (1UL << first)) > 0)
-                        seedBase ^= 1UL << PickBit(seedBase ^ (1UL << first));
+                    ulong seedBase = g1 ^ (1UL << g1Bits[alt]);
+                    if (alt == 1 && g1Count > 2)
+                        seedBase ^= 1UL << g1Bits[2];
                     ulong grown9 = GrowGroup(seedBase, 9, 6);
                     if (grown9 != 0 && PassesNine(grown9) && TryAcceptDonors(grown9, 13, out termOffsets))
                         return true;
@@ -826,30 +861,44 @@ internal static partial class LiveRepair
 
         // When every <= 13-product grouped window is excluded by the compound/Koszul rank cuts
         // (for instance on the certified 46-product F11 Split parent, where <= 9 donors are
-        // unconditionally dead), escalate to 10..12 donors (14..16 products) with projected
-        // off-block ranks <= 6 so the concise Tucker core remains at most 10 x 10 x 10.
-        if (team1 != 0 && team2 != 0 && secondAnchor >= 0)
+        // unconditionally dead), sample distinct width-14 (5+5 and 6+4) two-team windows strictly
+        // without replacement before falling back to width-15 (6+5) and width-16 (6+6).
+        if (team1 != 0 && team2 != 0)
         {
-            for (int trial = 0; trial < 4; trial++)
-            {
-                ulong f5 = team1 ^ (1UL << PickBit(team1 ^ (1UL << first)));
-                ulong s5 = team2 ^ (1UL << PickBit(team2 ^ (1UL << secondAnchor)));
-                if (TryAcceptDonors(f5 | s5, 16, out termOffsets))
+            Span<int> t1 = stackalloc int[6];
+            Span<int> t2 = stackalloc int[6];
+            int len1 = ExtractBits(team1, t1);
+            int len2 = ExtractBits(team2, t2);
+
+            // All 36 distinct (5 + 5) and 30 distinct (6 + 4 / 4 + 6) width-14 candidates for (team1, team2).
+            Span<ulong> width14 = stackalloc ulong[66];
+            int w14Len = 0;
+            for (int i = 0; i < len1; i++)
+                for (int j = 0; j < len2; j++)
+                    width14[w14Len++] = (team1 ^ (1UL << t1[i])) | (team2 ^ (1UL << t2[j]));
+            for (int j1 = 0; j1 < len2; j1++)
+                for (int j2 = j1 + 1; j2 < len2; j2++)
+                    width14[w14Len++] = team1 | (team2 ^ (1UL << t2[j1]) ^ (1UL << t2[j2]));
+            for (int i1 = 0; i1 < len1; i1++)
+                for (int i2 = i1 + 1; i2 < len1; i2++)
+                    width14[w14Len++] = (team1 ^ (1UL << t1[i1]) ^ (1UL << t1[i2])) | team2;
+            pickRng.Shuffle(width14[..w14Len]);
+            for (int ci = 0; ci < w14Len; ci++)
+                if (TryAcceptDonors(width14[ci], 14, out termOffsets))
                     return true;
-            }
-            for (int trial = 0; trial < 3; trial++)
-            {
-                ulong drop1 = 1UL << PickBit(team2 ^ (1UL << secondAnchor));
-                ulong remDrop = team2 ^ (1UL << secondAnchor) ^ drop1;
-                if (remDrop == 0)
-                    break;
-                ulong drop2 = 1UL << PickBit(remDrop);
-                if (TryAcceptDonors(team1 | (team2 ^ drop1 ^ drop2), 16, out termOffsets))
+
+            // Width-15 (6 + 5 / 5 + 6) without replacement.
+            Span<ulong> width15 = stackalloc ulong[12];
+            int w15Len = 0;
+            for (int j = 0; j < len2; j++)
+                width15[w15Len++] = team1 | (team2 ^ (1UL << t2[j]));
+            for (int i = 0; i < len1; i++)
+                width15[w15Len++] = (team1 ^ (1UL << t1[i])) | team2;
+            pickRng.Shuffle(width15[..w15Len]);
+            for (int ci = 0; ci < w15Len; ci++)
+                if (TryAcceptDonors(width15[ci], 15, out termOffsets))
                     return true;
-            }
-            ulong s5Wide = team2 ^ (1UL << PickBit(team2 ^ (1UL << secondAnchor)));
-            if (TryAcceptDonors(team1 | s5Wide, 16, out termOffsets))
-                return true;
+
             if (TryAcceptDonors(team1 | team2, 16, out termOffsets))
                 return true;
         }
@@ -865,13 +914,45 @@ internal static partial class LiveRepair
         return false;
     }
 
+    internal readonly record struct TuckerSolveStats(
+        bool EnteredSolver,
+        bool TunedPresolve,
+        int Terms,
+        int CoreCells,
+        CpSolverStatus Status,
+        double BuildAndScreenMs,
+        double SolverWallMs,
+        double DeterministicTime,
+        long Branches,
+        long Conflicts);
+
+    internal static long TuckerSolvesRun => Volatile.Read(ref tuckerSolvesRun);
+    internal static long TuckerWidePresolveTuned => Volatile.Read(ref tuckerWidePresolveTuned);
+    internal static long TuckerEnteredBranching => Volatile.Read(ref tuckerEnteredBranching);
+    internal static long TuckerTotalBranches => Volatile.Read(ref tuckerTotalBranches);
+    internal static long TuckerTotalConflicts => Volatile.Read(ref tuckerTotalConflicts);
+    internal static long TuckerTotalSolverWallMicros => Volatile.Read(ref tuckerTotalSolverWallMicros);
+
+    private static long tuckerSolvesRun;
+    private static long tuckerWidePresolveTuned;
+    private static long tuckerEnteredBranching;
+    private static long tuckerTotalBranches;
+    private static long tuckerTotalConflicts;
+    private static long tuckerTotalSolverWallMicros;
+
     // Exact Tucker subspace compression (16x16x16 -> d0 x d1 x d2, d_a <= k):
     // every rank-<=k decomposition of G_S = R + sum_{t in S} P_t projects without loss of
     // generality into U_0 x U_1 x U_2 (U_a = im((G_S)_{(a)})), reducing 4,096 cubic equations
     // to d0*d1*d2 <= k^3 completely unlocked equations with monic + order symmetry breaking.
     internal static int[]? SolveTuckerCompressed(int[] x, int[] residual, int p, int[] termOffsets,
-        int seed, Stopwatch watch, long deadline, int workers)
+        int seed, Stopwatch watch, long deadline, int workers) =>
+        SolveTuckerCompressed(x, residual, p, termOffsets, seed, watch, deadline, workers, out _, skipCompoundScreen: false);
+
+    internal static int[]? SolveTuckerCompressed(int[] x, int[] residual, int p, int[] termOffsets,
+        int seed, Stopwatch watch, long deadline, int workers, out TuckerSolveStats stats, bool skipCompoundScreen = false)
     {
+        stats = default;
+        long startStamp = Stopwatch.GetTimestamp();
         int k = termOffsets.Length;
         if (k is < 2 or > 16 || watch.ElapsedMilliseconds + 25 >= deadline)
             return null;
@@ -939,17 +1020,21 @@ internal static partial class LiveRepair
         }
 
         int d0 = dims[0], d1 = dims[1], d2 = dims[2];
+        int coreCells = d0 * d1 * d2;
         int maxCoreCells = k <= 13 ? 1800 : 1200;
-        if (d0 * d1 * d2 > maxCoreCells)
+        if (coreCells > maxCoreCells)
             return null;
 
-        int[] core = new int[d0 * d1 * d2];
-        for (int i = 0; i < d0; i++)
-            for (int j = 0; j < d1; j++)
-                for (int l = 0; l < d2; l++)
-                    core[(i * d1 + j) * d2 + l] = goal[(pivots[0][i] << 8) | (pivots[1][j] << 4) | pivots[2][l]];
-        if (IsCoreCompoundDead(core, d0, d1, d2, p, k, seed))
-            return null;
+        if (!skipCompoundScreen)
+        {
+            int[] core = new int[coreCells];
+            for (int i = 0; i < d0; i++)
+                for (int j = 0; j < d1; j++)
+                    for (int l = 0; l < d2; l++)
+                        core[(i * d1 + j) * d2 + l] = goal[(pivots[0][i] << 8) | (pivots[1][j] << 4) | pivots[2][l]];
+            if (IsCoreCompoundDead(core, d0, d1, d2, p, k, seed))
+                return null;
+        }
 
         int radius = p / 2;
         int Signed(int v) => v > radius ? v - p : v;
@@ -1055,12 +1140,43 @@ internal static partial class LiveRepair
         long rem = deadline - watch.ElapsedMilliseconds;
         if (rem <= 15)
             return null;
+        double buildMs = Stopwatch.GetElapsedTime(startStamp).TotalMilliseconds;
+        // Wide trilinear Tucker models (e.g. k >= 14 on a 10x10x10 core -> >= 14,000 int_prod constraints)
+        // already carry explicit monic + leading-index symmetry breaking; disable quadratic domain probing,
+        // graph symmetry search, LP linearization, and multi-pass presolve so 650 ms budgets enter CDCL search.
+        bool tuneWidePresolve = k >= 14 || k * coreCells >= 8000;
+        string extraParams = tuneWidePresolve
+            ? " cp_model_probing_level:0 max_presolve_iterations:1 symmetry_level:0 linearization_level:0"
+            : "";
         var solver = new CpSolver
         {
             StringParameters = FormattableString.Invariant(
-                $"num_search_workers:{workers} random_seed:{seed} max_time_in_seconds:{rem / 1000.0}")
+                $"num_search_workers:{workers} random_seed:{seed} max_time_in_seconds:{rem / 1000.0}{extraParams}")
         };
         var status = solver.Solve(model);
+        double solverWallMs = solver.WallTime() * 1000.0;
+        double detTime = solver.Response?.DeterministicTime ?? 0.0;
+        long branches = solver.NumBranches();
+        long conflicts = solver.NumConflicts();
+        stats = new(
+            EnteredSolver: true,
+            TunedPresolve: tuneWidePresolve,
+            Terms: k,
+            CoreCells: coreCells,
+            Status: status,
+            BuildAndScreenMs: buildMs,
+            SolverWallMs: solverWallMs,
+            DeterministicTime: detTime,
+            Branches: branches,
+            Conflicts: conflicts);
+        Interlocked.Increment(ref tuckerSolvesRun);
+        if (tuneWidePresolve)
+            Interlocked.Increment(ref tuckerWidePresolveTuned);
+        if (branches > 0)
+            Interlocked.Increment(ref tuckerEnteredBranching);
+        Interlocked.Add(ref tuckerTotalBranches, branches);
+        Interlocked.Add(ref tuckerTotalConflicts, conflicts);
+        Interlocked.Add(ref tuckerTotalSolverWallMicros, (long)(solverWallMs * 1000.0));
         if (status is not (CpSolverStatus.Optimal or CpSolverStatus.Feasible))
             return null;
 
