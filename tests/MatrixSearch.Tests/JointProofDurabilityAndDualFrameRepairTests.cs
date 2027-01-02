@@ -1,0 +1,310 @@
+using System.Text.Json;
+using Xunit;
+using static RankGpu;
+using static RankGpu.LiveState;
+
+namespace MatrixSearch.Tests;
+
+/// <summary>Regression coverage for Joint proof durability, dual-frame deficit repair, recruitment locks and overlap accounting.</summary>
+public sealed class JointProofDurabilityAndDualFrameRepairTests
+{
+    /// <summary>Multiple exact Joint pass or LU hits persist to PendingWorkerHits before commit and return lowest rank first.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ExactJointBatchQueuesEveryExactHitAndReturnsLowestRankFirst(bool viaExactLu, bool reverseOrder)
+    {
+        int[] rank48 = LoadRank48Mod(7);
+        int[] rank64 = SchoolbookPrefix(64);
+        Assert.Equal(48 * Width, rank48.Length);
+        Assert.Equal(64 * Width, rank64.Length);
+        Assert.Equal(0, FieldResidual(rank48, 7).Count(static v => v != 0));
+        Assert.Equal(0, FieldResidual(rank64, 7).Count(static v => v != 0));
+
+        using var state = new LiveState();
+        var items = reverseOrder
+            ? new (int[] Candidate, int P, int ParentRank, bool ViaExactLuClosure, bool ThrowOnCommit)[]
+            {
+                (rank48, 7, 48, viaExactLu, false),
+                (rank64, 7, 64, viaExactLu, false),
+            }
+            : new (int[] Candidate, int P, int ParentRank, bool ViaExactLuClosure, bool ThrowOnCommit)[]
+            {
+                (rank64, 7, 64, viaExactLu, false),
+                (rank48, 7, 48, viaExactLu, false),
+            };
+        if (!viaExactLu)
+        {
+            // Prepend a non-zero slot configured to fault if OfferJointCandidate were reached before exact-hit persistence.
+            int[] nonExact = rank48.ToArray();
+            nonExact[0] = (nonExact[0] + 1) % 7;
+            items = [(nonExact, 7, 48, false, true), .. items];
+        }
+
+        var (hit, hitP) = state.Defect.ProbeSyntheticJointBatchHitsForTest(items, state);
+        Assert.NotNull(hit);
+        Assert.Equal(7, hitP);
+        Assert.Equal(48 * Width, hit.Length);
+        Assert.Equal(2, state.PendingWorkerHits.Count);
+        Assert.Contains(state.PendingWorkerHits, static h => h.P == 7 && h.Factors.Length == 48 * Width);
+        Assert.Contains(state.PendingWorkerHits, static h => h.P == 7 && h.Factors.Length == 64 * Width);
+    }
+
+    /// <summary>RescueExactJointSlots skips uninitialized default tuple slots and persists completed zero-error slots.</summary>
+    [Fact]
+    public void RescueExactJointSlotsIgnoresDefaultTupleAndPersistsCompletedZeroErrorSlot()
+    {
+        int[] rank48 = LoadRank48Mod(11);
+        using var state = new LiveState();
+        var solved = new (int[] X, int Errors, float Ms)[]
+        {
+            default, // Unfinished Parallel.For slot: X == null, Errors == 0.
+            (rank48, 0, 1.25f),
+        };
+        LiveDefect.RescueExactJointSlotsForTest(solved, [(11, 48), (11, 48)], state);
+        var queued = Assert.Single(state.PendingWorkerHits);
+        Assert.Equal(11, queued.P);
+        Assert.Equal(48 * Width, queued.Factors.Length);
+    }
+
+    /// <summary>Dual-frame paired/rank-sum opening and InvertFrame48 preserve 0/0/0/0 cleanliness in the protected frame.</summary>
+    [Fact]
+    public void DualFrameDeficitRepairAndInvertFramePreserveProtectedFourLawCleanliness()
+    {
+        const int p = 7;
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "clean_lower40_45.json")));
+        int[] clean = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 44 && l.GetProperty("P").GetInt32() == p)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+
+        var cleanSub = Evaluate216(clean, p);
+        Assert.Equal(0, cleanSub.DeficientBlocks + cleanSub.SpanDeficientBlocks + cleanSub.PairedDeficientBlocks + cleanSub.LocalRankSumDeficientBlocks);
+
+        int failures = EvaluateShearPanel8(clean, p, out int failIdx);
+        Assert.True(failures > 0 && failIdx >= 0);
+        var (axis, rowI, colJ, sign) = ShearPanel8[failIdx];
+        int[] sheared = new int[clean.Length];
+        ApplyElementaryShear(clean, sheared, p, axis, rowI, colJ, sign);
+        int[] shearBasisInv = ComposeShearBasisInv48(null, p, axis, rowI, colJ, sign);
+
+        int[]? inverted = InvertFrame48(shearBasisInv, p);
+        Assert.NotNull(inverted);
+        int[] restoredOrig = UnapplyBasisFrame(sheared, shearBasisInv, p);
+        Assert.Equal(clean, restoredOrig);
+        Assert.Equal(sheared, UnapplyBasisFrame(restoredOrig, inverted, p));
+
+        bool repaired = false;
+        for (int seed = 0; seed < 16 && !repaired; seed++)
+        {
+            if (!TryOpenPairedAndRankSumDeficits(sheared, p, shearBasisInv, [], includeRankSums: true,
+                maxOpenSteps: 8, maxPolishSteps: 12, new Random(100 + seed), out int[] fixedSheared, out ulong mask))
+                continue;
+            repaired = true;
+            Assert.NotEqual(0UL, mask);
+            int[] backToWorking = UnapplyBasisFrame(fixedSheared, shearBasisInv, p);
+            Assert.True(FullFeasible(backToWorking, p));
+            var workingSub = Evaluate216SingleFrame(backToWorking, default, fromOriginalFrame: false, p: p);
+            Assert.Equal(0, workingSub.DeficientBlocks);
+            Assert.Equal(0, workingSub.SpanDeficientBlocks);
+            Assert.Equal(0, workingSub.PairedDeficientBlocks);
+            Assert.Equal(0, workingSub.LocalRankSumDeficientBlocks);
+        }
+        Assert.True(repaired);
+    }
+
+    /// <summary>Non-exact recruitment targets remain unlocked on CUDA while exact Strassen targets lock their local coordinates.</summary>
+    [Fact]
+    public void RecruitmentLocksOnlyFreezeExactTargetsLeavingNonExactTargetsEditable()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "nonlinear-controls.json")));
+        int[] split46 = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .Single(l => l.GetProperty("Rank").GetInt32() == 46 && l.GetProperty("P").GetInt32() == 11)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        var lane = new PrimeLane
+        {
+            Rank = 46,
+            P = 11,
+            Origin = "orbit/Split",
+            FeasibleBest = split46,
+            FeasibleErrors = 8,
+            FeasibleDeficientBlocks = 1,
+        };
+
+        // CutTurn = 3 selects strassenMode == false on single-block fallback.
+        var nonStrassen = LiveDefect.ProbeRecruitWindowForTest(lane, seed: 1, cutTurn: 3, multiBlock: false);
+        Assert.False(BlocksAreExact(nonStrassen.X, 11, [169]));
+        Assert.Null(nonStrassen.Blocks);
+
+        // CutTurn = 0 selects strassenMode == true on single-block recruitment, locking exact block 169 on the 7 team products.
+        var strassen = LiveDefect.ProbeRecruitWindowForTest(lane, seed: 1, cutTurn: 0, multiBlock: false);
+        Assert.True(BlocksAreExact(strassen.X, 11, [169]));
+        Assert.NotNull(strassen.Blocks);
+        Assert.Equal(7, strassen.Blocks!.Count(static slotLock => slotLock != null));
+    }
+
+    /// <summary>CollectReadyPrimeForJoint flushes Prime reward immediately and staging-time ExternalCurrentGeneration guards stale anchors.</summary>
+    [Fact]
+    public void CollectReadyPrimeForJointFlushesRewardAndExternalBreakthroughGuardsPrefetchedAnchor()
+    {
+        using var state = new LiveState();
+        state.Allocation.Exclude47();
+        state.Allocation.Credit[7] = 10;
+        int[] start = TraceStart(46, 7, new Random(19), true);
+        int startErr = FieldResidual(start, 7).Count(static v => v != 0);
+        int[] schoolbookPrefix = SchoolbookPrefix(46);
+        int betterErr = FieldResidual(schoolbookPrefix, 7).Count(static v => v != 0);
+        Assert.True(betterErr < startErr);
+
+        var lane = new PrimeLane
+        {
+            Rank = 46,
+            P = 7,
+            Origin = "control/reward",
+            Best = start,
+            Current = start,
+            Visits = 6,
+            LastReseed = -10,
+            Errors = startErr,
+            FeasibleBest = start,
+            FeasibleErrors = startErr,
+        };
+        state.PrimeLanes.Add(lane);
+        state.StagePrimeBatch(slot: 1, rank: 46, seed: 301, batchCount: 1, trials: state.PrimeTrials, maxDepth: 2);
+        Assert.Single(state.SimulateZeroDeltaStagedPrimeOutputsForTest(1));
+
+        // Enqueue 3 completed Prime waves where the head wave improves lane.Errors and earns a positive reward.
+        var rewardLane = new PrimeLane { Rank = 46, P = 7, Best = start, Current = start, Errors = startErr };
+        state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(rewardLane, schoolbookPrefix, betterErr)], enqueuePending: true);
+        for (int i = 0; i < 2; i++)
+        {
+            var idle = new PrimeLane { Rank = 46, P = 7, Best = start, Current = start, Errors = startErr };
+            state.EnqueueOrFinishSyntheticMultiPrimeForTest(1, [(idle, start, startErr)], enqueuePending: true);
+        }
+
+        Assert.Equal(0, state.Allocation.Signal[7]);
+        double hostMs = state.CollectReadyPrimeForJoint(48);
+        Assert.True(hostMs >= 0);
+        Assert.True(state.Allocation.Signal[7] > 0);
+        Assert.Equal(state.Allocation.Signal[7], state.Allocation.LifetimeReward[7]);
+
+        // Simulate an external SAT/Joint breakthrough replacing lane.Current AFTER StagePrimeBatch planned an anchored visit.
+        int[] externalWinner = TraceStart(46, 7, new Random(99), true);
+        lane.Current = externalWinner;
+        state.EnqueueUncommittedStagedPrimeForTest(1, [(lane, start, startErr)], Task.CompletedTask);
+        state.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false);
+        Assert.Same(externalWinner, lane.Current);
+    }
+
+    /// <summary>Locked-column no-op ties skip Accept during changed-tie search and Compute preserves cached Pass-0 RHS bytes.</summary>
+    [Fact]
+    public void JointReplayLockedNoOpTieSkipsGuardAndPreservesRhsCache()
+    {
+        const int p = 7;
+        int[] x = SchoolbookPrefix(1);
+        x[1] = 1;
+        var cache = new JointResidual(p);
+        var locks = new int[]?[1][] { new int[]?[Width] };
+        locks[0]![2] = []; // Lock coordinate 2 on axis 0.
+
+        int guardCalls = 0;
+        var prep = PrepareJoint(x, p, [0], [0], null, 1, 3, blocks: locks, accept: _ =>
+        {
+            guardCalls++;
+            return true;
+        }, residual: cache, collectChangedTie: true);
+        byte[] expectedRhs = prep.Rhs.ToArray();
+
+        // Finalist 0: zero delta (winner == x, enters seekingTie, guardCalls == 1).
+        // Finalist 1: nonzero delta ONLY on locked coordinate 2 (no-op y == x, skipped before guard!).
+        // Finalist 2: nonzero delta on unlocked coordinate 1 (x[1]: 1 -> 3, tied at 64 errors, guardCalls == 2).
+        byte[] topDelta = new byte[48];
+        topDelta[16 + 2] = 4;
+        topDelta[32 + 1] = 2;
+        var result = ReplayJointTop(prep, topDelta, [64, 64, 64], 3);
+
+        Assert.Equal(2, guardCalls);
+        Assert.Equal(x, result.X);
+        int[] tie = Assert.IsType<int[]>(cache.ChangedTie?.Candidate);
+        Assert.Equal(3, tie[1]);
+        // Pass-0 RHS factors (x) remain cached in JointResidual even after Compute evaluated `tie`.
+        Assert.Same(prep.Rhs, cache.PrepareRhs(x, p, null));
+        Assert.Equal(expectedRhs, prep.Rhs);
+    }
+
+    /// <summary>CloneForReplay preserves widthHasViable, recent window masks and PlannedJointJob.WidthAnchor reference equality.</summary>
+    [Fact]
+    public void CloneForReplayPreservesViableFlagsRecentWindowsAndWidthAnchorIdentity()
+    {
+        int[] x = SchoolbookPrefix(46);
+        var lane = new PrimeLane
+        {
+            Rank = 46,
+            P = 7,
+            Origin = "orbit/Split",
+            FeasibleBest = x,
+            FeasibleErrors = 18,
+        };
+        for (int i = 0; i < 4; i++)
+            lane.RecordWindowScreen(3, firstExcluded: true, foundViable: i == 0);
+        lane.RememberWindow(0x12345UL);
+        Assert.False(lane.HasKnownAllExcludedMaxWidth);
+        Assert.True(lane.SeenRecentWindow(0x12345UL));
+
+        var clone = lane.CloneForReplay();
+        Assert.Same(lane.FeasibleBest, clone.FeasibleBest);
+        Assert.False(clone.HasKnownAllExcludedMaxWidth);
+        Assert.True(clone.SeenRecentWindow(0x12345UL));
+        clone.RememberWindow(0x99999UL);
+        Assert.False(lane.SeenRecentWindow(0x99999UL));
+    }
+
+    private static int[] LoadRank48Mod(int p)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "fixtures", "rank48.json")));
+        var terms = doc.RootElement.GetProperty("Terms");
+        int[] x = new int[48 * Width];
+        int t = 0;
+        foreach (var term in terms.EnumerateArray())
+        {
+            for (int a = 0; a < 3; a++)
+            {
+                string prop = a == 0 ? "U" : a == 1 ? "V" : "W";
+                int idx = 0;
+                foreach (var entry in term.GetProperty(prop).EnumerateArray())
+                {
+                    int val = entry.ValueKind == JsonValueKind.Number
+                        ? Mod(entry.GetInt32(), p)
+                        : ParseFractionMod(entry.GetString()!, p);
+                    x[t * Width + 16 * a + idx++] = val;
+                }
+            }
+            t++;
+        }
+        return x;
+    }
+
+    private static int ParseFractionMod(string s, int p)
+    {
+        int slash = s.IndexOf('/');
+        if (slash < 0)
+            return Mod(int.Parse(s), p);
+        int num = Mod(int.Parse(s.AsSpan(0, slash)), p);
+        int den = Mod(int.Parse(s.AsSpan(slash + 1)), p);
+        return num * Reciprocal(den, p) % p;
+    }
+
+    private static int[] SchoolbookPrefix(int rank)
+    {
+        int[] x = new int[rank * Width];
+        for (int t = 0; t < rank; t++)
+        {
+            int i = t / 16, j = (t / 4) % 4, k = t % 4;
+            x[t * Width + 4 * i + j] = 1;
+            x[t * Width + 16 + 4 * j + k] = 1;
+            x[t * Width + 32 + 4 * k + i] = 1;
+        }
+        return x;
+    }
+}

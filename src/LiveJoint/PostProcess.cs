@@ -70,7 +70,8 @@ internal static partial class RankGpu
 
         // Verify every post-GPU state before committing any closure. Report witness
         // clearance against the original GPU result even if linear closure improves it.
-        private (int[]? Hit, double Ms, int P) FinishJointBatch(PreparedJointBatch batch, double totalMs)
+        private (int[]? Hit, double Ms, int P) FinishJointBatch(PreparedJointBatch batch, double totalMs,
+            LiveState? hitSink = null)
         {
             var results = new JointPostResult[batch.LiveMap.Length];
             long finishCheck = Phases.Mark();
@@ -85,6 +86,41 @@ internal static partial class RankGpu
                 Parallel.For(0, results.Length, Check);
 
             Phases.Named("joint.finishCheck", finishCheck);
+            // Persist every exact LU closure in the batch before committing non-zero
+            // drops so sibling exceptions or early returns cannot lose any exact hit.
+            int[]? bestLuHit = null;
+            int bestLuP = 7;
+            for (int i = 0; i < results.Length; i++)
+            {
+                if (results[i] is not { ClosureTried: true, Improved: { } imp, ImprovedErrors: 0 })
+                    continue;
+                int k = batch.LiveMap[i];
+                ref readonly var st = ref batch.ActiveStates[k];
+                ref readonly var state = ref batch.Progress[k];
+                int[] compact = CompactJointHit(st, state, imp);
+                hitSink?.QueueWorkerHit(compact, st.P);
+                if (bestLuHit == null || compact.Length < bestLuHit.Length)
+                {
+                    bestLuHit = compact;
+                    bestLuP = st.P;
+                }
+            }
+            if (bestLuHit != null)
+            {
+                for (int i = 0; i < results.Length; i++)
+                {
+                    ref readonly var result = ref results[i];
+                    if (!result.ClosureTried)
+                        continue;
+                    JointExactLuTried++;
+                    if (result.Consistent)
+                        JointExactLuConsistent++;
+                    if (result.Improved != null && result.ImprovedErrors == 0)
+                        JointExactLuClosures++;
+                }
+                return (bestLuHit, totalMs, bestLuP);
+            }
+
             for (int i = 0; i < results.Length; i++)
             {
                 int k = batch.LiveMap[i];
@@ -99,11 +135,6 @@ internal static partial class RankGpu
                         JointExactLuConsistent++;
                     if (result.Improved != null)
                     {
-                        if (result.ImprovedErrors == 0)
-                        {
-                            JointExactLuClosures++;
-                            return (CompactJointHit(st, state, result.Improved), totalMs, st.P);
-                        }
                         JointExactLuDrops++;
                         finalErrors = result.ImprovedErrors;
                         RetainPassResult(ref st, ref state, result.Improved, finalErrors, fromClosure: true);

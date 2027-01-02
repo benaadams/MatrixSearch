@@ -43,6 +43,7 @@ internal static partial class RankGpu
         public long JointShortlistTailSystems { get; set; }
         public long JointShortlistTailTried { get; set; }
         public long JointShortlistTailAccepted { get; set; }
+        public long JointUnchangedPass0Starts { get; set; }
         public long JointUnchangedRecruitStarts { get; set; }
         public long JointChangedTieTried { get; set; }
         public long JointChangedTieOffered { get; set; }
@@ -306,9 +307,9 @@ internal static partial class RankGpu
 
         internal (int[]? Hit, double Ms, int P) ConsumeOrRunJointBatch(int slot, int rank, int seed, int batchSize = 4,
             int trials = 2048, IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null,
-            LiveState? overlap = null)
+            LiveState? overlap = null, LiveState? hitSink = null)
         {
-            if ((uint)slot < 2 && stagedJoint[slot].Count > 0)
+            while ((uint)slot < 2 && stagedJoint[slot].Count > 0)
             {
                 var list = stagedJoint[slot];
                 int pickIdx = 0;
@@ -325,21 +326,22 @@ internal static partial class RankGpu
                 long waitStart = Phases.Mark();
                 var prepBatch = item.Work.GetAwaiter().GetResult();
                 Phases.Add(Phases.Stage, waitStart);
-                if (prepBatch.Rank == rank)
+                if (prepBatch.Rank == rank && (prepBatch.Trials == 0 || prepBatch.Trials == trials))
                     return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch,
-                        slot == 1 && rank == 46 ? overlap : null, item.PickedLanes);
+                        slot == 1 && rank == 46 ? overlap : null, item.PickedLanes, hitSink ?? overlap);
             }
-            return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes, beforeLaunch);
+            return JointRepairBatch(rank, seed, batchSize, trials, feasibleLanes, beforeLaunch, hitSink ?? overlap);
         }
 
         internal (int[]? Hit, double Ms, int P) JointRepairBatch(int rank, int seed, int batchSize = 4, int trials = 2048,
-            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null)
+            IReadOnlyList<LiveState.PrimeLane>? feasibleLanes = null, Action? beforeLaunch = null,
+            LiveState? hitSink = null)
         {
             long syncStart = Phases.Mark();
             var (requestedCount, jobs) = PlanJointJobsReadOnly(rank, seed, batchSize, feasibleLanes, slotBias: 0);
             var prepBatch = BuildPreparedJointBatch(rank, requestedCount, jobs, trials);
             Phases.Add(Phases.Rebuild, syncStart);
-            return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch);
+            return CommitAndExecuteJointBatch(prepBatch, trials, feasibleLanes, beforeLaunch, hitSink: hitSink);
         }
     }
 }

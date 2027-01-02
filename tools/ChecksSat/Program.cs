@@ -262,6 +262,21 @@ Check(binary, 2, 17, 1200);
         x44, res44, 7, score: 20, err44[0], err44, patch16,
         useQuotient: true, remaining: 100, widenWatch, deadline: 150, widenRng);
     Require(lowRem.ScreenCalls == 0, $"Expected 0 screen calls when widening/Tucker cannot run, got {lowRem.ScreenCalls}");
+
+    // 3. Isolated single-block R46 F11 Split parent selects an admissible 13-product grouped Tucker window:
+    string splitFixture = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "checks", "nonlinear-controls.json");
+    if (File.Exists(splitFixture))
+    {
+        using var splitDoc = JsonDocument.Parse(File.ReadAllBytes(splitFixture));
+        int[] split46 = splitDoc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .Single(l => l.GetProperty("Rank").GetInt32() == 46 && l.GetProperty("P").GetInt32() == 11)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        int[] splitRes = LiveRepair.Residual(split46, 11);
+        Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, 7, out int[] groupedTerms) &&
+            groupedTerms.Length == 13 &&
+            new[] { 22 * 48, 29 * 48, 40 * 48, 41 * 48 }.All(groupedTerms.Contains),
+            "Expected 13-product grouped Tucker window containing all four local active products");
+    }
 }
 int pid = client.WorkerId;
 binary[0] ^= 1;

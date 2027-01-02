@@ -71,9 +71,9 @@ internal static partial class RankGpu
             state.BlockRecruitUnapplied = unapplied;
             int p = job.P;
             int[] starts = Array.ConvertAll(slots, static t => t * Width);
-            var locks = RecruitmentLocks(slots, mask, targets, protectedBlocks);
+            var locks = RecruitmentLocks(x, p, slots, mask, targets, protectedBlocks);
             var axes = LiveState.SelectBlockAwareJointAxes(x, p, slots, locks, rng);
-            var basis = unapplied ? null : lane.BasisInv;
+            var basis = unapplied ? LiveState.InvertFrame48(lane.BasisInv, p) : lane.BasisInv;
             bool guardRanks = mask == 0;
             var initial = guardRanks ? LiveState.Evaluate216(x, p, basis) : default;
             int capPaired = initial.PairedDeficientBlocks, capRankSum = initial.LocalRankSumDeficientBlocks;
@@ -101,26 +101,59 @@ internal static partial class RankGpu
         }
 
         // Protected exact coordinates stay locked on the entire window. Team
-        // products additionally lock the coordinates of each recruitment target.
-        private static int[]?[][]? RecruitmentLocks(int[] slots, ulong mask, int[] targets, int[] protectedBlocks)
+        // products additionally lock the coordinates of each exact recruitment
+        // target, while non-exact targets stay editable under Accept's span/activity guard.
+        private static int[]?[][]? RecruitmentLocks(int[] x, int p, int[] slots, ulong mask,
+            int[] targets, int[] protectedBlocks)
         {
-            if (targets.Length == 1 && mask == 0)
-                return null;
-            int[]?[]? team = null;
+            Span<int> exactTargets = stackalloc int[targets.Length];
+            int exactCount = 0;
             if (mask != 0)
-                team = targets.Length == 1
-                    ? LiveState.BuildLockedBlockMask48(targets[0])
-                    : LiveState.BuildLockedMultiBlockMask48(protectedBlocks.Length > 0 ? [.. targets, .. protectedBlocks] : targets);
+            {
+                for (int i = 0; i < targets.Length; i++)
+                    if (LiveState.BlocksAreExact(x, p, [targets[i]]))
+                        exactTargets[exactCount++] = targets[i];
+            }
+            if (exactCount == 0 && protectedBlocks.Length == 0)
+                return null;
+
+            int[]?[]? team = null;
+            if (exactCount > 0 || (mask != 0 && protectedBlocks.Length > 0))
+            {
+                if (exactCount == 1 && protectedBlocks.Length == 0)
+                    team = LiveState.BuildLockedBlockMask48(exactTargets[0]);
+                else
+                {
+                    Span<int> combined = stackalloc int[exactCount + protectedBlocks.Length];
+                    exactTargets[..exactCount].CopyTo(combined);
+                    protectedBlocks.CopyTo(combined[exactCount..]);
+                    team = LiveState.BuildLockedMultiBlockMask48(combined);
+                }
+            }
 
             var locks = new int[]?[slots.Length][];
             var common = protectedBlocks.Length > 0 ? LiveState.BuildLockedMultiBlockMask48(protectedBlocks) : null;
             for (int i = 0; i < slots.Length; i++)
             {
-                var map = ((mask >> slots[i]) & 1UL) != 0 ? team : common;
+                var map = team != null && ((mask >> slots[i]) & 1UL) != 0 ? team : common;
                 if (map != null)
                     locks[i] = map;
             }
             return locks;
+        }
+
+        internal static (int[] X, int[] Starts, int[] Axes, int[]?[][]? Blocks, Func<int[], bool>? Accept, int GroupedWidth, bool MultiBlock)
+            ProbeRecruitWindowForTest(LiveState.PrimeLane lane, int seed, long cutTurn, bool multiBlock)
+        {
+            var (_, _, parent) = lane.SelectFeasibleParentEntry(cutTurn);
+            var job = new PlannedJointJob(
+                SourceKind: 1, Target: -1, P: lane.P, ParentRank: lane.Rank, WidthIdx: 0,
+                Perturb: false, UseQuotient: true, Exploratory: false, BlockRecruit: true, MultiBlockRecruit: multiBlock,
+                CutTurn: cutTurn, Parent: parent, PrimeLane: lane, Seed: seed);
+            JointProgress state = default;
+            if (!TryRecruitWindow(job, lane, new Random(seed ^ 0x5bd1e995), ref state, out var win))
+                throw new InvalidOperationException("Expected recruitment window");
+            return (win.X, win.Starts, win.Axes, win.Blocks, win.Accept, state.GroupedRecruitWidth, state.MultiBlockRecruitMode);
         }
     }
 }

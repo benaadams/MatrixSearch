@@ -198,9 +198,16 @@ internal static partial class RankGpu
         }
     }
 
-    internal static unsafe (int[] X, int Errors, float Ms)[] JointBatchStep(JointPrepared[] systems, Action? beforeLaunch = null)
+    internal static (int[] X, int Errors, float Ms)[] JointBatchStep(JointPrepared[] systems, Action? beforeLaunch = null)
     {
         var results = new (int[] X, int Errors, float Ms)[systems.Length];
+        JointBatchStep(systems, results, beforeLaunch);
+        return results;
+    }
+
+    internal static unsafe void JointBatchStep(JointPrepared[] systems, (int[] X, int Errors, float Ms)[] results, Action? beforeLaunch = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(results.Length, systems.Length, nameof(results));
         Span<int> active = systems.Length <= 64 ? stackalloc int[systems.Length] : new int[systems.Length];
         int m = 0;
         int totalOff = 0, totalTerms = 0, totalRhs = 0, topScoresLen = 0, topDeltaLen = 0;
@@ -221,7 +228,7 @@ internal static partial class RankGpu
             topDeltaLen += sys.Cols * keep;
         }
         if (m == 0)
-            return results;
+            return;
 
         long packStart = Phases.Mark();
         var buf = tlsJointBuffers ??= new JointHostBuffers();
@@ -317,7 +324,7 @@ internal static partial class RankGpu
             });
         }
         Phases.Add(Phases.Process, replayStart);
-        return results;
+        return;
     }
 
     // One leg per distinct product or signed orbit. Holding the other

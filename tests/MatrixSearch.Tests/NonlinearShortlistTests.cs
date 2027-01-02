@@ -71,12 +71,32 @@ public sealed class NonlinearShortlistTests
         Assert.False(alternate.ShortlistAgainst(exact, null, target));
     }
 
-    /// <summary>A selected alternative carries its own mask and residual through strict helper edits.</summary>
+    /// <summary>A selected alternative carries its own mask and residual through strict helper edits, while losing post-helper alternates stay unswitched.</summary>
     [Fact]
     public void SwitchedTrialReplaysItsOwnFactorsMaskAndWitnesses()
     {
-        const int p = 7, rank = 44;
         using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "clean_lower40_45.json")));
+
+        // On (R44, F7, seed 38), the pre-helper alternate has fewer violations (37 vs 40)
+        // at +4 trial errors (130 vs 126) and remains worse after helpers (125 vs 122),
+        // so live selection retains the 122-error incumbent while paired trace replay still exposes both.
+        int[] r44 = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
+            .First(l => l.GetProperty("Rank").GetInt32() == 44 && l.GetProperty("P").GetInt32() == 7)
+            .GetProperty("FeasibleBest").Deserialize<int[]>()!;
+        var r44Trace = new ShortlistTrace(useAlternate: true);
+        Assert.True(TryMultiProductNonlinearRepair(r44, 7, null, [], new Random(38),
+            out var r44Alt, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
+            strictSingleLegHelpers: true, allowPartialCover: false, trace: r44Trace));
+        Assert.NotNull(r44Trace.Alternate);
+        Assert.True(TryMultiProductNonlinearRepair(r44, 7, null, [], new Random(38),
+            out var r44Live, out _, out _, out _, out _, out _, out _, out _, out _, out var r44Metrics, out _,
+            strictSingleLegHelpers: true, allowPartialCover: false));
+        Assert.False(r44Metrics.ShortlistSwitched);
+        Assert.True(FieldResidual(r44Live, 7).Count(v => v != 0) < FieldResidual(r44Alt, 7).Count(v => v != 0));
+
+        // On (R42, F11, seed 44), the pre-helper alternate (141 errors, 61 violations vs 138, 65)
+        // projects down to 129 post-helper errors (beating the incumbent's 138), so live selection switches.
+        const int p = 11, rank = 42;
         var lane = doc.RootElement.GetProperty("Live").GetProperty("PrimeLanes").EnumerateArray()
             .First(l => l.GetProperty("Rank").GetInt32() == rank && l.GetProperty("P").GetInt32() == p);
         int[] x = lane.GetProperty("FeasibleBest").Deserialize<int[]>()!;
@@ -84,7 +104,12 @@ public sealed class NonlinearShortlistTests
         var basis = GetMultiWitnessObstructionBasis(x, p, 20, parentResidual);
         var quotient = ParentReduction(basis, x, parentResidual);
 
-        Assert.True(TryMultiProductNonlinearRepair(x, p, null, [], new Random(38),
+        var incTrace = new ShortlistTrace(useAlternate: false);
+        Assert.True(TryMultiProductNonlinearRepair(x, p, null, [], new Random(44),
+            out var incRepaired, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
+            strictSingleLegHelpers: true, allowPartialCover: false, trace: incTrace));
+
+        Assert.True(TryMultiProductNonlinearRepair(x, p, null, [], new Random(44),
             out var repaired, out ulong mask, out var helpers, out var axes,
             out int before, out int after, out _, out var witnesses, out var outcome, out var metrics,
             strictSingleLegHelpers: true, allowPartialCover: false));
@@ -95,6 +120,7 @@ public sealed class NonlinearShortlistTests
         var sub = Evaluate216(repaired, p);
         Assert.Equal(0, sub.DeficientBlocks + sub.SpanDeficientBlocks + sub.PairedDeficientBlocks + sub.LocalRankSumDeficientBlocks);
         int[] residual = FieldResidual(repaired, p);
+        Assert.True(residual.Count(v => v != 0) < FieldResidual(incRepaired, p).Count(v => v != 0));
         Assert.Equal(quotient.Check(residual), metrics.FullCheck);
         Assert.Equal(before, after);
         Assert.Equal(CountAnnihilatedWitnesses(witnesses, residual, p), after);

@@ -258,34 +258,245 @@ internal static partial class RankGpu
         }
 
         // The isolated active products have no coefficients off the block.
-        // Complete the seven slots from the chosen group and replace only their
-        // local coordinates. The remaining donors can cancel off-block spill.
-        private static ulong SeedGroupedBlock(int[] x, int p, in SubproblemSummary sub, ulong donors, Random rng)
+        // Complete the seven slots from the chosen group (preferring sparser off-block
+        // donors whose deletion preserves 16D leg spans), clear off-block entries on the
+        // three recruited team donors when `clearRecruitedOffBlock` is set so pasting
+        // Strassen does not create six cubic cross-term spill tensors per donor, and
+        // restore >= 64 matrix-rank sums strictly on the remaining absorber donors in `window`.
+        private static ulong SeedGroupedBlock(int[] x, int p, in SubproblemSummary sub, ulong donors,
+            Random rng, bool clearRecruitedOffBlock = true)
         {
+            var coords = BlockCoords216[sub.WorstBlock];
             ulong team = sub.WorstActiveMask;
-            while (BitOperations.PopCount(team) < 7)
+            int need = 7 - BitOperations.PopCount(team);
+            ulong recruited = 0;
+            if (need > 0)
             {
-                ulong pick = donors;
-                int skip = rng.Next(BitOperations.PopCount(pick));
-                while (skip-- > 0)
-                    pick &= pick - 1;
-                ulong bit = 1UL << BitOperations.TrailingZeroCount(pick);
-                team |= bit;
-                donors ^= bit;
+                Span<(int Cost, int Product)> ranked = stackalloc (int, int)[BitOperations.PopCount(donors)];
+                int dCount = 0;
+                for (ulong bits = donors; bits != 0; bits &= bits - 1)
+                {
+                    int t = BitOperations.TrailingZeroCount(bits);
+                    int offNnz = 0;
+                    for (int a = 0; a < 3; a++)
+                    {
+                        int off = Width * t + 16 * a;
+                        for (int c = 0; c < 16; c++)
+                        {
+                            if (x[off + c] != 0 && Array.IndexOf(coords[a], c) < 0)
+                                offNnz++;
+                        }
+                    }
+                    ranked[dCount++] = (2 * offNnz + rng.Next(5), t);
+                }
+                ranked[..dCount].Sort();
+                for (int i = 0; i < Math.Min(need, dCount); i++)
+                {
+                    ulong bit = 1UL << ranked[i].Product;
+                    team |= bit;
+                    recruited |= bit;
+                }
+            }
+            if (clearRecruitedOffBlock && recruited != 0)
+            {
+                for (ulong bits = recruited; bits != 0; bits &= bits - 1)
+                {
+                    int start = Width * BitOperations.TrailingZeroCount(bits);
+                    Array.Clear(x, start, Width);
+                }
             }
             int[][] scheme = BuildGaugedStrassen2x2(sub.WorstBlock, p, rng);
             rng.Shuffle(scheme);
-            var coords = BlockCoords216[sub.WorstBlock];
-            int j = 0;
+            Span<int> teamSlots = stackalloc int[7];
+            int slotCount = 0;
             for (ulong bits = team; bits != 0; bits &= bits - 1)
+                teamSlots[slotCount++] = BitOperations.TrailingZeroCount(bits);
+
+            Span<bool> usedScheme = stackalloc bool[7];
+            usedScheme.Clear();
+            for (int si = 0; si < slotCount; si++)
             {
-                int start = Width * BitOperations.TrailingZeroCount(bits);
-                int[] term = scheme[j++];
+                int t = teamSlots[si];
+                int start = Width * t;
+                int bestJ = -1, bestAgree = -1;
+                for (int j = 0; j < 7; j++)
+                {
+                    if (usedScheme[j])
+                        continue;
+                    int agree = 0;
+                    int[] term = scheme[j];
+                    for (int a = 0; a < 3; a++)
+                        foreach (int c in coords[a])
+                            if (x[start + 16 * a + c] == term[16 * a + c])
+                                agree++;
+                    if (agree > bestAgree)
+                    {
+                        bestAgree = agree;
+                        bestJ = j;
+                    }
+                }
+                usedScheme[bestJ] = true;
+                int[] chosen = scheme[bestJ];
                 for (int a = 0; a < 3; a++)
                     foreach (int c in coords[a])
-                        x[start + 16 * a + c] = term[16 * a + c];
+                        x[start + 16 * a + c] = chosen[16 * a + c];
             }
             return team;
+        }
+
+        // Restore 16D leg spans and >= 64 matrix-rank sums strictly using absorber products
+        // in `absorberMask` (outside `targetBlock` and `protectedBlocks`) so every product
+        // outside the grouped window stays byte-for-byte fixed.
+        private static void RestoreWindowFeasibilityOffBlock(int[] y, int p, int targetBlock,
+            ulong absorberMask, ReadOnlySpan<int> protectedBlocks, Random rng)
+        {
+            if (absorberMask == 0)
+                return;
+            Span<bool> lockedCol48 = stackalloc bool[Width];
+            lockedCol48.Clear();
+            var tCoords = BlockCoords216[targetBlock];
+            for (int a = 0; a < 3; a++)
+                foreach (int c in tCoords[a])
+                    lockedCol48[16 * a + c] = true;
+            foreach (int pb in protectedBlocks)
+            {
+                if ((uint)pb >= 216)
+                    continue;
+                var pCoords = BlockCoords216[pb];
+                for (int a = 0; a < 3; a++)
+                    foreach (int c in pCoords[a])
+                        lockedCol48[16 * a + c] = true;
+            }
+
+            Span<int> inv = stackalloc int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
+            Span<int> deltas = stackalloc int[p];
+            Span<int> absorbers = stackalloc int[BitOperations.PopCount(absorberMask)];
+            int absCount = 0;
+            for (ulong bits = absorberMask; bits != 0; bits &= bits - 1)
+                absorbers[absCount++] = BitOperations.TrailingZeroCount(bits);
+
+            int[] res = FieldResidual(y, p);
+            int n = y.Length / Width;
+
+            // 1. Restore any missing 16D leg basis direction on absorbers.
+            Span<int> basis16 = stackalloc int[16 * 16];
+            Span<int> piv16 = stackalloc int[16];
+            Span<int> vec16 = stackalloc int[16];
+            for (int a = 0; a < 3; a++)
+            {
+                int dim = 0;
+                uint pivMask = 0;
+                for (int t = 0; t < n && dim < 16; t++)
+                {
+                    y.AsSpan(Width * t + 16 * a, 16).CopyTo(vec16);
+                    for (int r = 0; r < dim; r++)
+                    {
+                        int f = vec16[piv16[r]];
+                        if (f == 0)
+                            continue;
+                        for (int j = 0; j < 16; j++)
+                            vec16[j] = Mod(vec16[j] - f * basis16[16 * r + j], p);
+                    }
+                    for (int j = 0; j < 16; j++)
+                    {
+                        if (vec16[j] == 0)
+                            continue;
+                        int sc = inv[vec16[j]];
+                        for (int k = 0; k < 16; k++)
+                            basis16[16 * dim + k] = vec16[k] * sc % p;
+                        piv16[dim++] = j;
+                        pivMask |= 1u << j;
+                        break;
+                    }
+                }
+                if (dim == 16)
+                    continue;
+                for (int c = 0; c < 16 && dim < 16; c++)
+                {
+                    if (((pivMask >> c) & 1u) != 0 || lockedCol48[16 * a + c])
+                        continue;
+                    int bestPos = -1, bestVal = 1, bestDe = int.MaxValue;
+                    for (int ai = 0; ai < absCount; ai++)
+                    {
+                        int pos = Width * absorbers[ai] + 16 * a + c;
+                        if (y[pos] != 0)
+                            continue;
+                        ScoreCoordinateValues(y, p, res, pos, inv, deltas);
+                        for (int v = 1; v < p; v++)
+                            if (deltas[v] < bestDe)
+                            {
+                                bestDe = deltas[v];
+                                bestPos = pos;
+                                bestVal = v;
+                            }
+                    }
+                    if (bestPos >= 0)
+                    {
+                        ApplySingleCoordResidualDelta(y, p, res, bestPos, 0, bestVal);
+                        y[bestPos] = bestVal;
+                        dim++;
+                    }
+                }
+            }
+
+            // 2. Lift 4x4 matrix-rank sums on absorbers to >= 64 using minimum-spill entries.
+            for (int a = 0; a < 3; a++)
+            {
+                int sum = AxisMatrixRankSum(y, a, p);
+                if (sum >= 64)
+                    continue;
+                rng.Shuffle(absorbers[..absCount]);
+                for (int pass = 0; pass < 3 && sum < 64; pass++)
+                {
+                    bool raised = false;
+                    for (int ai = 0; ai < absCount && sum < 64; ai++)
+                    {
+                        int t = absorbers[ai];
+                        int legOff = Width * t + 16 * a;
+                        int rkBefore = MatrixRank4x4(y.AsSpan(legOff, 16), p);
+                        if (rkBefore >= 4)
+                            continue;
+                        int bestCoord = -1, bestVal = 1, bestDe = int.MaxValue;
+                        for (int c = 0; c < 16; c++)
+                        {
+                            if (lockedCol48[16 * a + c] || y[legOff + c] != 0)
+                                continue;
+                            y[legOff + c] = 1;
+                            int rkAfter = MatrixRank4x4(y.AsSpan(legOff, 16), p);
+                            y[legOff + c] = 0;
+                            if (rkAfter <= rkBefore)
+                                continue;
+                            ScoreCoordinateValues(y, p, res, legOff + c, inv, deltas);
+                            for (int v = 1; v < p; v++)
+                            {
+                                if (deltas[v] >= bestDe)
+                                    continue;
+                                y[legOff + c] = v;
+                                bool ok = FullPairedRanks(y, p);
+                                y[legOff + c] = 0;
+                                if (ok)
+                                {
+                                    bestDe = deltas[v];
+                                    bestCoord = c;
+                                    bestVal = v;
+                                }
+                            }
+                        }
+                        if (bestCoord >= 0)
+                        {
+                            int pos = legOff + bestCoord;
+                            ApplySingleCoordResidualDelta(y, p, res, pos, 0, bestVal);
+                            y[pos] = bestVal;
+                            sum++;
+                            raised = true;
+                        }
+                    }
+                    if (!raised)
+                        break;
+                }
+            }
         }
 
         private static bool TryRecruitGroupedWindow(int[] x, int p, ReadOnlySpan<int> residual,
@@ -302,16 +513,54 @@ internal static partial class RankGpu
             // Open only the needed donors. Keep every other member of this
             // group in the Joint window for cancellation of off-block errors.
             ulong window = sub.WorstActiveMask | donors;
+            int[] windowSlots = new int[BitOperations.PopCount(window)];
+            int wi = 0;
+            for (ulong bits = window; bits != 0; bits &= bits - 1)
+                windowSlots[wi++] = BitOperations.TrailingZeroCount(bits);
+
+            var disjointExactList = new List<int>(20);
+            {
+                var (tm0, tm1, tm2) = BlockMaskTriples216[sub.WorstBlock];
+                ushort m0 = SubmatrixMasks36[tm0], m1 = SubmatrixMasks36[tm1], m2 = SubmatrixMasks36[tm2];
+                for (int b = 0; b < 216; b++)
+                {
+                    if (b == sub.WorstBlock)
+                        continue;
+                    var (bm0, bm1, bm2) = BlockMaskTriples216[b];
+                    if ((SubmatrixMasks36[bm0] & m0) == 0 &&
+                        (SubmatrixMasks36[bm1] & m1) == 0 &&
+                        (SubmatrixMasks36[bm2] & m2) == 0 &&
+                        !residual.IsEmpty && BlocksAreExact(x, p, [b], residual))
+                    {
+                        disjointExactList.Add(b);
+                    }
+                }
+            }
+            int[] disjointExact = [.. disjointExactList];
+
+            int[]?[]? worstBlockLock48 = null;
             int[] candidate = new int[x.Length];
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 x.CopyTo(candidate, 0);
                 bool seedExact = strassenMode && (targets.Length == 1 || attempt < 2);
-                ulong opened = seedExact ? SeedGroupedBlock(candidate, p, sub, donors, rng) : 0;
-                if (!seedExact || targets.Length > 1)
+                bool clearOffBlock = seedExact && attempt == 1;
+                ulong opened = seedExact ? SeedGroupedBlock(candidate, p, sub, donors, rng, clearOffBlock) : 0;
+                if (!seedExact)
+                {
                     opened |= RecruitDonors(candidate, p, targets, exactTouch, 0, rng, window);
+                }
+                else if (targets.Length > 1)
+                {
+                    worstBlockLock48 ??= BuildLockedBlockMask48(sub.WorstBlock);
+                    ulong strassenTeam = opened;
+                    _ = RecruitDonors(candidate, p, targets[1..], exactTouch, 0, rng, window,
+                        worstBlockLock48, strassenTeam, isolatedExactBlock: sub.WorstBlock);
+                    opened = strassenTeam;
+                }
                 if (seedExact && !BlocksAreExact(candidate, p, [sub.WorstBlock]))
                     continue;
+                RestoreWindowFeasibilityOffBlock(candidate, p, sub.WorstBlock, window & ~opened, disjointExact, rng);
                 bool spansPass = true;
                 foreach (int block in targets)
                 {
@@ -323,15 +572,156 @@ internal static partial class RankGpu
                 }
                 if (!spansPass || !FullFeasible(candidate, p))
                     continue;
+                if (seedExact)
+                {
+                    candidate = PolishGroupedWindowSpillover(
+                        candidate, residual, p, sub.WorstBlock, opened, window, windowSlots, targets, rng);
+                }
                 proposal = candidate;
                 team = opened;
-                slots = new int[BitOperations.PopCount(window)];
-                int i = 0;
-                for (ulong bits = window; bits != 0; bits &= bits - 1)
-                    slots[i++] = BitOperations.TrailingZeroCount(bits);
+                slots = windowSlots;
                 return true;
             }
             return false;
+        }
+
+        // Cancel off-block Strassen spillover strictly within `windowSlots` before CUDA Pass 0
+        // while keeping `targetBlock` and every coordinate-disjoint parent exact block exact
+        // and leaving all products outside `windowMask` byte-for-byte untouched.
+        private static int[] PolishGroupedWindowSpillover(
+            int[] recruitedX, ReadOnlySpan<int> parentRes, int p, int targetBlock,
+            ulong teamMask, ulong windowMask, int[] windowSlots, ReadOnlySpan<int> targets, Random rng)
+        {
+            if (windowSlots.Length == 0 || p is < 2 or > 15)
+                return recruitedX;
+
+            int[] startRes = FieldResidual(recruitedX, p);
+            var protectedList = new List<int>(20) { targetBlock };
+            var (tm0, tm1, tm2) = BlockMaskTriples216[targetBlock];
+            ushort mask0 = SubmatrixMasks36[tm0], mask1 = SubmatrixMasks36[tm1], mask2 = SubmatrixMasks36[tm2];
+            for (int b = 0; b < 216; b++)
+            {
+                if (b == targetBlock)
+                    continue;
+                var (bm0, bm1, bm2) = BlockMaskTriples216[b];
+                if ((SubmatrixMasks36[bm0] & mask0) != 0 ||
+                    (SubmatrixMasks36[bm1] & mask1) != 0 ||
+                    (SubmatrixMasks36[bm2] & mask2) != 0)
+                {
+                    continue;
+                }
+                if ((parentRes.IsEmpty || BlocksAreExact(recruitedX, p, [b], parentRes)) &&
+                    BlocksAreExact(recruitedX, p, [b], startRes))
+                {
+                    protectedList.Add(b);
+                }
+            }
+            int[] protectedBlocks = [.. protectedList];
+            int[] targetsArr = targets.ToArray();
+            int[]?[] teamLock = protectedBlocks.Length > 1
+                ? BuildLockedMultiBlockMask48(protectedBlocks)
+                : BuildLockedBlockMask48(targetBlock);
+            int[]?[]? commonLock = protectedBlocks.Length > 1
+                ? BuildLockedMultiBlockMask48(protectedBlocks.AsSpan(1))
+                : null;
+
+            var locks = new int[]?[windowSlots.Length][];
+            int[] starts = new int[windowSlots.Length];
+            for (int i = 0; i < windowSlots.Length; i++)
+            {
+                int prod = windowSlots[i];
+                starts[i] = prod * Width;
+                var map = ((teamMask >> prod) & 1UL) != 0 ? teamLock : commonLock;
+                if (map != null)
+                    locks[i] = map;
+            }
+
+            bool AcceptWithResidual(int[] cand, ReadOnlySpan<int> candRes)
+            {
+                if (!BlocksAreExact(cand, p, protectedBlocks, candRes))
+                    return false;
+                foreach (int block in targetsArr)
+                {
+                    if (ActiveProductsOnBlock(cand, block) < 7 || !BlockHasFullLocalSpan(cand, p, block))
+                        return false;
+                }
+                return FullFeasible(cand, p);
+            }
+
+            bool AcceptClosure(int[] cand) => AcceptWithResidual(cand, FieldResidual(cand, p));
+
+            int[] cur = recruitedX.ToArray();
+            int[] axes = SelectBlockAwareJointAxes(cur, p, windowSlots, locks, rng);
+            for (int pass = 0; pass < 3; pass++)
+            {
+                if (TrySolveExactWindowLinearClosure(cur, p, starts, axes, locks, AcceptClosure,
+                    out int[] nextX, out int nextErr))
+                {
+                    cur = nextX;
+                    if (nextErr == 0)
+                        return cur;
+                }
+                for (int i = 0; i < axes.Length; i++)
+                    axes[i] = (axes[i] + 1) % 3;
+            }
+
+            int[] res = FieldResidual(cur, p);
+            int curErr = res.Length - res.AsSpan().Count(0);
+            Span<int> inv = stackalloc int[p];
+            for (int v = 1; v < p; v++)
+                inv[v] = Reciprocal(v, p);
+            Span<int> deltas = stackalloc int[p];
+            var moves = new List<(int De, int ZeroPref, int Pos, int Val)>(192);
+
+            for (int step = 0; step < 64 && curErr > 0; step++)
+            {
+                moves.Clear();
+                for (int si = 0; si < windowSlots.Length; si++)
+                {
+                    int prod = windowSlots[si];
+                    if (((windowMask >> prod) & 1UL) == 0)
+                        continue;
+                    var slotLock = locks[si];
+                    int basePos = prod * Width;
+                    for (int c48 = 0; c48 < Width; c48++)
+                    {
+                        if (slotLock?[c48] is { Length: 0 })
+                            continue;
+                        int pos = basePos + c48;
+                        int curV = Mod(cur[pos], p);
+                        ScoreCoordinateValues(cur, p, res, pos, inv, deltas);
+                        for (int nv = 0; nv < p; nv++)
+                        {
+                            if (nv != curV && deltas[nv] < 0)
+                                moves.Add((deltas[nv], nv == 0 ? 0 : 1, pos, nv));
+                        }
+                    }
+                }
+                if (moves.Count == 0)
+                    break;
+                moves.Sort();
+
+                bool accepted = false;
+                int tryCap = Math.Min(moves.Count, 24);
+                for (int mi = 0; mi < tryCap; mi++)
+                {
+                    var (de, _, pos, nv) = moves[mi];
+                    int prev = cur[pos];
+                    ApplySingleCoordResidualDelta(cur, p, res, pos, prev, nv);
+                    cur[pos] = nv;
+                    if (HasProducts(cur) && AcceptWithResidual(cur, res))
+                    {
+                        curErr += de;
+                        accepted = true;
+                        break;
+                    }
+                    ApplySingleCoordResidualDelta(cur, p, res, pos, nv, prev);
+                    cur[pos] = prev;
+                }
+                if (!accepted)
+                    break;
+            }
+            return cur;
         }
     }
 }

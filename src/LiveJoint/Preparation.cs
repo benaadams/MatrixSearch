@@ -82,7 +82,8 @@ internal static partial class RankGpu
         }
 
         private sealed record PreparedJointBatch(int Rank, int RequestedCount, PlannedJointJob[] Jobs,
-            JointProgress[] Progress, JointWindow[] ActiveStates, int[] LiveMap, JointPrepared[] Pass0Preps);
+            JointProgress[] Progress, JointWindow[] ActiveStates, int[] LiveMap, JointPrepared[] Pass0Preps,
+            int Trials = 0);
 
         private static PreparedJointBatch BuildPreparedJointBatch(int rank, int requestedCount, PlannedJointJob[] jobs, int trials)
         {
@@ -104,7 +105,7 @@ internal static partial class RankGpu
                     state.PrecomputedBeforeCudaErrors = true;
                     preps[k] = PrepareJoint(st.X, st.P, st.Starts, st.Axes, null, st.Rng.Next(), trials,
                         blocks: st.Blocks, accept: st.Accept, knownSparseSupport: st.Perturbed ? null : st.Parent.Support,
-                        residual: st.Residual, collectChangedTie: state.BlockRecruitMode && st.PrimeLane != null);
+                        residual: st.Residual, collectChangedTie: st.PrimeLane != null && st.Accept != null);
                 }
             }
 
@@ -129,7 +130,7 @@ internal static partial class RankGpu
                     live[i] = preps[liveMap[i]];
                 preps = live;
             }
-            return new(rank, requestedCount, jobs, progress, windows, liveMap, preps);
+            return new(rank, requestedCount, jobs, progress, windows, liveMap, preps, trials);
         }
 
         private static bool TryPrepareJointJob(PlannedJointJob job, int k, ref JointProgress state, out JointWindow window)

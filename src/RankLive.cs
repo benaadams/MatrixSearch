@@ -279,6 +279,18 @@ internal static partial class RankGpu
             return false;
         }
 
+        private int CountEligibleVerifiedWorkerProofs(int ceiling)
+        {
+            int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;
+            int count = 0;
+            foreach (var hit in PendingWorkerHits)
+            {
+                if (hit.P == 0 && hit.Factors.Length < effCeiling * Width)
+                    count++;
+            }
+            return count;
+        }
+
         private int[]? ProcessPendingWorkerHits(int ceiling, bool popLowestVerified)
         {
             int effCeiling = ceiling > 0 ? ceiling : liveLiftCeiling;

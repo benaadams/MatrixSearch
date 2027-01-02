@@ -6,8 +6,10 @@ internal static partial class RankGpu
 
         private (int[]? Hit, double Ms, int P) CommitAndExecuteJointBatch(PreparedJointBatch batch, int trials,
             IReadOnlyList<LiveState.PrimeLane>? feasibleLanesForDecay = null, Action? beforeLaunch = null,
-            LiveState? overlap = null, ReadOnlySpan<LiveState.PrimeLane> jointLanes = default)
+            LiveState? overlap = null, ReadOnlySpan<LiveState.PrimeLane> jointLanes = default,
+            LiveState? hitSink = null)
         {
+            var effectiveSink = hitSink ?? overlap;
             long commitStart = Phases.Mark();
             CommitJobSelections(batch, feasibleLanesForDecay);
             Phases.Named("joint.commitSelections", commitStart);
@@ -47,8 +49,17 @@ internal static partial class RankGpu
                 JointPrepared[] preps = pass == 0 ? batch.Pass0Preps : PrepareRotatedPass(batch, slots, pass, trials);
                 Phases.Add(Phases.Rebuild, rebuildStart);
                 Phases.Named("joint.preparePass", rebuildStart);
+                bool hasKernelWork = false;
+                for (int pi = 0; pi < preps.Length; pi++)
+                {
+                    if (!preps[pi].PackedTerms.IsEmpty)
+                    {
+                        hasKernelWork = true;
+                        break;
+                    }
+                }
                 (int[] X, int Errors, float Ms)[] solved;
-                if (pass == 0 && overlap != null && overlap.CanOverlapJointReplay(jointLanes))
+                if (pass == 0 && hasKernelWork && overlap != null && overlap.CanOverlapJointReplay(jointLanes))
                 {
                     // CUDA returns before replay starts. Keep both CUDA calls on the scheduler
                     // thread, and join the replay before mutating any window or rotating axes.
@@ -57,7 +68,18 @@ internal static partial class RankGpu
                     solved = pending.Results;
                 }
                 else
-                    solved = JointBatchStep(preps, pass == 0 ? beforeLaunch : null);
+                {
+                    solved = new (int[] X, int Errors, float Ms)[slots.Length];
+                    try
+                    {
+                        JointBatchStep(preps, solved, pass == 0 ? beforeLaunch : null);
+                    }
+                    catch
+                    {
+                        RescueExactJointSlots(solved, slots, batch, effectiveSink);
+                        throw;
+                    }
+                }
                 JointSolves += slots.Length;
                 // Systems with no editable terms return directly from the host.
                 foreach (var prep in preps)
@@ -73,6 +95,50 @@ internal static partial class RankGpu
                     }
                 }
                 long passStart = Phases.Mark();
+                // Pre-scan and persist every zero-error endpoint in the batch before running
+                // OfferJointCandidate or Lift so neither sibling exceptions nor early returns
+                // can drop an exact discovery or a lower-rank sibling hit.
+                int[]? bestHit = null;
+                int bestHitP = 7;
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    if (solved[i] is not { X: { } exactX, Errors: 0 })
+                        continue;
+                    int k = slots[i];
+                    ref readonly var st = ref batch.ActiveStates[k];
+                    ref readonly var state = ref batch.Progress[k];
+                    if (state.FlatDead)
+                        JointDeadFlatClosed++;
+                    int[] compact = CompactJointHit(st, state, exactX);
+                    effectiveSink?.QueueWorkerHit(compact, st.P);
+                    if (bestHit == null || compact.Length < bestHit.Length)
+                    {
+                        bestHit = compact;
+                        bestHitP = st.P;
+                    }
+                }
+                if (bestHit != null)
+                {
+                    for (int i = 0; i < slots.Length; i++)
+                    {
+                        int k = slots[i];
+                        ref readonly var st = ref batch.ActiveStates[k];
+                        ref readonly var state = ref batch.Progress[k];
+                        var result = solved[i];
+                        JointMs += result.Ms;
+                        totalMs += result.Ms;
+                        if (LowerGpu is { } budget)
+                            budget.JointMs[st.ParentRank - 40] += result.Ms;
+                        if (state.FlatDead)
+                        {
+                            JointDeadFlatSolves++;
+                            JointDeadFlatMs += result.Ms;
+                        }
+                    }
+                    Phases.Add(Phases.Commit, passStart);
+                    return (bestHit, totalMs, bestHitP);
+                }
+
                 for (int i = 0; i < slots.Length; i++)
                 {
                     int k = slots[i];
@@ -88,19 +154,13 @@ internal static partial class RankGpu
                         JointDeadFlatSolves++;
                         JointDeadFlatMs += result.Ms;
                     }
-                    if (result.Errors == 0)
-                    {
-                        // Must stay zero: a closed window contradicts the solver's dead verdict.
-                        if (state.FlatDead)
-                            JointDeadFlatClosed++;
-                        Phases.Add(Phases.Commit, passStart);
-                        return (CompactJointHit(st, state, result.X), totalMs, st.P);
-                    }
 
                     RetainPassResult(ref st, ref state, result.X, result.Errors);
                     if (st.Residual?.ChangedTie is { } tie)
                     {
-                        JointUnchangedRecruitStarts++;
+                        JointUnchangedPass0Starts++;
+                        if (state.BlockRecruitMode)
+                            JointUnchangedRecruitStarts++;
                         JointChangedTieTried += tie.Tried;
                         if (tie.Candidate is { } alternative)
                         {
@@ -115,10 +175,26 @@ internal static partial class RankGpu
                 Phases.Named("joint.passCommit", passStart);
             }
             long finishStart = Phases.Mark();
-            var finished = FinishJointBatch(batch, totalMs);
+            var finished = FinishJointBatch(batch, totalMs, effectiveSink);
             Phases.Add(Phases.Commit, finishStart);
             Phases.Named("joint.finish", finishStart);
             return finished;
+        }
+
+        private static void RescueExactJointSlots((int[] X, int Errors, float Ms)[] results, ReadOnlySpan<int> slots,
+            PreparedJointBatch batch, LiveState? owner)
+        {
+            if (owner == null)
+                return;
+            int len = Math.Min(results.Length, slots.Length);
+            for (int i = 0; i < len; i++)
+            {
+                if (results[i] is not { X: { } x, Errors: 0 })
+                    continue;
+                int k = slots[i];
+                ref readonly var st = ref batch.ActiveStates[k];
+                owner.QueueWorkerHit(CompactJointHit(st, batch.Progress[k], x), st.P);
+            }
         }
 
         private static void CompleteOverlappedPass(JointAsyncPending pending, PreparedJointBatch batch,
@@ -132,20 +208,113 @@ internal static partial class RankGpu
             {
                 // The replay has joined. Preserve exact endpoints from successful slots even
                 // if the other launch or a sibling failed. Only pass zero uses the full live map.
-                for (int i = 0; i < batch.LiveMap.Length; i++)
-                {
-                    if (pending.Results[i] is not { X: { } x, Errors: 0 })
-                        continue;
-                    int k = batch.LiveMap[i];
-                    ref readonly var st = ref batch.ActiveStates[k];
-                    owner.QueueWorkerHit(CompactJointHit(st, batch.Progress[k], x), st.P);
-                }
+                RescueExactJointSlots(pending.Results, batch.LiveMap, batch, owner);
                 throw;
             }
         }
 
         internal void CompleteStagedReplayForTest(int slot, JointAsyncPending pending, LiveState owner, Action duringReplay) =>
             CompleteOverlappedPass(pending, stagedJoint[slot][0].Work.GetAwaiter().GetResult(), owner, duringReplay);
+
+        internal (int[]? Hit, int P) ProbeSyntheticJointBatchHitsForTest(
+            (int[] Candidate, int P, int ParentRank, bool ViaExactLuClosure, bool ThrowOnCommit)[] items,
+            LiveState hitSink)
+        {
+            var jobs = new PlannedJointJob[items.Length];
+            var progress = new JointProgress[items.Length];
+            var states = new JointWindow[items.Length];
+            var liveMap = new int[items.Length];
+            var preps = new JointPrepared[items.Length];
+            for (int i = 0; i < items.Length; i++)
+            {
+                var it = items[i];
+                int[] res = FieldResidual(it.Candidate, it.P);
+                int err = res.Length - res.AsSpan().Count(0);
+                var lane = it.ThrowOnCommit ? new LiveState.PrimeLane { Rank = it.ParentRank, P = it.P, Origin = "fault" } : null;
+                var entry = Inspect(Pack(it.Candidate), err, [], it.P);
+                var job = new PlannedJointJob(
+                    SourceKind: lane != null ? 1 : 2, Target: -1, P: it.P, ParentRank: it.ParentRank, WidthIdx: 0,
+                    Perturb: false, UseQuotient: false, Exploratory: false, BlockRecruit: false, MultiBlockRecruit: false,
+                    CutTurn: 0, Parent: entry, PrimeLane: lane, Seed: 1 + i);
+                liveMap[i] = i;
+                if (it.ViaExactLuClosure)
+                {
+                    int[] damaged = it.Candidate.ToArray();
+                    int nzIdx = Array.FindIndex(damaged, static v => v != 0);
+                    damaged[nzIdx] = damaged[nzIdx] % (it.P - 1) + 1;
+                    int damErr = FieldResidual(damaged, it.P).Count(static v => v != 0);
+                    job = job with { Parent = Inspect(Pack(damaged), damErr, [], it.P) };
+                    jobs[i] = job;
+                    progress[i] = new JointProgress
+                    {
+                        Alive = true,
+                        ExactMode = true,
+                        ExactViable = true,
+                        ExactDispatchedFirstPassViable = true,
+                        BeforeCudaErrors = damErr,
+                        PrecomputedBeforeCudaErrors = true,
+                    };
+                    int prod = nzIdx / Width, axis = (nzIdx % Width) / 16;
+                    states[i] = new JointWindow(job, damaged, [prod * Width], [axis], null, null, new Random(1 + i), perturbed: false)
+                    {
+                        Residual = new(it.P),
+                    };
+                    preps[i] = PrepareJoint(damaged, it.P, [], [], null, 1 + i, trials: 1, residual: states[i].Residual);
+                }
+                else
+                {
+                    jobs[i] = job;
+                    int[] startX = it.Candidate.ToArray();
+                    if (it.ThrowOnCommit)
+                        startX[0] = (startX[0] + 1) % it.P;
+                    progress[i] = new JointProgress
+                    {
+                        Alive = true,
+                        BeforeCudaErrors = Math.Max(1, err),
+                        PrecomputedBeforeCudaErrors = true,
+                    };
+                    // When ThrowOnCommit is set, place an invalid modulus on lane so OfferJointCandidate faults if reached.
+                    if (lane != null)
+                        lane = new LiveState.PrimeLane { Rank = it.ParentRank, P = 0, Origin = "fault" };
+                    if (lane != null)
+                        jobs[i] = job with { PrimeLane = lane };
+                    states[i] = new JointWindow(jobs[i], startX, [], [], null, null, new Random(1 + i), perturbed: false)
+                    {
+                        Residual = new(it.P),
+                    };
+                    preps[i] = PrepareJoint(it.Candidate, it.P, [], [], null, 1 + i, trials: 1, residual: states[i].Residual);
+                }
+            }
+            var batch = new PreparedJointBatch(46, items.Length, jobs, progress, states, liveMap, preps, Trials: 1);
+            var (hit, _, hitP) = Array.TrueForAll(items, static it => it.ViaExactLuClosure)
+                ? FinishJointBatch(batch, 0, hitSink)
+                : CommitAndExecuteJointBatch(batch, trials: 1, hitSink: hitSink);
+            return (hit, hitP);
+        }
+
+        internal static void RescueExactJointSlotsForTest(
+            (int[] X, int Errors, float Ms)[] solved,
+            (int P, int ParentRank)[] meta,
+            LiveState owner)
+        {
+            var jobs = new PlannedJointJob[meta.Length];
+            var progress = new JointProgress[meta.Length];
+            var states = new JointWindow[meta.Length];
+            var slots = new int[meta.Length];
+            for (int i = 0; i < meta.Length; i++)
+            {
+                int[] dummy = new int[meta[i].ParentRank * Width];
+                for (int t = 0; t < meta[i].ParentRank; t++)
+                    dummy[t * Width] = dummy[t * Width + 16] = dummy[t * Width + 32] = 1;
+                var entry = Inspect(Pack(dummy), null, [], meta[i].P);
+                jobs[i] = new PlannedJointJob(2, -1, meta[i].P, meta[i].ParentRank, 0, false, false, false, false, false, 0, entry, null, 1 + i);
+                progress[i] = new JointProgress { Alive = true };
+                states[i] = new JointWindow(jobs[i], dummy, [], [], null, null, new Random(1 + i), false);
+                slots[i] = i;
+            }
+            var batch = new PreparedJointBatch(46, meta.Length, jobs, progress, states, slots, []);
+            RescueExactJointSlots(solved, slots, batch, owner);
+        }
 
         internal static void CompleteJointReplay(Task replay, Action duringReplay, LiveState? owner = null)
         {
@@ -266,11 +435,12 @@ internal static partial class RankGpu
         private void RetainPassResult(ref JointWindow st, ref JointProgress state, int[] x, int errors, bool fromClosure = false)
         {
             bool changed = fromClosure || !x.AsSpan().SequenceEqual(st.X);
-            st.X = x;
+            if (changed)
+                st.X = x;
             if (!state.BlockRecruitMode && errors < st.Best)
             {
                 st.Best = errors;
-                st.Winner = x;
+                st.Winner = st.X;
             }
             if (changed && st.PrimeLane != null)
                 OfferJointCandidate(ref st, ref state, x, errors, fromGpuPass: true);

@@ -124,7 +124,7 @@ internal static partial class RankGpu
                     if (c < minCell)
                         minCell = c;
                 }
-                scratch4096[minCell..4096].Clear();
+                scratch4096[(minCell & ~63)..4096].Clear();
                 byte[] modP = table.ModP;
                 for (int i = 0; i < rawPacked.Length; i++)
                 {

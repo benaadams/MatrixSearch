@@ -24,7 +24,8 @@ internal static partial class RankGpu
             bool AtCrossFloor,
             int CrossFloorTargetMinRank,
             bool IsContinuation,
-            long ExpectedGeneration);
+            long ExpectedGeneration,
+            long ExpectedExternalGeneration);
 
         private sealed record PrimeBatchPlan(
             int Rank,
@@ -407,7 +408,8 @@ internal static partial class RankGpu
                     atCrossFloor,
                     crossFloorTargetMinRank,
                     isContinuation,
-                    lane.CurrentGeneration);
+                    lane.CurrentGeneration,
+                    lane.ExternalCurrentGeneration);
             }
 
             if (Skip47)
@@ -666,7 +668,7 @@ internal static partial class RankGpu
             }
             if (TakeWorkerProof(ceiling) is { } workerHit)
                 return (workerHit, 0, ClaimPendingPrimeReward());
-            if ((uint)slot < 2 && stagedPrime[slot].TryDequeue(out var staged))
+            while ((uint)slot < 2 && stagedPrime[slot].TryDequeue(out var staged))
             {
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 var prepared = staged.Work.GetAwaiter().GetResult();
@@ -866,11 +868,21 @@ internal static partial class RankGpu
                         FinishBurst = liveFinishBurst,
                         IsContinuation = nextContinuation,
                         ExpectedGeneration = sl.Lane.CurrentGeneration,
+                        ExpectedExternalGeneration = sl.Lane.ExternalCurrentGeneration,
                     };
                     slots[s] = sl;
                 }
                 if (liveBurst || nextContinuation)
                 {
+                    if (!burstChanged)
+                    {
+                        sl = sl with
+                        {
+                            ExpectedGeneration = sl.Lane.CurrentGeneration,
+                            ExpectedExternalGeneration = sl.Lane.ExternalCurrentGeneration,
+                        };
+                        slots[s] = sl;
+                    }
                     int[] freshX = sl.Lane.Current;
                     prepared.Inputs[s] = freshX;
                     prepared.Preps[s] = PrepareModeSystem(freshX, sl.Lane.P, sl.Axis, sl.StepSeed,

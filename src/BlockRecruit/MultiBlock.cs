@@ -46,7 +46,7 @@ internal static partial class RankGpu
                     return windowIds.Length > 0;
                 }
                 int[] x = unappliedFrame ? UnapplyBasisFrame(sourceX, basisInv48!, p) : sourceX.ToArray();
-                var basis = unappliedFrame ? null : basisInv48;
+                var basis = unappliedFrame ? InvertFrame48(basisInv48, p) : basisInv48;
                 targetBlocks = [0, 215];
                 workX = PolishRecruitParent(x, p, basis, unappliedFrame ? FieldResidual(x, p) : res0, seed, rng, out windowIds);
                 return windowIds.Length > 0;
@@ -98,7 +98,8 @@ internal static partial class RankGpu
             if (spansPass)
             {
                 bool enforceSums = (seed & 3) != 0 || sub.PairedDeficientBlocks == 0;
-                if (!TryRepairPairedTargets(baseX, p, wantOrig ? null : basisInv48, seed, enforceSums, rng,
+                var evalBasis = wantOrig ? InvertFrame48(basisInv48, p) : basisInv48;
+                if (!TryRepairPairedTargets(baseX, p, evalBasis, seed, enforceSums, rng,
                     ref kept, out y, out ulong edited))
                     return false;
                 // Keep only the disjoint exact blocks locked on the GPU.

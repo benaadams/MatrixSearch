@@ -175,6 +175,22 @@ internal static partial class RankGpu
                 Identity4x4Data.AsSpan().CopyTo(invOut);
         }
 
+        // Invert the three 4x4 inverse-basis blocks H_a = M_a^{-1} back to M_a = H_a^{-1} (mod p)
+        // so RestoreOriginalFrame(origX, forward48, p, ...) evaluates the lane's sheared working frame.
+        internal static int[]? InvertFrame48(int[]? basisInv48, int p)
+        {
+            if (basisInv48 is not { Length: Width } || IsIdentityFrame48(basisInv48))
+                return null;
+            var hInverse = ReducedCoordinates(basisInv48, p, stackalloc int[Width]);
+            int[] forward = new int[Width];
+            for (int a = 0; a < 3; a++)
+            {
+                if (!TryInvert4x4Mod(hInverse.Slice(16 * a, 16), forward.AsSpan(16 * a, 16), p))
+                    return null;
+            }
+            return IsIdentityFrame48(forward) ? null : forward;
+        }
+
         // Map sheared factors y back to original unsheared coordinates via
         // L_a^{orig} = H_a * L_a * H_{(a+1)%3}^{-1}, where H_a = M_a^{-1} is stored in basisInv48.
         internal static int[] UnapplyBasisFrame(ReadOnlySpan<int> y, int[] basisInv48, int p)

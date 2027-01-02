@@ -550,6 +550,228 @@ internal static partial class LiveRepair
         return minSum;
     }
 
+    // Select an admissible <= 13-product grouped window (active local products + projected-rank-screened
+    // donors, enforcing the 9-donor single-leg drop screen at rank 46 with 4 active products) when all
+    // residual errors sit inside one deficient <2, 2, 2> block with zero two-leg donors, enabling exact
+    // 3-leg Tucker-subspace CP-SAT solving directly on the certified >= 13-product subproblem.
+    internal static bool TrySelectIsolatedGroupedTerms(int[] x, int[] residual, int p, int seed, out int[] termOffsets)
+    {
+        termOffsets = [];
+        int n = x.Length / 48;
+        if (n is < 13 or > 64 || x.Length != 48 * n || p is < 3 or > 13)
+            return false;
+        var scan = Scan216Blocks(x, residual, p);
+        if (scan.MinActive is < 4 or > 6 || scan.WorstTwoLeg != 0)
+            return false;
+        var coords = SubCoords216[scan.WorstBlock];
+        int blockErrors = 0;
+        foreach (int u0 in coords[0])
+            foreach (int u1 in coords[1])
+                foreach (int u2 in coords[2])
+                    if (residual[(u0 << 8) | (u1 << 4) | u2] != 0)
+                        blockErrors++;
+        if (blockErrors == 0 || blockErrors != residual.Count(v => v != 0))
+            return false;
+
+        int[,] offLegs = new int[n, 48];
+        ulong pool = 0;
+        for (int t = 0; t < n; t++)
+        {
+            for (int i = 0; i < 48; i++)
+                offLegs[t, i] = ModP(x[48 * t + i], p);
+            for (int a = 0; a < 3; a++)
+                foreach (int c in coords[a])
+                    offLegs[t, 16 * a + c] = 0;
+            bool isActive = ((scan.WorstActive >> t) & 1UL) != 0;
+            if (isActive)
+            {
+                for (int i = 0; i < 48; i++)
+                    if (offLegs[t, i] != 0)
+                        return false;
+            }
+            else
+            {
+                pool |= 1UL << t;
+            }
+        }
+        if (pool == 0)
+            return false;
+
+        uint draw = (uint)seed;
+        int PickBit(ulong mask)
+        {
+            uint cnt = (uint)BitOperations.PopCount(mask);
+            uint skip = draw % cnt;
+            draw /= cnt;
+            while (skip-- > 0)
+                mask &= mask - 1;
+            return BitOperations.TrailingZeroCount(mask);
+        }
+
+        int ProjectedRank(ulong group, int axis, int omit = -1)
+        {
+            Span<int> basis = stackalloc int[16 * 16];
+            Span<int> piv = stackalloc int[16];
+            Span<int> row = stackalloc int[16];
+            int rk = 0;
+            for (ulong bits = group; bits != 0; bits &= bits - 1)
+            {
+                int t = BitOperations.TrailingZeroCount(bits);
+                if (t == omit)
+                    continue;
+                for (int c = 0; c < 16; c++)
+                    row[c] = offLegs[t, 16 * axis + c];
+                for (int r = 0; r < rk; r++)
+                {
+                    int f = row[piv[r]];
+                    if (f == 0)
+                        continue;
+                    int bOff = 16 * r;
+                    for (int c = 0; c < 16; c++)
+                        row[c] = ModP(row[c] - f * basis[bOff + c], p);
+                }
+                for (int c = 0; c < 16; c++)
+                {
+                    if (row[c] == 0)
+                        continue;
+                    int inv = InvP(row[c], p);
+                    for (int j = 0; j < 16; j++)
+                        basis[16 * rk + j] = row[j] * inv % p;
+                    piv[rk++] = c;
+                    break;
+                }
+            }
+            return rk;
+        }
+
+        bool PassesNine(ulong group)
+        {
+            Span<int> baseRk = [ProjectedRank(group, 0), ProjectedRank(group, 1), ProjectedRank(group, 2)];
+            if (baseRk[0] > 6 || baseRk[1] > 6 || baseRk[2] > 6)
+                return false;
+            for (ulong bits = group; bits != 0; bits &= bits - 1)
+            {
+                int t = BitOperations.TrailingZeroCount(bits);
+                int drops = 0;
+                for (int a = 0; a < 3; a++)
+                    if (ProjectedRank(group, a, omit: t) < baseRk[a])
+                        drops++;
+                if (drops >= 2)
+                    return false;
+            }
+            return true;
+        }
+
+        const int MaxProjRank = 6;
+        int[] bases = new int[3 * MaxProjRank * 16];
+        int[] pivots = new int[3 * MaxProjRank];
+        int PushAxis(int t, int axis, int rank, int cap)
+        {
+            Span<int> row = stackalloc int[16];
+            for (int c = 0; c < 16; c++)
+                row[c] = offLegs[t, 16 * axis + c];
+            int axisBase = axis * MaxProjRank;
+            for (int r = 0; r < rank; r++)
+            {
+                int f = row[pivots[axisBase + r]];
+                if (f == 0)
+                    continue;
+                int bOff = (axisBase + r) * 16;
+                for (int c = 0; c < 16; c++)
+                    row[c] = ModP(row[c] - f * bases[bOff + c], p);
+            }
+            for (int c = 0; c < 16; c++)
+            {
+                if (row[c] == 0)
+                    continue;
+                if (rank < cap)
+                {
+                    int inv = InvP(row[c], p);
+                    int dst = (axisBase + rank) * 16;
+                    for (int j = 0; j < 16; j++)
+                        bases[dst + j] = row[j] * inv % p;
+                    pivots[axisBase + rank] = c;
+                }
+                return rank + 1;
+            }
+            return rank;
+        }
+
+        int visitsLeft = 32_768;
+        ulong ExtendGroup(int t, ulong avail, int needed, int cap, int rx, int ry, int rz)
+        {
+            if (--visitsLeft < 0 ||
+                (rx = PushAxis(t, 0, rx, cap)) > cap ||
+                (ry = PushAxis(t, 1, ry, cap)) > cap ||
+                (rz = PushAxis(t, 2, rz, cap)) > cap)
+                return 0;
+            if (needed == 1)
+                return 1UL << t;
+            while (visitsLeft > 0 && BitOperations.PopCount(avail) >= needed - 1)
+            {
+                int next = BitOperations.TrailingZeroCount(avail);
+                avail &= avail - 1;
+                ulong rest = ExtendGroup(next, avail, needed - 1, cap, rx, ry, rz);
+                if (rest != 0)
+                    return rest | (1UL << t);
+            }
+            return 0;
+        }
+
+        int first = PickBit(pool);
+        ulong remPool = pool ^ (1UL << first);
+        ulong chosenDonors = 0;
+        bool needNine = scan.MinActive == 4 && n == 46;
+        for (int cap = needNine ? 3 : 1; cap <= 3 && chosenDonors == 0; cap++)
+        {
+            int d = 7 - scan.MinActive + cap;
+            if (scan.MinActive + d > 13)
+                break;
+            visitsLeft = 32_768;
+            ulong g1 = ExtendGroup(first, remPool, d, cap, 0, 0, 0);
+            if (g1 == 0)
+                continue;
+            if (!needNine)
+            {
+                chosenDonors = g1;
+                break;
+            }
+            if (d == 6 && BitOperations.PopCount(pool & ~g1) >= 6)
+            {
+                ulong rem2 = pool & ~g1;
+                int secondAnchor = PickBit(rem2);
+                ulong g2 = ExtendGroup(secondAnchor, rem2 ^ (1UL << secondAnchor), 6, 3, 0, 0, 0);
+                if (g2 != 0)
+                {
+                    ulong f5 = g1 ^ (1UL << PickBit(g1 ^ (1UL << first)));
+                    ulong s5 = g2 ^ (1UL << PickBit(g2 ^ (1UL << secondAnchor)));
+                    for (ulong choices = s5 ^ (1UL << secondAnchor); choices != 0;)
+                    {
+                        ulong omit = 1UL << PickBit(choices);
+                        choices ^= omit;
+                        if (PassesNine(f5 | (s5 ^ omit)))
+                        {
+                            chosenDonors = f5 | (s5 ^ omit);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (chosenDonors == 0)
+            return false;
+
+        ulong window = scan.WorstActive | chosenDonors;
+        int total = BitOperations.PopCount(window);
+        if (total > 13)
+            return false;
+        termOffsets = new int[total];
+        int idx = 0;
+        for (ulong bits = window; bits != 0; bits &= bits - 1)
+            termOffsets[idx++] = 48 * BitOperations.TrailingZeroCount(bits);
+        return true;
+    }
+
     // Exact Tucker subspace compression (16x16x16 -> d0 x d1 x d2, d_a <= k):
     // every rank-<=k decomposition of G_S = R + sum_{t in S} P_t projects without loss of
     // generality into U_0 x U_1 x U_2 (U_a = im((G_S)_{(a)})), reducing 4,096 cubic equations
