@@ -279,6 +279,24 @@ Check(binary, 2, 17, 1200);
         Require(LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, dead54Offsets, 7),
             "Expected 13-product 5+4 Split window to be excluded by exterior-rank screen");
 
+        ulong splitCorePool = ((1UL << 46) - 1) ^ ((1UL << 22) | (1UL << 29) | (1UL << 40) | (1UL << 41));
+        Require(LiveRepair.IsCertifiedF11Split46Core(split46, 11, splitCorePool, 169),
+            "Expected Split46 fixture to match certified 42-product F11 core fingerprint");
+        int[] rescaledPermuted = (int[])split46.Clone();
+        for (int i = 0; i < 48; i++)
+            (rescaledPermuted[i], rescaledPermuted[48 + i]) = (rescaledPermuted[48 + i], rescaledPermuted[i]);
+        for (int i = 0; i < 16; i++)
+        {
+            rescaledPermuted[i] = rescaledPermuted[i] * 3 % 11;
+            rescaledPermuted[16 + i] = rescaledPermuted[16 + i] * 5 % 11;
+            rescaledPermuted[32 + i] = rescaledPermuted[32 + i] * 3 % 11; // 3 * 5 * 3 = 45 ≡ 1 (mod 11)
+        }
+        Require(LiveRepair.IsCertifiedF11Split46Core(rescaledPermuted, 11, splitCorePool, 169),
+            "Expected permuted and factor-rescaled Split46 core to preserve certified fingerprint");
+        rescaledPermuted[0] = (rescaledPermuted[0] + 1) % 11;
+        Require(!LiveRepair.IsCertifiedF11Split46Core(rescaledPermuted, 11, splitCorePool, 169),
+            "Expected modified core product to reject certified Split46 core fingerprint");
+
         var distinctWindows = new HashSet<string>(200);
         int width14Count = 0;
         for (int reqSeed = 0; reqSeed < 200; reqSeed++)
@@ -287,8 +305,9 @@ Check(binary, 2, 17, 1200);
             Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, groupedSeed, out int[] groupedTerms) &&
                 groupedTerms.Length is >= 14 and <= 16 &&
                 new[] { 22 * 48, 29 * 48, 40 * 48, 41 * 48 }.All(groupedTerms.Contains) &&
-                !LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, groupedTerms, groupedSeed),
-                $"Expected surviving grouped Tucker window on request seed {reqSeed}");
+                !LiveRepair.IsWindowCompoundDead(split46, splitRes, 11, groupedTerms, groupedSeed) &&
+                (groupedTerms.Length > 14 || !LiveRepair.HasTwoLegProjectedOffBlockDrop(split46, splitRes, 11, groupedTerms)),
+                $"Expected surviving drop-free grouped Tucker window on request seed {reqSeed}");
             if (groupedTerms.Length == 14)
                 width14Count++;
             distinctWindows.Add(string.Join(',', groupedTerms));
@@ -297,7 +316,7 @@ Check(binary, 2, 17, 1200);
         Require(distinctWindows.Count >= 140,
             $"Expected >= 140 distinct width-14 grouped windows across 200 seeds, got {distinctWindows.Count}");
 
-        foreach (int probeSeed in new[] { 0, 1, 2, 3, 22, 97 })
+        foreach (int probeSeed in new[] { 0, 1, 2, 3, 7, 22, 97 })
         {
             int groupedSeed = probeSeed <= 3 ? probeSeed : new Random(probeSeed).Next();
             Require(LiveRepair.TrySelectIsolatedGroupedTerms(split46, splitRes, 11, groupedSeed, out int[] terms),

@@ -83,7 +83,10 @@ internal static partial class RankGpu
 
         private sealed record PreparedJointBatch(int Rank, int RequestedCount, PlannedJointJob[] Jobs,
             JointProgress[] Progress, JointWindow[] ActiveStates, int[] LiveMap, JointPrepared[] Pass0Preps,
-            int Trials = 0);
+            int Trials = 0)
+        {
+            internal List<(LiveState Sink, int P, int[] Factors)> PublishedEndpoints { get; } = [];
+        }
 
         private static void InitializePreparedWindow(ref JointWindow st, ref JointProgress state)
         {

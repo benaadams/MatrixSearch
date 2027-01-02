@@ -406,11 +406,16 @@ public sealed class JointProofDurabilityAndDualFrameRepairTests
             Assert.Equal(48 * Width, hit.Factors.Length);
         }
 
-        // 3. Discarded incompatible staged batch (stagedTrials: 16 vs requested trials: 32) preserves the exact hit.
+        // 3. Discarded incompatible staged batch (stagedTrials: 16 vs requested trials: 32) preserves the exact hit
+        //    deterministically even when batch 704 finishes before batch 703 is released and awaited.
         using (var discardState = new LiveState { liveLiftCeiling = 50 })
         {
-            discardState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 703, MakeLane(), rank48, 0, false, true, Task.CompletedTask, stagedTrials: 16);
+            var hold703 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            discardState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 703, MakeLane(), rank48, 0, false, true, hold703.Task, stagedTrials: 16);
             discardState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 704, MakeLane(), nonExact48, 0, false, true, Task.CompletedTask, stagedTrials: 32);
+            _ = discardState.Defect.InspectStagedJointWindowForTest(0, 1, 0);
+            hold703.SetResult();
+            _ = discardState.Defect.InspectStagedJointWindowForTest(0, 0, 0);
             _ = discardState.Defect.ConsumeOrRunJointBatch(0, 46, 705, batchSize: 1, trials: 32, hitSink: discardState);
             var hit = Assert.Single(discardState.PendingWorkerHits);
             Assert.Equal(7, hit.P);
@@ -421,6 +426,7 @@ public sealed class JointProofDurabilityAndDualFrameRepairTests
         using (var consumeState = new LiveState { liveLiftCeiling = 50 })
         {
             consumeState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 706, MakeLane(), rank48, 0, false, true, Task.CompletedTask, stagedTrials: 16);
+            _ = consumeState.Defect.InspectStagedJointWindowForTest(0, 0, 0);
             _ = consumeState.Defect.ConsumeOrRunJointBatch(0, 46, 707, batchSize: 1, trials: 16, hitSink: consumeState);
             Assert.Single(consumeState.PendingWorkerHits);
         }
@@ -429,6 +435,28 @@ public sealed class JointProofDurabilityAndDualFrameRepairTests
             Assert.Throws<InvalidOperationException>(() =>
                 faultState.Defect.ProbeFaultedAsyncLaunchHostHitRescueForTest(rank48, 7, faultState));
             Assert.Single(faultState.PendingWorkerHits);
+        }
+
+        // 5. Periodic checkpoint peek + lift before normal consumption publishes and counts the staged endpoint once.
+        using (var periodicState = new LiveState { liveLiftCeiling = 50 })
+        {
+            periodicState.Defect.StagePreparedLaneJointBatchForTest(0, 46, 708, MakeLane(), rank48, 0, false, true, Task.CompletedTask, stagedTrials: 16);
+            _ = periodicState.Defect.InspectStagedJointWindowForTest(0, 0, 0);
+            periodicState.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false, ceiling: 50);
+            int[]? proof = periodicState.TakeWorkerProof(50);
+            Assert.NotNull(proof);
+            Assert.True(Exact(proof));
+            Assert.Empty(periodicState.PendingWorkerHits);
+            Assert.Equal(1, periodicState.ModularHits);
+            Assert.Equal(1, periodicState.Lifts);
+
+            periodicState.CollectPrimeWorkers(finish: true, drainBackgroundCpu: false, ceiling: 50);
+            Assert.Empty(periodicState.PendingWorkerHits);
+            _ = periodicState.Defect.ConsumeOrRunJointBatch(0, 46, 709, batchSize: 1, trials: 16, hitSink: periodicState);
+            Assert.Empty(periodicState.PendingWorkerHits);
+            Assert.Null(periodicState.TakeWorkerProof(50));
+            Assert.Equal(1, periodicState.ModularHits);
+            Assert.Equal(1, periodicState.Lifts);
         }
     }
 

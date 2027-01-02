@@ -113,7 +113,7 @@ internal static partial class RankGpu
                     if (state.FlatDead)
                         JointDeadFlatClosed++;
                     int[] compact = CompactJointHit(st, state, exactX);
-                    effectiveSink?.QueueUniqueWorkerHit(compact, st.P);
+                    PublishExactBatchHit(batch, effectiveSink, compact, st.P);
                     if (bestHit == null || compact.Length < bestHit.Length)
                     {
                         bestHit = compact;
@@ -184,6 +184,20 @@ internal static partial class RankGpu
             return finished;
         }
 
+        private static void PublishExactBatchHit(PreparedJointBatch batch, LiveState? hitSink, int[] compact, int p)
+        {
+            if (hitSink == null)
+                return;
+            lock (batch.PublishedEndpoints)
+            {
+                foreach (var prev in batch.PublishedEndpoints)
+                    if (ReferenceEquals(prev.Sink, hitSink) && prev.P == p && prev.Factors.AsSpan().SequenceEqual(compact))
+                        return;
+                hitSink.QueueUniqueWorkerHit(compact, p);
+                batch.PublishedEndpoints.Add((hitSink, p, compact));
+            }
+        }
+
         private static void PersistExactPreparedCandidates(PreparedJointBatch batch, LiveState? hitSink)
         {
             if (hitSink == null)
@@ -201,7 +215,7 @@ internal static partial class RankGpu
                 if (state.PrecomputedBeforeCudaErrors && state.BeforeCudaErrors != 0)
                     continue;
                 if (CountJointErrors(st.X, st.P, st.Residual) == 0)
-                    hitSink.QueueUniqueWorkerHit(CompactJointHit(st, state, st.X), st.P);
+                    PublishExactBatchHit(batch, hitSink, CompactJointHit(st, state, st.X), st.P);
             }
         }
 
@@ -217,7 +231,7 @@ internal static partial class RankGpu
                     continue;
                 int k = slots[i];
                 ref readonly var st = ref batch.ActiveStates[k];
-                owner.QueueUniqueWorkerHit(CompactJointHit(st, batch.Progress[k], x), st.P);
+                PublishExactBatchHit(batch, owner, CompactJointHit(st, batch.Progress[k], x), st.P);
             }
         }
 

@@ -258,7 +258,7 @@ for (int i = 0; i < teams.Count; i++)
                 {
                     ulong group = f5 | (teams[j] ^ (1UL << tj[o2a]) ^ (1UL << tj[o2b]));
                     fiveFourTotal++;
-                    if (PassesNineDropFree(group, outsideBytes, inv11, mod11))
+                    if (PassesDropFree(group, outsideBytes, inv11, mod11))
                         fiveFourDropFree++;
                     else
                         fiveFourDropFail++;
@@ -277,7 +277,9 @@ Check(fiveFourTotal == 3780 && fiveFourDropFail == 1008 && fiveFourDropFree == 2
     fiveFourVand3 == 3763 && fiveFourVand5 == 17, "five-plus-four Koszul exclusion");
 Console.WriteLine($"All {fiveFourTotal:N0} two-team (5+4) nine-donor sets ({fiveFourDropFail:N0} drop-reducible, {fiveFourDropFree:N0} drop-free) excluded at k=13 ({fiveFourVand3:N0} by 3-slice Koszul, {fiveFourVand5} by 5-slice Koszul).");
 
-int fiveFiveTotal = 0, fiveFiveFail = 0, sixFourTotal = 0, sixFourFail = 0, sixFiveTotal = 0, sixFiveFail = 0, sixSixTotal = 0, sixSixFail = 0;
+int fiveFiveTotal = 0, fiveFiveFail = 0, fiveFiveSurviveDropFail = 0;
+int sixFourTotal = 0, sixFourFail = 0, sixFourSurviveDropFail = 0;
+int sixFiveTotal = 0, sixFiveFail = 0, sixSixTotal = 0, sixSixFail = 0;
 for (int i = 0; i < teams.Count; i++)
 {
     int[] ti = Products(teams[i]);
@@ -305,6 +307,8 @@ for (int i = 0; i < teams.Count; i++)
                     if (ExceedsVandermondeKoszul(core55, a0, a1, a2, 14, 3, 2, ext3, 3, inv11, mod11) ||
                         ExceedsVandermondeKoszul(core55, a0, a1, a2, 14, 5, 6, ext5, 10, inv11, mod11))
                         fiveFiveFail++;
+                    else if (!PassesDropFree(g55, outsideBytes, inv11, mod11))
+                        fiveFiveSurviveDropFail++;
                 }
         }
         for (int o2 = 0; o2 < 6; o2++)
@@ -327,14 +331,16 @@ for (int i = 0; i < teams.Count; i++)
                 if (ExceedsVandermondeKoszul(core64, c0, c1, c2, 14, 3, 2, ext3, 3, inv11, mod11) ||
                     ExceedsVandermondeKoszul(core64, c0, c1, c2, 14, 5, 6, ext5, 10, inv11, mod11))
                     sixFourFail++;
+                else if (!PassesDropFree(g64, outsideBytes, inv11, mod11))
+                    sixFourSurviveDropFail++;
             }
     }
 }
-Check(fiveFiveTotal == 756 && fiveFiveFail == 315 &&
-    sixFourTotal == 630 && sixFourFail == 312 &&
+Check(fiveFiveTotal == 756 && fiveFiveFail == 315 && fiveFiveSurviveDropFail == 0 &&
+    sixFourTotal == 630 && sixFourFail == 312 && sixFourSurviveDropFail == 66 &&
     sixFiveTotal == 252 && sixFiveFail == 0 &&
-    sixSixTotal == 21 && sixSixFail == 0, "wider two-team Koszul counts");
-Console.WriteLine($"Wider two-team Vandermonde m in {{3,5}} counts: 5+5 {fiveFiveTotal - fiveFiveFail}/{fiveFiveTotal} survive ({fiveFiveFail} fail), 6+4 {sixFourTotal - sixFourFail}/{sixFourTotal} survive ({sixFourFail} fail), 6+5 {sixFiveTotal - sixFiveFail}/{sixFiveTotal} survive, 6+6 {sixSixTotal - sixSixFail}/{sixSixTotal} survive.");
+    sixSixTotal == 21 && sixSixFail == 0, "wider two-team Koszul and deletion counts");
+Console.WriteLine($"Wider two-team Vandermonde m in {{3,5}} counts: 5+5 {fiveFiveTotal - fiveFiveFail}/{fiveFiveTotal} survive ({fiveFiveFail} fail, {fiveFiveSurviveDropFail} surviving fail two-leg deletion), 6+4 {sixFourTotal - sixFourFail}/{sixFourTotal} survive ({sixFourFail} fail, {sixFourSurviveDropFail} surviving fail two-leg deletion -> {sixFourTotal - sixFourFail - sixFourSurviveDropFail} remain), 6+5 {sixFiveTotal - sixFiveFail}/{sixFiveTotal} survive, 6+6 {sixSixTotal - sixSixFail}/{sixSixTotal} survive.");
 
 var topPairs = new List<(int K0, int K1)>();
 for (int k0 = 0; k0 <= other.Length - 9; k0++)
@@ -365,7 +371,7 @@ Parallel.ForEach(
             {
                 local.Visited++;
                 local.RankSix++;
-                if (!PassesNineDropFree(mask, outsideBytes, inv11, mod11))
+                if (!PassesDropFree(mask, outsideBytes, inv11, mod11))
                 {
                     local.Drop++;
                     return;
@@ -517,26 +523,27 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-static bool PassesNineDropFree(ulong group, byte[][][] outsideBytes, byte[] inv11, byte[] mod11)
+static bool PassesDropFree(ulong group, byte[][][] outsideBytes, byte[] inv11, byte[] mod11)
 {
-    Span<int> g = stackalloc int[9];
+    int count = BitOperations.PopCount(group);
+    Span<int> g = stackalloc int[count];
     int n = 0;
     for (ulong bits = group; bits != 0; bits &= bits - 1)
         g[n++] = BitOperations.TrailingZeroCount(bits);
-    Span<byte> mat = stackalloc byte[12 * 9];
+    Span<byte> mat = stackalloc byte[12 * count];
     Span<int> cols = stackalloc int[12];
     int dropMask = 0;
     for (int a = 0; a < 3; a++)
     {
         for (int r = 0; r < 12; r++)
-            for (int c = 0; c < 9; c++)
-                mat[r * 9 + c] = outsideBytes[g[c]][a][r];
+            for (int c = 0; c < count; c++)
+                mat[r * count + c] = outsideBytes[g[c]][a][r];
         int rk = 0;
-        for (int c = 0; c < 9 && rk < 12; c++)
+        for (int c = 0; c < count && rk < 12; c++)
         {
             int piv = -1;
             for (int r = rk; r < 12; r++)
-                if (mat[r * 9 + c] != 0)
+                if (mat[r * count + c] != 0)
                 {
                     piv = r;
                     break;
@@ -544,18 +551,18 @@ static bool PassesNineDropFree(ulong group, byte[][][] outsideBytes, byte[] inv1
             if (piv < 0)
                 continue;
             if (piv != rk)
-                for (int j = c; j < 9; j++)
-                    (mat[rk * 9 + j], mat[piv * 9 + j]) = (mat[piv * 9 + j], mat[rk * 9 + j]);
-            byte sc = inv11[mat[rk * 9 + c]];
-            for (int j = c; j < 9; j++)
-                mat[rk * 9 + j] = mod11[mat[rk * 9 + j] * sc];
+                for (int j = c; j < count; j++)
+                    (mat[rk * count + j], mat[piv * count + j]) = (mat[piv * count + j], mat[rk * count + j]);
+            byte sc = inv11[mat[rk * count + c]];
+            for (int j = c; j < count; j++)
+                mat[rk * count + j] = mod11[mat[rk * count + j] * sc];
             for (int r = 0; r < 12; r++)
             {
-                if (r == rk || mat[r * 9 + c] == 0)
+                if (r == rk || mat[r * count + c] == 0)
                     continue;
-                byte nf = (byte)(11 - mat[r * 9 + c]);
-                for (int j = c; j < 9; j++)
-                    mat[r * 9 + j] = mod11[mat[r * 9 + j] + nf * mat[rk * 9 + j]];
+                byte nf = (byte)(11 - mat[r * count + c]);
+                for (int j = c; j < count; j++)
+                    mat[r * count + j] = mod11[mat[r * count + j] + nf * mat[rk * count + j]];
             }
             cols[rk++] = c;
         }
@@ -564,10 +571,10 @@ static bool PassesNineDropFree(ulong group, byte[][][] outsideBytes, byte[] inv1
         for (int r = 0; r < rk; r++)
         {
             int zeros = 0;
-            for (int c = 0; c < 9; c++)
-                if (mat[r * 9 + c] == 0)
+            for (int c = 0; c < count; c++)
+                if (mat[r * count + c] == 0)
                     zeros++;
-            if (zeros != 8)
+            if (zeros != count - 1)
                 continue;
             int bit = 1 << cols[r];
             if ((dropMask & bit) != 0)

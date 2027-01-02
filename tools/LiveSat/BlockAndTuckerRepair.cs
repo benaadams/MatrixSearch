@@ -550,9 +550,141 @@ internal static partial class LiveRepair
         return minSum;
     }
 
+    private static ReadOnlySpan<byte> CertifiedF11Split46CoreSha256 =>
+    [
+        0x6e, 0x69, 0x8b, 0x8f, 0x1e, 0x70, 0x82, 0xfb,
+        0x17, 0xe1, 0x8a, 0x44, 0xe5, 0x72, 0x1e, 0x11,
+        0x09, 0xe7, 0xfb, 0x19, 0x60, 0xf7, 0xa7, 0x90,
+        0x58, 0x99, 0xb9, 0xca, 0x5c, 0xdb, 0x0e, 0x41,
+    ];
+
+    internal static bool IsCertifiedF11Split46Core(ReadOnlySpan<int> x, int p, ulong corePool, int worstBlock)
+    {
+        if (p != 11 || x.Length != 46 * 48 || worstBlock != 169 || BitOperations.PopCount(corePool) != 42)
+            return false;
+        byte[][] rows = new byte[42][];
+        int idx = 0;
+        for (ulong bits = corePool; bits != 0; bits &= bits - 1)
+        {
+            int t = BitOperations.TrailingZeroCount(bits);
+            int baseOff = 48 * t;
+            int leadA = 0, leadB = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                int v = ModP(x[baseOff + i], 11);
+                if (v != 0)
+                {
+                    leadA = v;
+                    break;
+                }
+            }
+            for (int i = 0; i < 16; i++)
+            {
+                int v = ModP(x[baseOff + 16 + i], 11);
+                if (v != 0)
+                {
+                    leadB = v;
+                    break;
+                }
+            }
+            if (leadA == 0 || leadB == 0)
+                return false;
+            int invA = InvP(leadA, 11);
+            int invB = InvP(leadB, 11);
+            int scaleC = leadA * leadB % 11;
+            byte[] row = new byte[48];
+            for (int i = 0; i < 16; i++)
+            {
+                row[i] = (byte)(ModP(x[baseOff + i], 11) * invA % 11);
+                row[16 + i] = (byte)(ModP(x[baseOff + 16 + i], 11) * invB % 11);
+                row[32 + i] = (byte)(ModP(x[baseOff + 32 + i], 11) * scaleC % 11);
+            }
+            rows[idx++] = row;
+        }
+        Array.Sort(rows, static (a, b) => a.AsSpan().SequenceCompareTo(b));
+        Span<byte> packed = stackalloc byte[42 * 48];
+        for (int r = 0; r < 42; r++)
+            rows[r].CopyTo(packed.Slice(r * 48, 48));
+        Span<byte> digest = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(packed, digest);
+        return digest.SequenceEqual(CertifiedF11Split46CoreSha256);
+    }
+
+    internal static bool HasTwoLegProjectedOffBlockDrop(int[] x, int[] residual, int p, ReadOnlySpan<int> termOffsets)
+    {
+        int n = x.Length / 48;
+        if (n is < 13 or > 64 || x.Length != 48 * n)
+            return false;
+        var scan = Scan216Blocks(x, residual, p);
+        var coords = SubCoords216[scan.WorstBlock];
+        int[,] offLegs = new int[n, 48];
+        for (int t = 0; t < n; t++)
+        {
+            for (int i = 0; i < 48; i++)
+                offLegs[t, i] = ModP(x[48 * t + i], p);
+            for (int a = 0; a < 3; a++)
+                foreach (int c in coords[a])
+                    offLegs[t, 16 * a + c] = 0;
+        }
+        ulong donors = 0;
+        foreach (int off in termOffsets)
+        {
+            int t = off / 48;
+            if (((scan.WorstActive >> t) & 1UL) == 0)
+                donors |= 1UL << t;
+        }
+        int ProjRank(int axis, int omit)
+        {
+            Span<int> basis = stackalloc int[16 * 16];
+            Span<int> piv = stackalloc int[16];
+            Span<int> row = stackalloc int[16];
+            int rk = 0;
+            for (ulong bits = donors; bits != 0; bits &= bits - 1)
+            {
+                int t = BitOperations.TrailingZeroCount(bits);
+                if (t == omit)
+                    continue;
+                for (int c = 0; c < 16; c++)
+                    row[c] = offLegs[t, 16 * axis + c];
+                for (int r = 0; r < rk; r++)
+                {
+                    int f = row[piv[r]];
+                    if (f == 0)
+                        continue;
+                    int bOff = 16 * r;
+                    for (int c = 0; c < 16; c++)
+                        row[c] = ModP(row[c] - f * basis[bOff + c], p);
+                }
+                for (int c = 0; c < 16; c++)
+                {
+                    if (row[c] == 0)
+                        continue;
+                    int inv = InvP(row[c], p);
+                    for (int j = 0; j < 16; j++)
+                        basis[16 * rk + j] = row[j] * inv % p;
+                    piv[rk++] = c;
+                    break;
+                }
+            }
+            return rk;
+        }
+        Span<int> baseRk = [ProjRank(0, -1), ProjRank(1, -1), ProjRank(2, -1)];
+        for (ulong bits = donors; bits != 0; bits &= bits - 1)
+        {
+            int t = BitOperations.TrailingZeroCount(bits);
+            int drops = 0;
+            for (int a = 0; a < 3; a++)
+                if (ProjRank(a, t) < baseRk[a])
+                    drops++;
+            if (drops >= 2)
+                return true;
+        }
+        return false;
+    }
+
     // Select a compound/Koszul-screened grouped window (active local products + projected-rank-screened
-    // donors, enforcing the 9-donor single-leg drop screen at width 13 and escalating to 10..12 donors
-    // with projected off-block ranks <= 6 when every <= 13-product grouped window is algebraically dead)
+    // donors, enforcing the 9-donor single-leg drop screen at width 13 and, on the certified 46-product
+    // F11 Split core, also at width 14 before escalating to 10..12 donors with projected off-block ranks <= 6)
     // when all residual errors sit inside one deficient <2, 2, 2> block with zero two-leg donors.
     internal static bool TrySelectIsolatedGroupedTerms(int[] x, int[] residual, int p, int seed, out int[] termOffsets)
     {
@@ -794,6 +926,7 @@ internal static partial class LiveRepair
         int first = poolItems[0];
         ulong remPool = pool ^ (1UL << first);
         bool needNine = scan.MinActive == 4 && n == 46;
+        bool certifiedSplit46 = needNine && IsCertifiedF11Split46Core(x, p, pool, scan.WorstBlock);
         ulong team1 = 0, team2 = 0;
         for (int cap = needNine ? 3 : 1; cap <= 3; cap++)
         {
@@ -884,8 +1017,12 @@ internal static partial class LiveRepair
                     width14[w14Len++] = (team1 ^ (1UL << t1[i1]) ^ (1UL << t1[i2])) | team2;
             pickRng.Shuffle(width14[..w14Len]);
             for (int ci = 0; ci < w14Len; ci++)
+            {
+                if (certifiedSplit46 && !PassesNine(width14[ci]))
+                    continue;
                 if (TryAcceptDonors(width14[ci], 14, out termOffsets))
                     return true;
+            }
 
             // Width-15 (6 + 5 / 5 + 6) without replacement.
             Span<ulong> width15 = stackalloc ulong[12];
@@ -907,7 +1044,9 @@ internal static partial class LiveRepair
             for (int targetDonors = 10; targetDonors <= 12; targetDonors++)
             {
                 ulong grownWide = GrowGroup(team1, targetDonors, 6);
-                if (grownWide != 0 && TryAcceptDonors(grownWide, 16, out termOffsets))
+                if (grownWide == 0 || (certifiedSplit46 && targetDonors == 10 && !PassesNine(grownWide)))
+                    continue;
+                if (TryAcceptDonors(grownWide, 4 + targetDonors, out termOffsets))
                     return true;
             }
         }
